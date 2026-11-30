@@ -60,7 +60,7 @@ export const DEMOD_MODES: Record<DemodMode, DemodModeInfo> = {
   'am-stereo': {
     id: 'am-stereo',
     name: 'AM Stereo (C-QUAM)',
-    shortName: 'AMS',
+    shortName: 'QUAM',
     description: 'Motorola C-QUAM AM stereo broadcast',
     bandwidthRange: [6_000, 20_000],
     defaultBandwidth: 10_000,
@@ -115,7 +115,7 @@ export const DEMOD_MODES: Record<DemodMode, DemodModeInfo> = {
   raw: {
     id: 'raw',
     name: 'Raw IQ',
-    shortName: 'RAW',
+    shortName: 'IQ',
     description: 'Unprocessed I/Q samples',
     bandwidthRange: [1_000, 300_000],
     defaultBandwidth: 48_000,

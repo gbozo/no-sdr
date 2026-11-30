@@ -57,7 +57,7 @@ import { LmsAnr } from './lms-anr.js';
 import { HangAgc, AGC_PRESETS } from './agc.js';
 import { RumbleFilter, AutoNotch, HiBlendFilter } from './audio-filters.js';
 import { analyse, computeModQuality, modGrade, type AnalysisConfig, type ModQuality } from './analysis.js';
-import { store } from '../store/index.js';
+import { store, type SpectrumFillMode } from '../store/index.js';
 import type { Bookmark, EdgeInfo } from '../store/index.js';
 import { ALL_FFT_CODECS, ALL_IQ_CODECS } from '../store/index.js';
 
@@ -628,6 +628,8 @@ export class SdrEngine {
         peakHold: store.spectrumPeakHold(),
         signalFill: store.spectrumSignalFill(),
         noiseFloor: store.spectrumNoiseFloor(),
+        waterfallTheme: store.waterfallTheme(),
+        gamma: store.waterfallGamma(),
         smoothingAlpha: store.spectrumAveraging() === 'slow' ? 0.7
                       : store.spectrumAveraging() === 'med' ? 0.4 : 0,
       },
@@ -1385,6 +1387,8 @@ export class SdrEngine {
           bandwidth: store.bandwidth(),
           sampleRate: store.sampleRate(),
           sideband: DEMOD_MODES[store.mode()]?.sideband ?? 'both',
+          centerFrequency: center,
+          snr: store.snr(),
           decoderStartOffset: decoderWindow ? decoderWindow.window.startHz - center : null,
           decoderEndOffset: decoderWindow ? decoderWindow.window.endHz - center : null,
         },
@@ -2259,8 +2263,12 @@ export class SdrEngine {
     const next = mode.trim().toLowerCase();
     // Selecting a decoder from a bookmark or the workspace toolbar should
     // reveal the decoder workspace; the sidebar toggle is what hides it again.
-    // Keep Signal Analysis open so both workspaces can be shown together.
-    if (next) store.setDecoderPanelOpen(true);
+    // Keep Signal Analysis open so both workspaces can be shown together, but
+    // Speech to Text owns its own workspace and must step aside.
+    if (next) {
+      store.setSttPanelOpen(false);
+      store.setDecoderPanelOpen(true);
+    }
     store.setDecoderMode(next);
     this.clearDecoderScope();
     store.clearDecoderMessages();
@@ -2688,6 +2696,7 @@ export class SdrEngine {
   setWaterfallTheme(theme: string): void {
     store.setWaterfallTheme(theme as any);
     this.waterfallWorker?.postMessage({ type: 'set-theme', theme });
+    this.spectrumWorker?.postMessage({ type: 'set-waterfall-theme', theme });
   }
 
   setWaterfallRange(minDb: number, maxDb: number): void {
@@ -2702,6 +2711,7 @@ export class SdrEngine {
   setWaterfallGamma(gamma: number): void {
     store.setWaterfallGamma(gamma);
     this.waterfallWorker?.postMessage({ type: 'set-gamma', gamma });
+    this.spectrumWorker?.postMessage({ type: 'set-gamma', gamma });
   }
 
   setSpectrumPeakHold(enabled: boolean): void {
@@ -2709,9 +2719,9 @@ export class SdrEngine {
     this.spectrumWorker?.postMessage({ type: 'set-peak-hold', enabled });
   }
 
-  setSpectrumSignalFill(enabled: boolean): void {
-    store.setSpectrumSignalFill(enabled);
-    this.spectrumWorker?.postMessage({ type: 'set-signal-fill', enabled });
+  setSpectrumSignalFill(mode: SpectrumFillMode): void {
+    store.setSpectrumSignalFill(mode);
+    this.spectrumWorker?.postMessage({ type: 'set-signal-fill', mode });
   }
 
   setSpectrumPaused(enabled: boolean): void {
@@ -2841,6 +2851,34 @@ export class SdrEngine {
 
   /** [leftAnalyser, rightAnalyser] for per-channel VU metering. */
   getAudioAnalysersLR(): [AnalyserNode | null, AnalyserNode | null] { return this.audio.getAnalysersLR(); }
+
+  /** Dedicated analyser tap for the audio scope; caller must release it. */
+  createAudioAnalyser(fftSize: number): AnalyserNode | null {
+    return this.audio.createAnalyser(fftSize);
+  }
+
+  releaseAudioAnalyser(analyser: AnalyserNode): void {
+    this.audio.releaseAnalyser(analyser);
+  }
+
+  /** True when this browser can route audio to a chosen output device. */
+  supportsAudioOutputSelection(): boolean {
+    return this.audio.supportsOutputSelection();
+  }
+
+  /** Select an audio output device; safe before audio is initialized. */
+  async setAudioOutputDevice(deviceId: string): Promise<boolean> {
+    return this.audio.setOutputDevice(deviceId);
+  }
+
+  /** Tap pre-volume audio for speech-to-text; caller disposes the returned function. */
+  createAudioPcmTap(onSamples: (samples: Float32Array, sampleRate: number) => void): (() => void) | null {
+    return this.audio.createPcmTap(onSamples);
+  }
+
+  async resumeAudio(): Promise<void> {
+    await this.audio.resume();
+  }
 
   /** DynamicsCompressorNode — exposes .reduction (gain reduction in dB, ≤0). Null until initialised. */
   getAudioCompressor(): DynamicsCompressorNode | null { return this.audio.getCompressor(); }

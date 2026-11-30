@@ -88,6 +88,8 @@ export interface AdminBookmark {
   implemented?: boolean;
 }
 
+export type SpectrumFillMode = 'off' | 'solid' | 'gradient';
+
 // ---- localStorage persistence helper ----
 export type EdgeStatus = 'disabled' | 'connecting' | 'live' | 'degraded';
 export type FftTransportMode = 'auto' | 'origin' | 'edge';
@@ -135,7 +137,6 @@ function createStore() {
   const [activeProfileId, setActiveProfileId] = createSignal('');
   const [profiles, setProfiles] = createSignal<DongleProfile[]>([]);
   const [userLocations, setUserLocations] = createSignal<UserLocation[]>([]);
-  const [usersRibbonVisible, setUsersRibbonVisible] = persist<boolean>('usersRibbonVisible', true);
 
   // ---- Push-based dongle state (from WS notifications) ----
   const [pushDongles, setPushDongles] = createSignal<PushDongleInfo[]>([]);
@@ -360,6 +361,7 @@ function createStore() {
   const [waterfallAutoRange, setWaterfallAutoRange] = createSignal(true);
   const [waterfallGamma, setWaterfallGamma] = persist<number>('waterfallGamma', 1.0);
   const [waterfallSpeed, setWaterfallSpeed] = createSignal(30); // fps
+  const [spectrumPlotHeight, setSpectrumPlotHeight] = persist<number>('spectrumPlotHeight', 120);
   const [fftSize, setFftSize] = createSignal(2048);
   // Per-client secondary FFT (decoder + signal analysis) frame rate.
   const [secondaryFftFps, setSecondaryFftFps] = persist<number>('secondaryFftFps', 16);
@@ -372,15 +374,17 @@ function createStore() {
 
   // ---- UI State ----
   const [sidebarOpen, setSidebarOpen] = createSignal(true);
+  const [rightSidebarOpen, setRightSidebarOpen] = createSignal(true);
   const [decoderPanelOpen, setDecoderPanelOpen] = createSignal(false);
   const [analysisPanelOpen, setAnalysisPanelOpen] = createSignal(false);
+  const [sttPanelOpen, setSttPanelOpen] = createSignal(false);
   const [identifierOpen, setIdentifierOpen] = createSignal(false);
   const [isAdmin, setIsAdmin] = createSignal(false);
   const [adminSection, setAdminSection] = createSignal<'dongles' | 'profiles' | 'server'>('dongles');
   const [meterStyle, setMeterStyle] = persist<'bar' | 'needle'>('meterStyle', 'needle');
   const [audioSpectrumVisible, setAudioSpectrumVisible] = persist<boolean>('audioSpectrumVisible', true);
   const [spectrumPeakHold, setSpectrumPeakHold] = persist<boolean>('spectrumPeakHold', false);
-  const [spectrumSignalFill, setSpectrumSignalFill] = persist<boolean>('spectrumSignalFill', false);
+  const [spectrumSignalFill, setSpectrumSignalFill] = persist<SpectrumFillMode>('spectrumFill', 'gradient');
   const [spectrumPaused, setSpectrumPaused] = createSignal(false);
   const [spectrumAveraging, setSpectrumAveraging] = persist<'fast' | 'med' | 'slow'>('spectrumAveraging', 'fast');
   const [spectrumNoiseFloor, setSpectrumNoiseFloor] = persist<boolean>('spectrumNoiseFloor', false);
@@ -510,7 +514,6 @@ function createStore() {
     pushDongles, setPushDongles,
     pushServerConfig, setPushServerConfig,
     userLocations, setUserLocations,
-    usersRibbonVisible, setUsersRibbonVisible,
     configVersion, setConfigVersion,
     connectionState, setConnectionState,
     edgeInfo, setEdgeInfo,
@@ -1394,6 +1397,7 @@ function createStore() {
     waterfallAutoRange, setWaterfallAutoRange,
     waterfallGamma, setWaterfallGamma,
     waterfallSpeed, setWaterfallSpeed,
+    spectrumPlotHeight, setSpectrumPlotHeight,
     fftSize, setFftSize,
     secondaryFftFps, setSecondaryFftFps,
 
@@ -1401,8 +1405,10 @@ function createStore() {
     audioStarted, setAudioStarted,
     audioRunning, setAudioRunning,
     sidebarOpen, setSidebarOpen,
+    rightSidebarOpen, setRightSidebarOpen,
     decoderPanelOpen, setDecoderPanelOpen,
     analysisPanelOpen, setAnalysisPanelOpen,
+    sttPanelOpen, setSttPanelOpen,
     identifierOpen, setIdentifierOpen,
     isAdmin, setIsAdmin,
     adminSection, setAdminSection,

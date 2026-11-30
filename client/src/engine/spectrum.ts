@@ -5,7 +5,17 @@
 // Operates entirely in a Web Worker via OffscreenCanvas.
 // ============================================================
 
-import { normalizeSpectrumZoom } from '~/shared';
+import { normalizeSpectrumZoom, type WaterfallColorTheme } from '~/shared';
+import { getPalette, type Palette } from './palettes.js';
+
+type SpectrumFillMode = 'off' | 'solid' | 'gradient';
+
+function formatTuneFrequency(hz: number): string {
+  if (hz >= 1e9) return `${(hz / 1e9).toFixed(4)} GHz`;
+  if (hz >= 1e6) return `${(hz / 1e6).toFixed(4)} MHz`;
+  if (hz >= 1e3) return `${(hz / 1e3).toFixed(1)} kHz`;
+  return `${Math.round(hz)} Hz`;
+}
 
 export class SpectrumRenderer {
   private ctx: OffscreenCanvasRenderingContext2D;
@@ -17,6 +27,11 @@ export class SpectrumRenderer {
   private gridColor: string;
   private ready = false;
 
+  // Waterfall palette, used by the gradient signal-fill mode.
+  private palette: Palette = getPalette('turbo');
+  private gamma = 1;
+  private fillGradient: CanvasGradient | null = null;
+
   // Peak hold
   private peakHoldEnabled = false;
   private _peakDb: Float32Array | null = null;
@@ -24,7 +39,7 @@ export class SpectrumRenderer {
   private peakDirty = false; // tracks whether peaks need redraw
 
   // Signal fill (column fill mode)
-  private signalFillEnabled = false;
+  private signalFillMode: SpectrumFillMode = 'off';
 
   // Pause / freeze
   private paused = false;
@@ -55,6 +70,13 @@ export class SpectrumRenderer {
   private zoomStart = 0;
   private zoomEnd   = 1;
 
+  // Peak tracker for the frequency tag. The strongest visible bin is sampled at
+  // 1 Hz so the tag tracks a stable signal instead of jumping every FFT frame.
+  private peakTrackHz = 0;
+  private peakTrackSnr = 0;
+  private peakTrackValid = false;
+  private lastPeakTrackAt = 0;
+
   get isZoomed(): boolean { return this.zoomStart > 0 || this.zoomEnd < 1; }
   getZoom(): [number, number] { return [this.zoomStart, this.zoomEnd]; }
 
@@ -71,6 +93,26 @@ export class SpectrumRenderer {
     this.fillColor = 'rgba(74,163,255,0.12)';
     this.signalFillColor = 'rgba(74,163,255,0.25)';
     this.gridColor = 'rgba(254, 254, 254, 0.4)';
+  }
+
+  /**
+   * Vertical palette gradient used by the gradient signal-fill mode.
+   * Bottom (minDb) is black; the top (maxDb) is the palette's peak colour.
+   * The waterfall's gamma mapping is applied so both views agree.
+   */
+  private getFillGradient(height: number): CanvasGradient {
+    if (this.fillGradient) return this.fillGradient;
+    const gradient = this.ctx.createLinearGradient(0, height, 0, 0);
+    gradient.addColorStop(0, 'rgb(0,0,0)');
+    const steps = 64;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const idx = Math.max(0, Math.min(255, Math.round(Math.pow(t, this.gamma) * 255)));
+      const [r, g, b] = this.palette[idx];
+      gradient.addColorStop(t, `rgb(${r},${g},${b})`);
+    }
+    this.fillGradient = gradient;
+    return gradient;
   }
 
   /**
@@ -176,7 +218,7 @@ export class SpectrumRenderer {
     ctx.lineTo(w, h);
     ctx.closePath();
 
-    if (this.signalFillEnabled) {
+    if (this.signalFillMode === 'solid') {
       // Column fill: each pixel column filled from bottom to its peak y
       // Uses a brighter accent fill so signals "glow" upward
       ctx.save();
@@ -192,24 +234,38 @@ export class SpectrumRenderer {
         ctx.fillRect(x, y, 1, h - y);
       }
       ctx.restore();
+    } else if (this.signalFillMode === 'gradient') {
+      // Each column reveals the waterfall palette from black at the bottom to
+      // the palette colour at the peak's dB level.
+      const gradient = this.getFillGradient(h);
+      ctx.save();
+      ctx.fillStyle = gradient;
+      for (let x = 0; x < w; x++) {
+        const normalized = (pixelDb[x] - this.minDb) / range;
+        const y = h - Math.max(0, Math.min(1, normalized)) * h;
+        ctx.fillRect(x, y, 1, h - y);
+      }
+      ctx.restore();
     } else {
       // Default: dim fill under the curve path
       ctx.fillStyle = this.fillColor;
       ctx.fill();
     }
 
-    // Draw line on top
-    ctx.beginPath();
-    for (let x = 0; x < w; x++) {
-      const normalized = (pixelDb[x] - this.minDb) / range;
-      const y = h - Math.max(0, Math.min(1, normalized)) * h;
-      if (x === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
+    // Draw line on top — the gradient fill already paints the peak edge.
+    if (this.signalFillMode !== 'gradient') {
+      ctx.beginPath();
+      for (let x = 0; x < w; x++) {
+        const normalized = (pixelDb[x] - this.minDb) / range;
+        const y = h - Math.max(0, Math.min(1, normalized)) * h;
+        if (x === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
 
-    ctx.strokeStyle = this.accentColor;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+      ctx.strokeStyle = this.accentColor;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
 
     // Peak hold — always track peaks, only draw when enabled
     // Classic peak hold: captures new highs, decays slowly when signal drops
@@ -332,6 +388,8 @@ export class SpectrumRenderer {
     bandwidth: number,
     sampleRate: number,
     sideband: 'both' | 'upper' | 'lower' | 'none' = 'both',
+    centerFrequency?: number,
+    snr?: number,
   ): void {
     if (!this.ready || this.paused) return;
 
@@ -364,8 +422,8 @@ export class SpectrumRenderer {
     ctx.fillRect(left, 0, right - left, h);
 
     // Draw dial / tuning line
-    ctx.strokeStyle = this.accentColor;
-    ctx.lineWidth = 0.5;
+    ctx.strokeStyle = 'rgba(255, 0, 255, 0.9)';
+    ctx.lineWidth = 1;
     ctx.setLineDash([2, 2]);
     ctx.beginPath();
     ctx.moveTo(centerX, 0);
@@ -374,7 +432,7 @@ export class SpectrumRenderer {
     ctx.setLineDash([]);
 
     // Draw bandwidth edges
-    ctx.strokeStyle = 'rgba(255, 252, 98, 0.4)';
+    ctx.strokeStyle = 'rgba(255, 0, 255, 0.95)';
     ctx.lineWidth = 0.8;
     ctx.beginPath();
     ctx.moveTo(left, 0);
@@ -382,6 +440,82 @@ export class SpectrumRenderer {
     ctx.moveTo(right, 0);
     ctx.lineTo(right, h);
     ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Track the strongest bin inside the tuner passband once per second, then
+    // place the frequency tag and arrow at that peak rather than at the dial.
+    if (centerFrequency != null && this._pixelDbBuf) {
+      const now = performance.now();
+      if (now - this.lastPeakTrackAt >= 1000) {
+        this.lastPeakTrackAt = now;
+        const buf = this._pixelDbBuf;
+        const scanStart = Math.max(0, Math.ceil(left));
+        const scanEnd = Math.min(w - 1, Math.floor(right));
+
+        this.peakTrackValid = false;
+        if (scanEnd >= scanStart) {
+          let maxDb = -Infinity;
+          let maxX = scanStart;
+          for (let x = scanStart; x <= scanEnd; x++) {
+            if (buf[x] > maxDb) {
+              maxDb = buf[x];
+              maxX = x;
+            }
+          }
+
+          // Estimate the noise floor from the quiet quartile of the whole view;
+          // the peak itself is restricted to the tuner passband above.
+          const noiseSamples: number[] = [];
+          for (let x = 0; x < w; x += 8) noiseSamples.push(buf[x]);
+          noiseSamples.sort((a, b) => a - b);
+          const noise = noiseSamples[Math.floor(noiseSamples.length * 0.25)] ?? this.minDb;
+          const localSnr = maxDb - noise;
+
+          if (localSnr >= 4) {
+            const viewSpan = this.zoomEnd - this.zoomStart;
+            const frac = this.zoomStart + (maxX / Math.max(1, w - 1)) * viewSpan;
+            this.peakTrackHz = centerFrequency + (frac - 0.5) * sampleRate;
+            this.peakTrackSnr = localSnr;
+            this.peakTrackValid = true;
+          }
+        }
+      }
+    }
+
+    if (centerFrequency != null) {
+      const viewSpan = this.zoomEnd - this.zoomStart;
+      const peakFrac = (this.peakTrackHz - centerFrequency) / sampleRate + 0.5;
+      const peakX = this.peakTrackValid
+        ? ((peakFrac - this.zoomStart) / viewSpan) * w
+        : centerX;
+      const onScreen = this.peakTrackValid && peakX >= 0 && peakX <= w;
+
+      const tagX = onScreen ? peakX : centerX;
+      const tagHz = onScreen ? this.peakTrackHz : centerFrequency + offset;
+      const tagSnr = onScreen ? this.peakTrackSnr : (snr ?? 0);
+      const snrPart = tagSnr > 0 ? ` +${Math.round(tagSnr)}` : '';
+      const text = `${formatTuneFrequency(tagHz)}${snrPart}`;
+      ctx.font = 'bold 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      const textWidth = ctx.measureText(text).width;
+      const labelX = Math.max(textWidth / 2 + 4, Math.min(w - textWidth / 2 - 4, tagX));
+
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(labelX - textWidth / 2 - 3, 1, textWidth + 6, 12);
+      ctx.fillStyle = '#08a2fb';
+      ctx.fillText(text, labelX, 12);
+
+      ctx.beginPath();
+      ctx.moveTo(tagX, 18);
+      ctx.lineTo(tagX - 4, 11);
+      ctx.lineTo(tagX + 4, 11);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.textBaseline = 'alphabetic';
+    }
+
     const range = this.maxDb - this.minDb;
     // dB labels
     ctx.fillStyle = '#ffffff65';
@@ -463,8 +597,20 @@ export class SpectrumRenderer {
     if (!enabled) this._peakDb = null;
   }
 
-  setSignalFill(enabled: boolean): void {
-    this.signalFillEnabled = enabled;
+  setSignalFill(mode: SpectrumFillMode): void {
+    this.signalFillMode = mode === 'solid' || mode === 'gradient' ? mode : 'off';
+  }
+
+  /** Use the waterfall's palette for the gradient fill. */
+  setWaterfallTheme(theme: string): void {
+    this.palette = getPalette(theme as WaterfallColorTheme);
+    this.fillGradient = null;
+  }
+
+  /** Match the waterfall's contrast curve in the gradient fill. */
+  setGamma(gamma: number): void {
+    this.gamma = Math.max(0.1, gamma);
+    this.fillGradient = null;
   }
 
   setNoiseFloor(enabled: boolean): void {
@@ -501,6 +647,7 @@ export class SpectrumRenderer {
   setRange(minDb: number, maxDb: number): void {
     this.minDb = minDb;
     this.maxDb = maxDb;
+    this.fillGradient = null;
   }
 
   /**
@@ -540,6 +687,7 @@ export class SpectrumRenderer {
       this.canvas.height = height;
       this._peakDb = null;
       this._pixelDbBuf = null;
+      this.fillGradient = null;
     }
 
     this.ready = true;

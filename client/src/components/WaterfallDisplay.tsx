@@ -5,14 +5,114 @@
 import { Component, onMount, onCleanup, Show, createSignal, For, createEffect, createMemo } from 'solid-js';
 import { engine } from '../engine/sdr-engine.js';
 import { store } from '../store/index.js';
-import { bands, tagColor, TAG_BORDER_COLORS } from '../store/bandplan.js';
-import { isDecoderMode, normalizeBookmarkMode, DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
+import { DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
+import MarkerBar, { MARKER_BAR_HEIGHT } from './MarkerBar.js';
+
+const SignalFillIcon: Component<{ mode: 'off' | 'solid' | 'gradient' }> = (props) => {
+  if (props.mode === 'off') {
+    return (
+      <svg viewBox="0 0 14 10" fill="none" class="w-3.5 h-2.5">
+        <rect x="0.5" y="5.5" width="2" height="4" rx="0.3" stroke="currentColor" stroke-width="0.8" />
+        <rect x="4"   y="2.5" width="2" height="7" rx="0.3" stroke="currentColor" stroke-width="0.8" />
+        <rect x="7.5" y="4"   width="2" height="5.5" rx="0.3" stroke="currentColor" stroke-width="0.8" />
+        <rect x="11"  y="1.5" width="2" height="8" rx="0.3" stroke="currentColor" stroke-width="0.8" />
+      </svg>
+    );
+  }
+
+  if (props.mode === 'gradient') {
+    return (
+      <svg viewBox="0 0 14 10" fill="none" class="w-3.5 h-2.5">
+        <defs>
+          <linearGradient id="signal-fill-icon-gradient" x1="0" y1="1" x2="0" y2="0">
+            <stop offset="0" stop-color="#000000" />
+            <stop offset="0.35" stop-color="#00a2ff" />
+            <stop offset="0.6" stop-color="#00ff88" />
+            <stop offset="0.82" stop-color="#ffcc00" />
+            <stop offset="1" stop-color="#ff5a00" />
+          </linearGradient>
+        </defs>
+        <rect x="0"    y="5"   width="2.5" height="5"   fill="url(#signal-fill-icon-gradient)" rx="0.3" />
+        <rect x="3.5"  y="2"   width="2.5" height="8"   fill="url(#signal-fill-icon-gradient)" rx="0.3" />
+        <rect x="7"    y="3.5" width="2.5" height="6.5" fill="url(#signal-fill-icon-gradient)" rx="0.3" />
+        <rect x="10.5" y="1"   width="2.5" height="9"   fill="url(#signal-fill-icon-gradient)" rx="0.3" />
+      </svg>
+    );
+  }
+
+  return (
+    <svg viewBox="0 0 14 10" fill="none" class="w-3.5 h-2.5">
+      <polyline
+        points="0,7 2,5 4,6.5 6,3 8,4.5 10,2 12,5 14,4"
+        stroke="currentColor"
+        stroke-width="1.2"
+        stroke-linejoin="round"
+        stroke-linecap="round"
+      />
+      <line x1="0" y1="9" x2="14" y2="9" stroke="currentColor" stroke-width="0.8" opacity="0.5" />
+    </svg>
+  );
+};
 
 const WaterfallDisplay: Component = () => {
   let waterfallRef!: HTMLCanvasElement;
   let spectrumRef!: HTMLCanvasElement;
   let containerRef!: HTMLDivElement;
   let tuneOverlayRef!: HTMLCanvasElement;
+
+  // Spectrum plot height is user-resizable by dragging the frequency ruler.
+  const SCALE_H = 26;
+  const MIN_PLOT_H = 50;
+  const MIN_WATERFALL_H = 240;
+  const [plotHeight, setPlotHeight] = createSignal(
+    Number.isFinite(Number(store.spectrumPlotHeight())) ? Number(store.spectrumPlotHeight()) : 120,
+  );
+  const [scaleDragging, setScaleDragging] = createSignal(false);
+  let plotResizeTimer: number | null = null;
+
+  const maxPlotHeight = () => {
+    const total = containerRef?.clientHeight ?? 0;
+    return Math.max(MIN_PLOT_H, total - MARKER_BAR_HEIGHT - SCALE_H - MIN_WATERFALL_H);
+  };
+  const clampPlotHeight = (h: number) => Math.max(MIN_PLOT_H, Math.min(maxPlotHeight(), h));
+
+  const scheduleResize = () => {
+    if (plotResizeTimer !== null) return;
+    plotResizeTimer = window.setTimeout(() => {
+      plotResizeTimer = null;
+      engine.handleResize();
+    }, 60);
+  };
+
+  const startScaleDrag = (e: PointerEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = plotHeight();
+    setScaleDragging(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const next = clampPlotHeight(startH + (ev.clientY - startY));
+      if (next === plotHeight()) return;
+      setPlotHeight(next);
+      scheduleResize();
+    };
+    const onUp = () => {
+      setScaleDragging(false);
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      document.removeEventListener('pointercancel', onUp);
+      store.setSpectrumPlotHeight(plotHeight());
+      if (plotResizeTimer !== null) {
+        clearTimeout(plotResizeTimer);
+        plotResizeTimer = null;
+      }
+      engine.handleResize();
+    };
+
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+    document.addEventListener('pointercancel', onUp);
+  };
 
   // Tooltip state (frequency only — no dB readout, spectrum is in worker)
   const [hoverFreq, setHoverFreq] = createSignal<string | null>(null);
@@ -82,9 +182,6 @@ const WaterfallDisplay: Component = () => {
   const [seekOffset, setSeekOffset] = createSignal(0);
   const [bufferCount, setBufferCount] = createSignal(0);
 
-  // Bookmark ribbon width (tracked via ResizeObserver on containerRef)
-  const [ribbonWidth, setRibbonWidth] = createSignal(0);
-
   // Waterfall drag-to-scrub state
   // mousedown starts potential scrub; only activates after vertical threshold
   let scrubAnchorY: number | null = null;        // clientY at mousedown
@@ -143,7 +240,7 @@ const WaterfallDisplay: Component = () => {
     }
 
     // Bandwidth edge lines (yellow-ish, matching spectrum.ts)
-    ctx.strokeStyle = 'rgba(255,252,98,0.55)';
+    ctx.strokeStyle = 'rgba(255, 0, 255, 0.95)';
     ctx.lineWidth   = 1;
     ctx.setLineDash([]);
     ctx.beginPath();
@@ -151,8 +248,8 @@ const WaterfallDisplay: Component = () => {
     ctx.moveTo(right, 0); ctx.lineTo(right, h);
     ctx.stroke();
 
-    // Centre dashed line — red, sparse
-    ctx.strokeStyle = 'rgba(0,0,0,0.50)';
+    // Centre dashed line — electric magenta, sparse
+    ctx.strokeStyle = 'rgba(255, 0, 255, 0.9)';
     ctx.lineWidth   = 1;
     ctx.setLineDash([3, 9]);
     ctx.beginPath();
@@ -262,18 +359,31 @@ const WaterfallDisplay: Component = () => {
       if (resizeTimer !== null) return;
       resizeTimer = window.setTimeout(() => {
         resizeTimer = null;
+        const total = containerRef.clientHeight;
+        if (total > 0) {
+          const max = Math.max(MIN_PLOT_H, total - MARKER_BAR_HEIGHT - SCALE_H - MIN_WATERFALL_H);
+          if (plotHeight() > max) {
+            setPlotHeight(max);
+            store.setSpectrumPlotHeight(max);
+          }
+        }
         engine.handleResize();
         updateScrollable();
-        setRibbonWidth(containerRef.clientWidth);
       }, 150);
     });
     observer.observe(containerRef);
     requestAnimationFrame(() => {
+      if (containerRef.clientHeight > 0) {
+        const clamped = clampPlotHeight(plotHeight());
+        if (clamped !== plotHeight()) {
+          setPlotHeight(clamped);
+          store.setSpectrumPlotHeight(clamped);
+        }
+      }
       engine.handleResize();
       // Now the worker has real canvas dimensions — safe to send buffered history
       engine.flushPendingHistory();
       updateScrollable();
-      setRibbonWidth(containerRef.clientWidth);
     });
 
     // Poll buffer count so the scrub range max stays current
@@ -322,6 +432,10 @@ const WaterfallDisplay: Component = () => {
     onCleanup(() => {
       observer.disconnect();
       clearInterval(bufferPoll);
+      if (plotResizeTimer !== null) {
+        clearTimeout(plotResizeTimer);
+        plotResizeTimer = null;
+      }
       spectrumRef.removeEventListener('wheel', handleSpectrumWheel as EventListener, wheelOpts);
       waterfallRef.removeEventListener('wheel', handleWaterfallWheel as EventListener, wheelOpts);
       document.removeEventListener('mouseup', handleGlobalMouseUp);
@@ -806,6 +920,12 @@ const WaterfallDisplay: Component = () => {
     engine.setSpectrumAveraging(AVG_STEPS[(AVG_STEPS.indexOf(store.spectrumAveraging()) + 1) % 3]);
   };
 
+  const FILL_MODES: Array<'off' | 'solid' | 'gradient'> = ['off', 'solid', 'gradient'];
+  const nextFill = () => {
+    const next = FILL_MODES[(FILL_MODES.indexOf(store.spectrumSignalFill()) + 1) % FILL_MODES.length];
+    engine.setSpectrumSignalFill(next);
+  };
+
   const dragRect = () => {
     const ds = dragStart(), de = dragEnd();
     if (ds === null || de === null || !isDragging()) return null;
@@ -837,11 +957,15 @@ const WaterfallDisplay: Component = () => {
         </div>
       </Show>
 
-      {/* Bookmark Ribbon — admin + user bookmarks with sankey stems */}
-      <BookmarkRibbon width={ribbonWidth()} />
+      {/* Marker bar — band allocations, bookmarks and listeners */}
+      <MarkerBar />
 
       {/* Spectrum */}
-      <div class="relative h-[120px] min-h-[120px] border-b border-border">
+      <div
+        class="relative border-b border-border flex flex-col"
+        style={{ height: `${plotHeight() + SCALE_H}px`, 'min-height': `${plotHeight() + SCALE_H}px` }}
+      >
+        <div class="relative shrink-0" style={{ height: `${plotHeight()}px` }}>
         <canvas
           ref={spectrumRef!}
           class={`absolute inset-0 w-full h-full ${spectrumCursor()}`}
@@ -883,7 +1007,7 @@ const WaterfallDisplay: Component = () => {
 
         {/* Peak hold */}
         <button class={btnClass(store.spectrumPeakHold())}
-          style={{ top: '6px', left: '12px' }} title="Peak hold"
+          style={{ top: '6px', left: '28px' }} title="Peak hold"
           onClick={() => engine.setSpectrumPeakHold(!store.spectrumPeakHold())}>
           <svg viewBox="0 0 14 10" fill="none" class="w-3.5 h-2.5">
             <polyline points="0,9 3,5 5,7 7,2 9,6 11,4 14,9"
@@ -895,21 +1019,18 @@ const WaterfallDisplay: Component = () => {
           </svg>
         </button>
 
-        {/* Signal fill */}
-        <button class={btnClass(store.spectrumSignalFill())}
-          style={{ top: '6px', left: '44px' }} title="Signal fill"
-          onClick={() => engine.setSpectrumSignalFill(!store.spectrumSignalFill())}>
-          <svg viewBox="0 0 14 10" fill="none" class="w-3.5 h-2.5">
-            <rect x="0"    y="5"   width="2.5" height="5"   fill="currentColor" opacity="0.8" rx="0.3"/>
-            <rect x="3.5"  y="2"   width="2.5" height="8"   fill="currentColor" opacity="0.8" rx="0.3"/>
-            <rect x="7"    y="3.5" width="2.5" height="6.5" fill="currentColor" opacity="0.8" rx="0.3"/>
-            <rect x="10.5" y="1"   width="2.5" height="9"   fill="currentColor" opacity="0.8" rx="0.3"/>
-          </svg>
+        {/* Signal fill: off → solid → palette gradient (default, unhighlighted) */}
+        <button
+          class={btnClass(store.spectrumSignalFill() === 'solid')}
+          style={{ top: '6px', left: '60px' }}
+          title={`Signal fill: ${store.spectrumSignalFill()}${store.spectrumSignalFill() === 'gradient' ? ' (default)' : ''} — click to cycle`}
+          onClick={nextFill}>
+          <SignalFillIcon mode={store.spectrumSignalFill()} />
         </button>
 
         {/* Pause */}
         <button class={btnClass(store.spectrumPaused())}
-          style={{ top: '6px', left: '76px' }}
+          style={{ top: '6px', left: '92px' }}
           title={store.spectrumPaused() ? 'Resume' : 'Freeze spectrum'}
           onClick={() => engine.setSpectrumPaused(!store.spectrumPaused())}>
           <svg viewBox="0 0 14 14" fill="none" class="w-3.5 h-3.5">
@@ -920,7 +1041,7 @@ const WaterfallDisplay: Component = () => {
 
         {/* Averaging */}
         <button class={btnClass(store.spectrumAveraging() !== 'fast')}
-          style={{ top: '6px', left: '108px' }}
+          style={{ top: '6px', left: '124px' }}
           title={`Averaging: ${store.spectrumAveraging()} — click to cycle`}
           onClick={nextAvg}>
           <span class="text-[10px] font-mono font-bold leading-none">
@@ -930,7 +1051,7 @@ const WaterfallDisplay: Component = () => {
 
         {/* Noise floor */}
         <button class={btnClass(store.spectrumNoiseFloor())}
-          style={{ top: '6px', left: '140px' }} title="Noise floor"
+          style={{ top: '6px', left: '156px' }} title="Noise floor"
           onClick={() => engine.setSpectrumNoiseFloor(!store.spectrumNoiseFloor())}>
           <svg viewBox="0 0 14 10" fill="none" class="w-3.5 h-2.5">
             <polyline points="0,7 2,8 4,6.5 6,7.5 8,6 10,7 12,6.5 14,7"
@@ -944,7 +1065,7 @@ const WaterfallDisplay: Component = () => {
 
         {/* Range select — drag to zoom */}
         <button class={btnClass(store.spectrumRangeSelect())}
-          style={{ top: '6px', left: '172px' }}
+          style={{ top: '6px', left: '188px' }}
           title={store.spectrumRangeSelect() ? 'Range select: on — drag to zoom' : 'Range select: off'}
           onClick={() => store.setSpectrumRangeSelect(!store.spectrumRangeSelect())}>
           {/* Icon: bracket-style selection region with arrows pointing inward */}
@@ -961,7 +1082,12 @@ const WaterfallDisplay: Component = () => {
           </svg>
         </button>
 
-        <FrequencyScale />
+        </div>
+
+        <FrequencyScale
+          resizing={scaleDragging()}
+          onResizeStart={startScaleDrag}
+        />
       </div>
 
       {/* Waterfall */}
@@ -1051,418 +1177,171 @@ const WaterfallDisplay: Component = () => {
   );
 };
 
-// ============================================================
-// BookmarkRibbon — shows admin + user bookmarks above spectrum
-// with sankey-style stem lines and stacked collision-free labels.
-// ============================================================
-const RIBBON_H = 24;       // total ribbon height px
-const BANNER_H = 11;       // each label banner height px
-const BANNER_MIN_W = 40;   // minimum banner width px
-const MIN_CHAR_PX = 5.5;   // approx px per char at 9px mono
-const BANNER_MIN_VISIBLE = 20; // min px of banner that must remain unobscured
-// Sankey stem extends this many px below ribbon into the spectrum area
-const STEM_OVERSHOOT = 8;
-
-interface RibbonItem {
-  hz: number;
-  label: string;
-  mode: string;
-  bandwidth: number;
-  source: 'admin' | 'user' | 'decoder';
-  /** false when the server-side mode cannot be demodulated by this client */
-  implemented: boolean;
-}
-
-const BookmarkRibbon: Component<{ width: number }> = (props) => {
-  // Band plan entries visible in current zoom viewport
-  const visibleBands = createMemo(() => {
-    const [zs, ze] = store.spectrumZoom();
-    const sr = store.sampleRate();
-    const cf = store.centerFrequency();
-    const loHz = cf + (zs - 0.5) * sr;
-    const hiHz = cf + (ze - 0.5) * sr;
-    const span = hiHz - loHz;
-    if (span <= 0) return [];
-    return bands()
-      .filter(b => b.upper_bound > loHz && b.lower_bound < hiHz)
-      .map(b => {
-        const clampedLo = Math.max(b.lower_bound, loHz);
-        const clampedHi = Math.min(b.upper_bound, hiHz);
-        return {
-          ...b,
-          leftPct:  ((clampedLo - loHz) / span) * 100,
-          widthPct: ((clampedHi - clampedLo) / span) * 100,
-        };
-      });
-  });
-
-  // Merge admin + user bookmarks visible in current zoom viewport
-  const items = createMemo<RibbonItem[]>(() => {
-    const [zs, ze] = store.spectrumZoom();
-    const sr = store.sampleRate();
-    const cf = store.centerFrequency();
-    const loHz = cf + (zs - 0.5) * sr;
-    const hiHz = cf + (ze - 0.5) * sr;
-    const w = props.width;
-    if (w === 0 || hiHz === loHz) return [];
-
-    const all: RibbonItem[] = [
-      ...store.adminBookmarks()
-        .filter(b => b.frequency >= loHz && b.frequency <= hiHz)
-        .map(b => ({ hz: b.frequency, label: b.name, mode: b.mode, bandwidth: b.bandwidth ?? 0, source: b.source === 'decoder' ? 'decoder' as const : 'admin' as const, implemented: b.implemented !== false })),
-      ...store.bookmarks()
-        .filter(b => b.hz >= loHz && b.hz <= hiHz)
-        .map(b => ({ hz: b.hz, label: b.label, mode: b.decoder ?? b.mode, bandwidth: b.bandwidth, source: 'user' as const, implemented: true })),
-    ];
-    // Sort left→right
-    return all.sort((a, b) => a.hz - b.hz);
-  });
-
-  // Compute placed banners: greedy left-to-right, allow overlap but shift
-  // each banner just enough so at least BANNER_MIN_VISIBLE px is unobscured.
-  const placed = createMemo(() => {
-    const [zs, ze] = store.spectrumZoom();
-    const sr = store.sampleRate();
-    const cf = store.centerFrequency();
-    const loHz = cf + (zs - 0.5) * sr;
-    const hiHz = cf + (ze - 0.5) * sr;
-    const span = hiHz - loHz;
-    // Content width: subtract toggle button column (for banner clamping only)
-    const w = Math.max(0, props.width - RIBBON_H);
-    // Full width for frequency→pixel mapping so stems align with the spectrum canvas
-    const fw = Math.max(0, props.width);
-    if (w === 0 || span === 0) return [];
-
-    let rightEdge = -Infinity; // rightmost placed banner right edge
-
-    return items().map(item => {
-      const stemX = ((item.hz - loHz) / span) * fw;
-      const bannerW = Math.max(BANNER_MIN_W, Math.ceil(item.label.length * MIN_CHAR_PX) + 10);
-
-      // Ideal: centre banner on stemX, clamped to ribbon bounds (excluding toggle button area)
-      let bx = Math.max(0, Math.min(w - bannerW, stemX - bannerW / 2));
-
-      // If this banner would hide more than (bannerW - BANNER_MIN_VISIBLE) px of the
-      // previous one, push it right so the previous banner's right edge minus
-      // BANNER_MIN_VISIBLE is still visible.
-      const minStart = rightEdge - (bannerW - BANNER_MIN_VISIBLE);
-      if (bx < minStart) bx = Math.min(w - bannerW, minStart);
-      bx = Math.max(0, bx);
-
-      rightEdge = bx + bannerW;
-
-      // All banners sit on the same single row at the top of the ribbon
-      const bannerY = 0;
-
-      return { ...item, stemX, bannerX: bx, bannerW, bannerY };
-    });
-  });
-
-  const formatBw = (hz: number) => {
-    if (!hz) return '';
-    if (hz >= 1000) return ` ${(hz / 1000).toFixed(1)}k`;
-    return ` ${hz}`;
-  };
-
-  // Persisted show/hide toggle
-  const STORAGE_KEY = 'node-sdr:ribbon-visible';
-  const [showBanners, setShowBanners] = createSignal(
-    localStorage.getItem(STORAGE_KEY) !== 'false'
-  );
-  const toggleBanners = () => {
-    const next = !showBanners();
-    setShowBanners(next);
-    localStorage.setItem(STORAGE_KEY, String(next));
-  };
-
-  // Render ribbon when there are bookmarks OR visible band plan entries
-  const hasItems = () => items().length > 0 || visibleBands().length > 0;
-
-  return (
-    <Show when={hasItems()}>
-      <div
-        class="relative w-full select-none flex items-center"
-        style={{ height: `${RIBBON_H}px`, 'flex-shrink': '0', overflow: 'visible', background: '#000' }}
-      >
-        {/* Band plan strips — fills entire ribbon bottom, behind banners */}
-        <div class="absolute bottom-0 left-0 right-0 pointer-events-none overflow-hidden"
-          style={{ height: `${RIBBON_H}px` }}
-        >
-          <For each={visibleBands()}>
-            {(b) => {
-              const borderColor = TAG_BORDER_COLORS[b.tags?.[0] ?? ''] ?? 'rgba(238,238,238,0.9)';
-              return (
-                <div
-                  class="absolute top-0 bottom-0"
-                  style={{
-                    left: `${b.leftPct}%`,
-                    width: `${b.widthPct}%`,
-                    background: `linear-gradient(to top, transparent 0%, ${tagColor(b.tags)} 100%)`,
-                    'border-left': `1px solid ${borderColor}`,
-                    'border-right': `1px solid ${borderColor}`,
-                  }}
-                  title={`${b.name}${b.tags?.length ? ' · ' + b.tags.join(', ') : ''}`}
-                />
-              );
-            }}
-          </For>
-          {/* Band name labels for wide enough bands */}
-          <For each={visibleBands().filter(b => b.widthPct > 3)}>
-            {(b) => (
-              <span
-                class="absolute bottom-0 flex items-end justify-center
-                       text-[10px] font-mono text-white overflow-hidden whitespace-nowrap pb-px"
-                style={{
-                  left: `${b.leftPct}%`,
-                  width: `${b.widthPct}%`,
-                  'text-shadow': '0 0 3px rgba(0,0,0,0.9)',
-                }}
-              >
-                {b.name}
-              </span>
-            )}
-          </For>
-        </div>
-
-        {/* Toggle button — rightmost, always visible */}
-        <button
-          onClick={toggleBanners}
-          title={showBanners() ? 'Hide bookmarks' : 'Show bookmarks'}
-          class="absolute flex items-center justify-center shrink-0 cursor-pointer z-10"
-          style={{
-            right: '0',
-            top: '0',
-            width: `${RIBBON_H}px`,
-            height: `${RIBBON_H}px`,
-            background: 'transparent',
-            border: 'none',
-            padding: '0',
-            color: showBanners() ? 'rgba(160,220,255,0.85)' : 'rgba(160,220,255,0.35)',
-          }}
-        >
-          {/* Bookmark icon */}
-          <svg width="13" height="13" viewBox="0 0 24 24" fill={showBanners() ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
-          </svg>
-        </button>
-
-        <Show when={showBanners()}>
-          {/* SVG: sankey curves extend STEM_OVERSHOOT px below ribbon into spectrum */}
-          <svg
-            class="absolute inset-0 pointer-events-none"
-            style={{
-              left: '0',
-              width: '100%',
-              height: `${RIBBON_H + STEM_OVERSHOOT}px`,
-              overflow: 'visible',
-              top: '0',
-            }}
-          >
-            <For each={placed()}>
-              {(p) => {
-                const bCentreX = p.bannerX + p.bannerW / 2;
-                const bBottom = BANNER_H;
-                const stemEnd = RIBBON_H + STEM_OVERSHOOT;
-                const cp1Y = bBottom + (stemEnd - bBottom) * 0.35;
-                const cp2Y = bBottom + (stemEnd - bBottom) * 0.75;
-                const path = `M ${bCentreX} ${bBottom} C ${bCentreX} ${cp1Y}, ${p.stemX} ${cp2Y}, ${p.stemX} ${stemEnd}`;
-                const stroke = p.implemented
-                  ? p.source === 'decoder'
-                    ? 'rgba(74, 163, 255, 0.72)'
-                    : 'var(--sdr-accent)'
-                  : 'color-mix(in srgb, var(--sdr-accent) 40%, transparent)';
-
-                return (
-                  <>
-                   <path d={path} fill="none" stroke={stroke} stroke-width="1" />
-                   <line x1={p.stemX} y1={stemEnd - 4} x2={p.stemX} y2={stemEnd} stroke={stroke} stroke-width="1" />
-                  </>
-                );
-              }}
-            </For>
-          </svg>
-
-          {/* Banner labels — lower freq rendered on top (higher z-index) */}
-          <For each={placed()}>
-            {(p, i) => {
-              const modeLabel = p.mode.toUpperCase();
-              const unimplemented = !p.implemented;
-              const decoderSource = p.source === 'decoder';
-              const accent = decoderSource ? '#4aa3ff' : 'var(--sdr-accent)';
-              const tooltip = `${p.label}\n${(p.hz / 1e6).toFixed(4)} MHz  •  ${modeLabel}${p.bandwidth ? '  •  ' + formatBw(p.bandwidth) + ' Hz BW' : ''}${decoderSource ? '\nRead-only decoder calling frequency' : ''}${unimplemented ? '\n⚠ Mode not supported' : ''}`;
-              // Lower frequency = lower index = higher z-index (rendered on top)
-              const zIdx = placed().length - i();
-
-              return (
-                <div
-                  class="absolute flex items-center justify-center"
-                  style={{
-                    cursor: unimplemented ? 'not-allowed' : 'pointer',
-                    left: `${p.bannerX}px`,
-                    top: `${p.bannerY}px`,
-                    width: `${p.bannerW}px`,
-                    height: `${BANNER_H}px`,
-                    background: '#000',
-                    border: `1px solid ${unimplemented ? 'color-mix(in srgb, var(--sdr-accent) 40%, transparent)' : accent}`,
-                    'border-radius': '2px',
-                    'font-size': '10px',
-                    'font-family': 'JetBrains Mono, monospace',
-                    color: unimplemented ? 'color-mix(in srgb, var(--sdr-accent) 40%, transparent)' : accent,
-                    overflow: 'hidden',
-                    'white-space': 'nowrap',
-                    'text-overflow': 'ellipsis',
-                    padding: '0 3px',
-                    'pointer-events': 'auto',
-                    'z-index': `${zIdx}`,
-                  }}
-                  title={tooltip}
-                  onClick={async () => {
-                    if (!p.implemented) return; // unimplemented mode — tooltip shows warning
-                    if (p.source === 'user') {
-                      const bm = store.bookmarks().find(b => b.hz === p.hz && b.label === p.label);
-                      if (bm) await engine.recallBookmark(bm);
-                      else engine.tune(Math.round(p.hz - store.centerFrequency()));
-                    } else {
-                      if (!engine.isAudioInitialized) await engine.initAudio();
-                      const ab = store.adminBookmarks().find(b => b.frequency === p.hz && b.name === p.label);
-                      if (ab?.mode) {
-                        const mode = normalizeBookmarkMode(ab.mode);
-                        if (isDecoderMode(mode)) {
-                          engine.setDecoder(mode);
-                        } else {
-                          engine.setDecoder('');
-                          engine.setMode(mode as import('../shared/index.js').DemodMode);
-                        }
-                      }
-                      if (ab?.bandwidth) engine.setBandwidth(ab.bandwidth);
-                      engine.tune(Math.round(p.hz - store.centerFrequency()));
-                    }
-                  }}
-                >
-                  {p.label}
-                </div>
-              );
-            }}
-          </For>
-        </Show>
-      </div>
-    </Show>
-  );
-};
-
 // Frequency scale — zoom-aware, with signal markers and band plan overlay
-const FrequencyScale: Component = () => {
-  const formatFreq = (hz: number): string => {
-    const mhz = hz / 1e6;
-    if (mhz >= 1000) return `${(mhz / 1000).toFixed(3)} G`;
-    if (mhz >= 1) return `${mhz.toFixed(3)}`;
-    return `${(hz / 1000).toFixed(1)} k`;
-  };
-
-  const [labelCount, setLabelCount] = createSignal(5);
+const FrequencyScale: Component<{
+  resizing: boolean;
+  onResizeStart: (e: PointerEvent) => void;
+}> = (props) => {
   let scaleBarRef!: HTMLDivElement;
+  const [scaleWidth, setScaleWidth] = createSignal(0);
 
   onMount(() => {
-    const updateCount = (width: number) => {
-      // Odd numbers keep the centre label perfectly centred
-      if (width >= 1200) setLabelCount(15);
-      else if (width >= 900) setLabelCount(11);
-      else if (width >= 600) setLabelCount(9);
-      else if (width >= 400) setLabelCount(7);
-      else setLabelCount(5);
-    };
     const ro = new ResizeObserver(entries => {
-      const w = entries[0]?.contentRect.width ?? scaleBarRef.offsetWidth;
-      updateCount(w);
+      setScaleWidth(entries[0]?.contentRect.width ?? scaleBarRef.offsetWidth);
     });
     ro.observe(scaleBarRef);
-    updateCount(scaleBarRef.offsetWidth);
+    setScaleWidth(scaleBarRef.offsetWidth);
     onCleanup(() => ro.disconnect());
   });
 
-  // Derive N evenly-spaced label frequencies across the current zoom viewport
-  const viewHz = () => {
+  const viewRange = () => {
     const [zs, ze] = store.spectrumZoom();
     const sr = store.sampleRate();
     const cf = store.centerFrequency();
-    const lo = cf + (zs - 0.5) * sr;
-    const hi = cf + (ze - 0.5) * sr;
-    const span = hi - lo;
-    const n = labelCount();
-    return Array.from({ length: n }, (_, i) => lo + span * (i / (n - 1)));
+    return {
+      lo: cf + (zs - 0.5) * sr,
+      hi: cf + (ze - 0.5) * sr,
+      span: (ze - zs) * sr,
+    };
   };
 
-  // Signal markers visible within zoom viewport
-  const visibleMarkers = () => {
-    const [zs, ze] = store.spectrumZoom();
-    const sr = store.sampleRate();
-    const cf = store.centerFrequency();
-    const loHz = cf + (zs - 0.5) * sr;
-    const hiHz = cf + (ze - 0.5) * sr;
-    return store.signalMarkers()
-      .filter(hz => hz >= loHz && hz <= hiHz)
-      .map(hz => ({
+  // Round-frequency ticks: a 1 / 2 / 2.5 / 5 × 10^n major step chosen for about
+  // one label per 110 px, with four minor divisions between majors. This is the
+  // same algorithm ka9q_ubersdr uses, so labels land on readable frequencies
+  // rather than arbitrary fractions of the viewport.
+  const ticks = createMemo(() => {
+    const { lo, hi, span } = viewRange();
+    const width = scaleWidth();
+    if (!(span > 0) || !(width > 0)) return [];
+
+    const target = Math.max(2, Math.floor(width / 110));
+    const rough = span / target;
+    const power = Math.pow(10, Math.floor(Math.log10(rough)));
+    const mult = [1, 2, 2.5, 5, 10].find(m => power * m >= rough) ?? 10;
+    const step = power * mult;
+    const minor = step / 5;
+
+    const first = Math.ceil(lo / minor);
+    const last = Math.floor(hi / minor);
+    const out: Array<{ hz: number; pct: number; major: boolean; step: number }> = [];
+    for (let i = first; i <= last; i++) {
+      const hz = i * minor;
+      out.push({
         hz,
-        pct: ((hz - loHz) / (hiHz - loHz)) * 100,
-      }));
+        pct: ((hz - lo) / span) * 100,
+        major: i % 5 === 0,
+        step,
+      });
+    }
+    return out;
+  });
+
+  // Pick the unit from the frequency and the decimals from the major step, so a
+  // 2.5 kHz step shows 132.0025 MHz rather than repeating a rounded label.
+  const formatScaleFreq = (hz: number, step: number): string => {
+    const abs = Math.abs(hz);
+    const unit = abs >= 1e9 ? 1e9 : abs >= 1e6 ? 1e6 : abs >= 1e3 ? 1e3 : 1;
+    const unitName = unit === 1e9 ? 'GHz' : unit === 1e6 ? 'MHz' : unit === 1e3 ? 'kHz' : 'Hz';
+    const unitStep = step / unit;
+    let decimals = 0;
+    while (decimals < 4 && Math.abs(Number(unitStep.toFixed(decimals)) - unitStep) > 1e-9) {
+      decimals++;
+    }
+    return `${(hz / unit).toFixed(decimals)} ${unitName}`;
   };
+
+  // Bookmark signal markers visible within the zoom viewport.
+  const visibleMarkers = () => {
+    const { lo, hi, span } = viewRange();
+    if (!(span > 0)) return [];
+    return store.signalMarkers()
+      .filter(hz => hz >= lo && hz <= hi)
+      .map(hz => ({ hz, pct: ((hz - lo) / span) * 100 }));
+  };
+
+  const tunedPct = () => {
+    const { lo, hi, span } = viewRange();
+    const hz = store.tunedFrequency();
+    if (!(span > 0) || hz < lo || hz > hi) return null;
+    return ((hz - lo) / span) * 100;
+  };
+
+  const labelShift = (pct: number) =>
+    pct < 4 ? 'translateX(0)' : pct > 96 ? 'translateX(-100%)' : 'translateX(-50%)';
 
   return (
-    <>
-      {/* Frequency labels + ticks + signal markers — bottom of spectrum */}
-      <div class="absolute bottom-0 left-0 right-0 pointer-events-none">
-        <div ref={scaleBarRef!} class="relative h-4 bg-sdr-base/80 border-t border-border/50">
-          <For each={viewHz()}>
-            {(hz, i) => {
-              const n = labelCount();
-              const pct = (i() / (n - 1)) * 100;
-              const isCentre = i() === Math.floor(n / 2);
-              const isMinor = i() % 2 !== 0; // odd indices = minor tick, no label
-              return (
-                <>
-                  {/* Tick mark */}
-                  <div
-                    class="absolute bottom-0 w-px"
-                    style={{
-                      left: `${pct}%`,
-                      height: isMinor ? '4px' : '6px',
-                      background: isCentre
-                        ? 'var(--color-text-secondary, rgba(200,200,200,0.9))'
-                        : 'rgba(150,150,150,0.5)',
-                    }}
-                  />
-                  {/* Label — major ticks only */}
-                  <Show when={!isMinor}>
-                    <span
-                      class="absolute bottom-[7px] text-[10px] font-mono leading-none"
-                      style={{
-                        left: `${pct}%`,
-                        transform: 'translateX(-50%)',
-                        color: isCentre
-                          ? 'var(--color-text-secondary, rgba(200,200,200,0.9))'
-                          : 'var(--color-text-dim, rgba(120,120,120,0.8))',
-                      }}
-                    >
-                      {formatFreq(hz)}
-                    </span>
-                  </Show>
-                </>
-              );
-            }}
-          </For>
-          {/* Signal marker ticks */}
-          <For each={visibleMarkers()}>
-            {(m) => (
-              <div
-                class="absolute top-0 bottom-0 w-px bg-amber opacity-70"
-                style={{ left: `${m.pct}%` }}
-                title={formatFreq(m.hz)}
-              />
-            )}
-          </For>
-        </div>
-      </div>
-    </>
+    <div
+      ref={scaleBarRef!}
+      class={`group relative h-[26px] shrink-0 bg-sdr-base border-t
+              select-none touch-none cursor-ns-resize pointer-events-auto
+              transition-colors
+              ${props.resizing
+                ? 'bg-sdr-active border-t-[var(--sdr-accent)]'
+                : 'border-border/50 hover:bg-sdr-hover hover:border-t-[var(--sdr-accent)]'}`}
+      onPointerDown={props.onResizeStart}
+      title="Drag to resize the spectrum"
+    >
+      {/* Splitter grip on the boundary line. */}
+      <div
+        class={`absolute left-1/2 top-0 -translate-x-1/2 -translate-y-1/2
+                w-10 h-[3px] rounded-full pointer-events-none transition-colors
+                ${props.resizing ? 'bg-[var(--sdr-accent)]' : 'bg-border group-hover:bg-[var(--sdr-accent)]'}`}
+      />
+
+      {/* Bookmark signal markers under the ticks and labels. */}
+      <For each={visibleMarkers()}>
+        {(m) => (
+          <div
+            class="absolute top-0 bottom-0 w-px bg-amber opacity-50"
+            style={{ left: `${m.pct}%` }}
+            title={formatScaleFreq(m.hz, 1)}
+          />
+        )}
+      </For>
+
+      <For each={ticks()}>
+        {(t) => (
+          <>
+            <div
+              class="absolute top-0 w-px"
+              style={{
+                left: `${t.pct}%`,
+                height: t.major ? '9px' : '5px',
+                background: t.major
+                  ? 'var(--color-text-secondary, rgba(200,200,200,0.9))'
+                  : 'rgba(150,150,150,0.5)',
+              }}
+            />
+            <Show when={t.major}>
+              <span
+                class="absolute top-[12px] text-[10px] font-mono leading-none whitespace-nowrap"
+                style={{
+                  left: `${t.pct}%`,
+                  transform: labelShift(t.pct),
+                  color: 'var(--color-text-secondary, rgba(200,200,200,0.9))',
+                }}
+              >
+                {formatScaleFreq(t.hz, t.step)}
+              </span>
+            </Show>
+          </>
+        )}
+      </For>
+
+      {/* Tuned-frequency pip, matching the magenta tuner dial. */}
+      <Show when={tunedPct() !== null}>
+        <div
+          class="absolute top-0 w-0 h-0"
+          style={{
+            left: `${tunedPct()}%`,
+            transform: 'translateX(-50%)',
+            'border-left': '4px solid transparent',
+            'border-right': '4px solid transparent',
+            'border-top': '7px solid #ff00ff',
+          }}
+        />
+      </Show>
+    </div>
   );
 };
 

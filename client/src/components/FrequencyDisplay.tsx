@@ -78,7 +78,7 @@ function parseFreqEntries(dotStr: string): FreqEntry[] {
   return result;
 }
 
-const FrequencyDisplay: Component = () => {
+const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
   const freqStr = createMemo(() => formatFrequencyDotted(store.tunedFrequency()));
 
   // Flat entries: digits + dots with per-digit step information
@@ -176,12 +176,13 @@ const FrequencyDisplay: Component = () => {
   });
 
   return (
-    <div class="sdr-panel relative overflow-hidden">
+    <div class={`relative overflow-hidden ${props.embedded ? '' : 'sdr-panel'}`}>
       <div class="sdr-scanlines" />
       <div class="sdr-dot-grid" />
 
-      {/* RDS info — absolute bottom-right */}
+      {/* RDS info — absolute bottom-right (the waterfall shows it in the sidebar) */}
       {(() => {
+        if (props.embedded) return null;
         const clean = (s: string) => s.replace(/[\x00-\x1f]/g, '').trim();
         const label = () => clean(store.rdsPs()) || clean(store.rdsRt()) || clean(store.rdsPty());
         return (
@@ -203,7 +204,7 @@ const FrequencyDisplay: Component = () => {
       })()}
 
       <div class="p-2">
-        <div class="flex items-center gap-2 mb-1 flex-wrap">
+        <div class="flex items-center gap-2 mb-1 flex-wrap justify-center">
           <div class="text-[9px] font-mono uppercase tracking-[0.15em] text-text-dim shrink-0">
             VFO Frequency
           </div>
@@ -215,32 +216,13 @@ const FrequencyDisplay: Component = () => {
           <span class="text-[9px] font-mono text-text-dim shrink-0">
             {store.tuneOffset() >= 0 ? '+' : ''}{(store.tuneOffset() / 1000).toFixed(1)} kHz
           </span>
-          <span class="text-border text-[9px]">|</span>
-          <select
-            class="bg-transparent border-none text-text-dim hover:text-text-secondary focus:text-cyan
-                   focus:outline-none cursor-pointer text-[9px] font-mono uppercase tracking-[0.1em]
-                   px-0.5 py-0 shrink-0"
-            value={store.tuningStep()}
-            onChange={(e) => {
-              store.setTuningStep(parseInt(e.currentTarget.value) || 0);
-              e.currentTarget.blur();
-            }}
-          >
-            <For each={TUNING_STEPS}>
-              {(opt) => (
-                <option value={opt.value}>
-                  {opt.value === 0 ? `Auto (${formatStep(store.bandwidth())})` : opt.label}
-                </option>
-              )}
-            </For>
-          </select>
         </div>
 
-        {/* Frequency digits — constrained to digits width */}
-        <div class="inline-flex flex-col">
+        {/* Frequency digits — centred in the panel */}
+        <div class="flex flex-col items-center">
           {/* Frequency digits — one <span> per character */}
           <div
-            class="font-display text-4xl tracking-wider leading-none select-none"
+            class={`font-display ${props.embedded ? 'text-3xl' : 'text-4xl'} tracking-tight leading-none select-none`}
             style={{ color: 'var(--sdr-freq-color)' }}
           >
             <For each={freqEntries()}>
@@ -249,7 +231,7 @@ const FrequencyDisplay: Component = () => {
                   when={entry.kind === 'digit'}
                   fallback={
                     /* dot separator */
-                    <span class="text-text-dim mx-0.5">.</span>
+                    <span class="text-text-dim mx-px">.</span>
                   }
                 >
                   {/* individual digit */}
@@ -286,16 +268,60 @@ const FrequencyDisplay: Component = () => {
               </Show>
             </span>
           </div>
-
-
         </div>
+
+          {/* Tuning step: − [dropdown] + quick dials, centred under the digits */}
+          <div class="mt-2 flex w-full items-center justify-center gap-2">
+            <button
+              class="w-7 h-7 flex items-center justify-center rounded-sm border border-border
+                     text-text-dim hover:text-cyan hover:border-cyan transition-colors
+                     text-[14px] font-mono leading-none"
+              onClick={() => engine_tune_stepped(-getEffectiveStep())}
+              title="Step frequency down"
+              aria-label="Step frequency down"
+            >
+              −
+            </button>
+            <select
+              class="h-7 min-w-[86px] bg-transparent border border-border rounded-sm px-1
+                     text-[9px] font-mono text-text-secondary uppercase tracking-[0.06em]
+                     hover:text-cyan hover:border-cyan focus:text-cyan focus:outline-none
+                     cursor-pointer text-center"
+              value={store.tuningStep()}
+              onChange={(e) => {
+                store.setTuningStep(parseInt(e.currentTarget.value) || 0);
+                e.currentTarget.blur();
+              }}
+              title="Tuning step"
+              aria-label="Tuning step"
+            >
+              <For each={TUNING_STEPS}>
+                {(opt) => (
+                  <option value={opt.value}>
+                    {opt.value === 0 ? `Auto (${formatStep(store.bandwidth())})` : opt.label}
+                  </option>
+                )}
+              </For>
+            </select>
+            <button
+              class="w-7 h-7 flex items-center justify-center rounded-sm border border-border
+                     text-text-dim hover:text-cyan hover:border-cyan transition-colors
+                     text-[14px] font-mono leading-none"
+              onClick={() => engine_tune_stepped(getEffectiveStep())}
+              title="Step frequency up"
+              aria-label="Step frequency up"
+            >
+              +
+            </button>
+          </div>
 
       </div>
     </div>
   );
 };
 
-// Helper to tune relative from current offset, snapping to the tuning step (keyboard only)
+// Helper to tune relative from current offset, snapping to the tuning step
+// (keyboard arrows and the ± quick-step buttons).
 function engine_tune_stepped(deltaHz: number): void {
   const { engine } = await_engine();
   const step = getEffectiveStep();

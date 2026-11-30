@@ -12,23 +12,27 @@
 //     width: number, height: number, dpr: number,
 //     minDb: number, maxDb: number,
 //     accentColor?: string,
-//     peakHold?: boolean, signalFill?: boolean,
-//     noiseFloor?: boolean, smoothingAlpha?: number }
+//     peakHold?: boolean, signalFill?: 'off' | 'solid' | 'gradient',
+//     noiseFloor?: boolean, smoothingAlpha?: number,
+//     waterfallTheme?: string, gamma?: number }
 //     (canvas is transferred)
 //
 //   { type: 'frame', fftData: Float32Array,
 //     tuneOffset: number, bandwidth: number, sampleRate: number,
+//     centerFrequency?: number, snr?: number,
 //     sideband?: 'both' | 'upper' | 'lower' | 'none',
 //     decoderStartOffset?: number | null, decoderEndOffset?: number | null }
 //     (fftData transferred)
 //
 //   { type: 'set-range', minDb: number, maxDb: number }
 //   { type: 'set-peak-hold', enabled: boolean }
-//   { type: 'set-signal-fill', enabled: boolean }
+//   { type: 'set-signal-fill', mode: 'off' | 'solid' | 'gradient' }
 //   { type: 'set-pause', enabled: boolean }
 //   { type: 'set-smoothing', alpha: number }
 //   { type: 'set-noise-floor', enabled: boolean }
 //   { type: 'set-accent-color', color: string }
+//   { type: 'set-waterfall-theme', theme: string }
+//   { type: 'set-gamma', gamma: number }
 //   { type: 'set-zoom', start: number, end: number }
 //   { type: 'reset-zoom' }
 //   { type: 'resize', width: number, height: number, dpr: number }
@@ -55,9 +59,11 @@ self.onmessage = (e: MessageEvent) => {
       canvas.height = msg.height * dpr;
       renderer = new SpectrumRenderer(canvas, msg.minDb ?? -120, msg.maxDb ?? -40, msg.accentColor);
       if (msg.peakHold) renderer.setPeakHold(true);
-      if (msg.signalFill) renderer.setSignalFill(true);
+      if (msg.signalFill) renderer.setSignalFill(msg.signalFill);
       if (msg.noiseFloor) renderer.setNoiseFloor(true);
       if (msg.smoothingAlpha) renderer.setSmoothing(msg.smoothingAlpha);
+      if (msg.waterfallTheme) renderer.setWaterfallTheme(msg.waterfallTheme);
+      if (typeof msg.gamma === 'number') renderer.setGamma(msg.gamma);
       renderer.resize(msg.width * dpr, msg.height * dpr);
       break;
     }
@@ -71,6 +77,8 @@ self.onmessage = (e: MessageEvent) => {
         msg.bandwidth as number,
         msg.sampleRate as number,
         (msg.sideband as 'both' | 'upper' | 'lower' | 'none' | undefined) ?? 'both',
+        msg.centerFrequency as number | undefined,
+        msg.snr as number | undefined,
       );
       if (
         typeof msg.decoderStartOffset === 'number' &&
@@ -96,7 +104,7 @@ self.onmessage = (e: MessageEvent) => {
     }
 
     case 'set-signal-fill': {
-      renderer?.setSignalFill(msg.enabled);
+      renderer?.setSignalFill(msg.mode);
       break;
     }
 
@@ -117,6 +125,16 @@ self.onmessage = (e: MessageEvent) => {
 
     case 'set-accent-color': {
       renderer?.setAccentColor(msg.color);
+      break;
+    }
+
+    case 'set-waterfall-theme': {
+      renderer?.setWaterfallTheme(msg.theme);
+      break;
+    }
+
+    case 'set-gamma': {
+      renderer?.setGamma(msg.gamma);
       break;
     }
 

@@ -14,6 +14,7 @@
 export class AudioEngine {
   private audioCtx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
+  private sinkId = '';
   private workletNode: AudioWorkletNode | null = null;
   private pannerNode: StereoPannerNode | null = null;
   private eqLowNode: BiquadFilterNode | null = null;
@@ -469,6 +470,7 @@ export class AudioEngine {
       if (this.audioCtx.state !== 'running') {
         await this.audioCtx.resume();
       }
+      await this.applySinkId();
       this.initialized = true;
     } finally {
       // Delay revocation: Firefox Android may still reference the blob URL in its
@@ -744,6 +746,18 @@ export class AudioEngine {
     if (this.audioCtx?.state === 'suspended') {
       await this.audioCtx.resume();
     }
+    await this.applySinkId();
+  }
+
+  /** Apply the preferred output device to the current context, if any. */
+  private async applySinkId(): Promise<void> {
+    if (!this.sinkId || !this.audioCtx) return;
+    try {
+      const ctx = this.audioCtx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+      await ctx.setSinkId?.(this.sinkId);
+    } catch {
+      /* device unavailable — keep the default output */
+    }
   }
 
   get isInitialized(): boolean {
@@ -757,6 +771,78 @@ export class AudioEngine {
   /** Returns [leftAnalyser, rightAnalyser] for per-channel VU metering. Both null until initialized. */
   getAnalysersLR(): [AnalyserNode | null, AnalyserNode | null] {
     return [this.analyserNodeL, this.analyserNodeR];
+  }
+
+  /**
+   * Create a dedicated analyser tap on the final audio output.
+   *
+   * The scope needs a long time-domain window and a configurable FFT without
+   * disturbing the VU meters' fixed 1024-sample analysers.
+   */
+  createAnalyser(fftSize: number): AnalyserNode | null {
+    if (!this.audioCtx || !this.gainNode) return null;
+    const analyser = this.audioCtx.createAnalyser();
+    analyser.fftSize = Math.max(256, Math.min(32768, fftSize));
+    analyser.smoothingTimeConstant = 0;
+    this.gainNode.connect(analyser);
+    return analyser;
+  }
+
+  releaseAnalyser(analyser: AnalyserNode): void {
+    try {
+      this.gainNode?.disconnect(analyser);
+    } catch {
+      /* already disconnected */
+    }
+  }
+
+  /** True when this browser can route an AudioContext to a chosen output. */
+  supportsOutputSelection(): boolean {
+    return typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype;
+  }
+
+  /**
+   * Choose the audio output. Safe before audio initialization: the id is kept
+   * and applied when the AudioContext is created.
+   */
+  async setOutputDevice(deviceId: string): Promise<boolean> {
+    if (!this.supportsOutputSelection()) return false;
+    const previous = this.sinkId;
+    this.sinkId = deviceId;
+    if (!this.audioCtx) return true;
+    try {
+      const ctx = this.audioCtx as AudioContext & { setSinkId: (id: string) => Promise<void> };
+      await ctx.setSinkId(deviceId || '');
+      return true;
+    } catch {
+      this.sinkId = previous;
+      return false;
+    }
+  }
+
+  /**
+   * Tap the audio before the master volume/mute, for speech-to-text.
+   * Returns a disposer, or null until audio has been initialized.
+   */
+  createPcmTap(onSamples: (samples: Float32Array, sampleRate: number) => void): (() => void) | null {
+    if (!this.audioCtx || !this.compressorNode) return null;
+    const ctx = this.audioCtx;
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const sink = ctx.createGain();
+    sink.gain.value = 0;
+    processor.onaudioprocess = (e) => {
+      const input = e.inputBuffer.getChannelData(0);
+      onSamples(new Float32Array(input), ctx.sampleRate);
+    };
+    this.compressorNode.connect(processor);
+    processor.connect(sink);
+    sink.connect(ctx.destination);
+    return () => {
+      processor.onaudioprocess = null;
+      try { this.compressorNode?.disconnect(processor); } catch { /* already gone */ }
+      try { processor.disconnect(); } catch { /* already gone */ }
+      try { sink.disconnect(); } catch { /* already gone */ }
+    };
   }
 
   getCompressor(): DynamicsCompressorNode | null {

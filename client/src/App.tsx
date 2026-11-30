@@ -11,10 +11,12 @@ import { gridFromLatLon } from '~/shared';
 import WaterfallDisplay from './components/WaterfallDisplay.js';
 import DecoderDisplay from './components/DecoderDisplay.js';
 import SignalAnalysis from './components/SignalAnalysis.js';
+import SpeechToText from './components/SpeechToText.js';
 import SignalIdentifier from './components/SignalIdentifier.js';
-import FrequencyDisplay from './components/FrequencyDisplay.js';
-import UserRibbon from './components/UserRibbon.js';
-import ControlPanel from './components/ControlPanel.js';
+import ControlPanel, { SignalPanel, AudioControls, CodecSettings } from './components/ControlPanel.js';
+import WorldClocks from './components/WorldClocks.js';
+import AudioScope from './components/AudioScope.js';
+import SidebarShell from './components/SidebarShell.js';
 import ConnectionOverlay from './components/ConnectionOverlay.js';
 
 const App: Component = () => {
@@ -490,29 +492,25 @@ const App: Component = () => {
         {/* Connection state overlay */}
         <ConnectionOverlay />
 
-        {/* ── Sidebar (mobile: full-width AFTER waterfall via order / desktop: 300px left column) ── */}
-        <Show when={store.sidebarOpen()}>
-          <aside class="order-last md:order-none w-full md:w-[300px] bg-sdr-surface border-t md:border-t-0 md:border-r border-border md:overflow-y-auto md:shrink-0">
-            <ControlPanel />
-          </aside>
-        </Show>
+        {/* ── Left sidebar ── */}
+        <SidebarShell
+          side="left"
+          title="Left Panel"
+          open={store.sidebarOpen()}
+          onToggle={() => store.setSidebarOpen(!store.sidebarOpen())}
+        >
+          <ControlPanel />
+        </SidebarShell>
 
         {/* ── Main display column ── */}
         <div class="md:flex-1 md:flex md:flex-col md:min-w-0 md:min-h-0">
-
-          {/* Frequency Display */}
-          <div class="p-2 pb-0">
-            <FrequencyDisplay />
-          </div>
-
-          <UserRibbon />
 
           {/* Main waterfall, split with the active workspace(s) */}
           <div class="md:flex-1 md:min-h-0 p-2 flex flex-col gap-2" style="min-height: 50vh">
             {/* One workspace (or none): keep the waterfall + spectrum on top. */}
             <Show when={!bothWorkspaces()}>
               <div class={`flex-1 min-h-0 rounded-md overflow-hidden border border-border bg-black flex flex-col ${
-                store.decoderPanelOpen() || store.analysisPanelOpen() ? 'min-h-[240px]' : ''
+                store.decoderPanelOpen() || store.analysisPanelOpen() || store.sttPanelOpen() ? 'min-h-[240px]' : ''
               }`}>
                 <WaterfallDisplay />
               </div>
@@ -528,8 +526,29 @@ const App: Component = () => {
                 <SignalAnalysis />
               </div>
             </Show>
+            <Show when={store.sttPanelOpen()}>
+              <div class="flex-1 min-h-[240px] md:min-h-0 rounded-md overflow-hidden border border-border bg-black">
+                <SpeechToText />
+              </div>
+            </Show>
           </div>
         </div>
+
+        {/* ── Right sidebar ── */}
+        <SidebarShell
+          side="right"
+          title="Right Panel"
+          open={store.rightSidebarOpen()}
+          onToggle={() => store.setRightSidebarOpen(!store.rightSidebarOpen())}
+        >
+          <div class="flex flex-col gap-3">
+            <SignalPanel />
+            <AudioControls />
+            <AudioScope />
+            <CodecSettings />
+            <WorldClocks />
+          </div>
+        </SidebarShell>
       </div>
 
       {/* Bottom Status Bar */}

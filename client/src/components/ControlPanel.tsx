@@ -6,38 +6,26 @@ import { Component, For, Show, createSignal, createResource, onMount, onCleanup,
 import { store } from '../store/index.js';
 import type { Bookmark } from '../store/index.js';
 import { engine } from '../engine/sdr-engine.js';
-import { DEMOD_MODES } from '~/shared';
+import { DEMOD_MODES, formatFrequencyDotted } from '~/shared';
 import type { CodecType, FftCodecType, IqCodecType, DemodMode, DongleInfo, DongleProfile, WaterfallColorTheme } from '~/shared';
 import { getPaletteNames } from '../engine/palettes.js';
 import type { ModQuality } from '../engine/analysis.js';
+import FrequencyDisplay from './FrequencyDisplay.js';
 
 const ControlPanel: Component = () => {
   return (
-    <div class="flex flex-col gap-3 p-3 overflow-y-auto h-full">
-      {/* S-Meter — fixed width centred on mobile, full width on desktop */}
-      <div class="flex justify-center md:block">
-        <div class="w-full max-w-[300px] md:max-w-none">
-          <SMeter />
-        </div>
-      </div>
+    <div class="flex flex-col gap-3">
+      {/* Receiver — frequency control + demodulation */}
+      <ReceiverPanel />
 
       {/* Dongle & Profile Selector */}
       <DongleProfileSelector />
-
-      {/* Mode Selector */}
-      <ModeSelector />
-
-      {/* Audio Controls */}
-      <AudioControls />
 
       {/* Noise Reduction */}
       <NoiseReduction />
 
       {/* Waterfall Settings */}
       <WaterfallSettings />
-
-      {/* Codec Settings */}
-      <CodecSettings />
 
       {/* Frequency Bookmarks */}
       <Bookmarks />
@@ -378,7 +366,7 @@ const AudioSpectrum: Component<{ audioOpen: () => boolean }> = (props) => {
 
 // ---- Dongle & Profile Selector (fancy dropdown) ----
 
-const DongleProfileSelector: Component = () => {
+export const DongleProfileSelector: Component = () => {
   const [open, setOpen] = createSignal(false);
   const [profileMap, setProfileMap] = createSignal<Record<string, DongleProfile[]>>({});
 
@@ -627,7 +615,7 @@ const DongleProfileSelector: Component = () => {
   );
 };
 
-const ModeSelector: Component = () => {
+export const ReceiverPanel: Component = () => {
   const modes: DemodMode[] = ['wfm', 'nfm', 'am', 'sam', 'am-stereo', 'usb', 'lsb', 'cw', 'raw'];
   const [open, setOpen] = createSignal(true);
 
@@ -636,12 +624,9 @@ const ModeSelector: Component = () => {
       engine.setDecoder('');
       store.setDecoderPanelOpen(false);
     } else {
+      store.setSttPanelOpen(false);
       store.setDecoderPanelOpen(true);
     }
-  };
-
-  const toggleAnalysisPanel = () => {
-    store.setAnalysisPanelOpen(!store.analysisPanelOpen());
   };
 
   return (
@@ -650,16 +635,31 @@ const ModeSelector: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
-        <span>Demodulation</span>
+        <svg
+          class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none" />
+          <path d="M3 3a7 7 0 0 0 0 10M13 3a7 7 0 0 1 0 10M5.5 5.5a3.5 3.5 0 0 0 0 5M10.5 5.5a3.5 3.5 0 0 1 0 5" />
+        </svg>
+        <span>Receiver</span>
         <Show when={!open()}>
-          <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
+          <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal whitespace-nowrap">
+            {formatFrequencyDotted(store.tunedFrequency())} Hz
+            <span class="text-text-dim mx-1">·</span>
             {DEMOD_MODES[store.mode()]?.shortName ?? ''}
           </span>
         </Show>
         <span class={`ml-auto text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
       </div>
       <Show when={open()}>
-        <div class="p-2">
+        <FrequencyDisplay embedded />
+        <div class="border-t border-border/50 p-2">
         <div class="flex flex-wrap gap-2">
           <For each={modes}>
             {(mode) => (
@@ -677,55 +677,29 @@ const ModeSelector: Component = () => {
           {DEMOD_MODES[store.mode()]?.description ?? ''}
         </div>
 
-        {/* Filter Bandwidth + Squelch — side by side */}
-        <div class="mt-3 pt-2 border-t border-border/40 flex gap-3">
-          {/* Filter Bandwidth */}
-          <div class="flex-1 min-w-0">
-            <div class="flex justify-between items-center mb-1">
-              <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
-                Filter BW
-              </label>
-              <span class="text-[10px] font-mono text-text-dim">
-                {(store.bandwidth() / 1000).toFixed(1)} kHz
-              </span>
-            </div>
-            <input
-              type="range"
-              aria-label="Filter bandwidth"
-              min={DEMOD_MODES[store.mode()]?.bandwidthRange[0] ?? 100}
-              max={DEMOD_MODES[store.mode()]?.bandwidthRange[1] ?? 200000}
-              step={100}
-              value={store.bandwidth()}
-              onInput={(e) => engine.setBandwidth(parseInt(e.currentTarget.value))}
-              class="sdr-range w-full"
-            />
+        {/* Filter Bandwidth */}
+        <div class="mt-3 pt-2 border-t border-border/40">
+          <div class="flex justify-between items-center mb-1">
+            <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
+              Filter BW
+            </label>
+            <span class="text-[10px] font-mono text-text-dim">
+              {(store.bandwidth() / 1000).toFixed(1)} kHz
+            </span>
           </div>
-          {/* Squelch */}
-          <div class="flex-1 min-w-0">
-            <div class="flex justify-between items-center mb-1">
-              <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
-                Squelch
-              </label>
-              <span class="text-[10px] font-mono text-text-dim">
-                {store.squelch() !== null ? `${store.squelch()} dB` : 'Off'}
-              </span>
-            </div>
-            <input
-              type="range"
-              aria-label="Squelch threshold"
-              min={-80}
-              max={0}
-              value={store.squelch() ?? -80}
-              onInput={(e) => {
-                const val = parseInt(e.currentTarget.value);
-                engine.setSquelch(val <= -80 ? null : val);
-              }}
-              class="sdr-range w-full"
-            />
-          </div>
+          <input
+            type="range"
+            aria-label="Filter bandwidth"
+            min={DEMOD_MODES[store.mode()]?.bandwidthRange[0] ?? 100}
+            max={DEMOD_MODES[store.mode()]?.bandwidthRange[1] ?? 200000}
+            step={100}
+            value={store.bandwidth()}
+            onInput={(e) => engine.setBandwidth(parseInt(e.currentTarget.value))}
+            class="sdr-range w-full"
+          />
         </div>
 
-        {/* Workspace toggles: decode table or expert signal analysis */}
+        {/* Workspace toggle: decoding table */}
         <div class="mt-3 pt-2 border-t border-border/40 flex flex-col gap-1.5">
           <button
             class={`mil-btn flex-row w-full items-center justify-between ${store.decoderPanelOpen() ? 'active' : ''}`}
@@ -737,16 +711,6 @@ const ModeSelector: Component = () => {
               {store.decoderPanelOpen() ? 'ON' : 'OFF'}
             </span>
           </button>
-          <button
-            class={`mil-btn flex-row w-full items-center justify-between ${store.analysisPanelOpen() ? 'active' : ''}`}
-            onClick={toggleAnalysisPanel}
-            title="Show or hide the signal analysis workspace below the waterfall"
-          >
-            <span>Signal Analysis</span>
-            <span class={`text-[9px] tracking-wider ${store.analysisPanelOpen() ? 'text-cyan' : 'text-text-dim'}`}>
-              {store.analysisPanelOpen() ? 'ON' : 'OFF'}
-            </span>
-          </button>
         </div>
       </div>
       </Show>
@@ -754,11 +718,136 @@ const ModeSelector: Component = () => {
   );
 };
 
+// ---- Mini VU meter (Audio panel header, collapsed state) ----
+const MiniVuMeter: Component = () => {
+  const [levels, setLevels] = createSignal<[number, number]>([0, 0]);
+  let buf: Float32Array<ArrayBuffer> | null = null;
+
+  onMount(() => {
+    const id = setInterval(() => {
+      const [left, right] = engine.getAudioAnalysersLR();
+      if (!left || !right) {
+        setLevels([0, 0]);
+        return;
+      }
+      const size = left.fftSize;
+      if (!buf || buf.length !== size) buf = new Float32Array(size);
+
+      left.getFloatTimeDomainData(buf);
+      let sumL = 0;
+      for (let i = 0; i < size; i++) sumL += buf[i] * buf[i];
+
+      right.getFloatTimeDomainData(buf);
+      let sumR = 0;
+      for (let i = 0; i < size; i++) sumR += buf[i] * buf[i];
+
+      const pct = (sum: number) => {
+        const rms = Math.sqrt(sum / size);
+        const db = rms > 1e-6 ? 20 * Math.log10(rms) : -96;
+        return Math.max(0, Math.min(1, (db + 40) / 40));
+      };
+      setLevels([pct(sumL), pct(sumR)]);
+    }, 100);
+    onCleanup(() => clearInterval(id));
+  });
+
+  return (
+    <div class="flex flex-col justify-center gap-[2px] w-[68px] shrink-0" title="L/R audio level">
+      <div class="h-[3px] rounded-full bg-sdr-base border border-border/40 overflow-hidden">
+        <div
+          class="h-full rounded-full transition-[width] duration-75"
+          style={{
+            width: `${levels()[0] * 100}%`,
+            background: 'linear-gradient(90deg, #38c180 0%, #d6a85e 65%, #e25d5d 100%)',
+          }}
+        />
+      </div>
+      <div class="h-[3px] rounded-full bg-sdr-base border border-border/40 overflow-hidden">
+        <div
+          class="h-full rounded-full transition-[width] duration-75"
+          style={{
+            width: `${levels()[1] * 100}%`,
+            background: 'linear-gradient(90deg, #38c180 0%, #d6a85e 65%, #e25d5d 100%)',
+          }}
+        />
+      </div>
+    </div>
+  );
+};
+
 // ---- Audio Controls ----
-const AudioControls: Component = () => {
+export const AudioControls: Component = () => {
   const [open, setOpen] = createSignal(true);
   // Ticking signal to drive live meters (blend bar, compressor GR) at ~10 fps
   const [tick, setTick] = createSignal(0);
+
+  const OUTPUT_KEY = 'node-sdr:audioOutput';
+  const readOutput = (): string => {
+    try {
+      return localStorage.getItem(OUTPUT_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  };
+  const writeOutput = (id: string): void => {
+    try {
+      localStorage.setItem(OUTPUT_KEY, id);
+    } catch {
+      /* private browsing */
+    }
+  };
+  const [outputDevices, setOutputDevices] = createSignal<MediaDeviceInfo[]>([]);
+  const [outputId, setOutputId] = createSignal(readOutput());
+  const [outputSupported, setOutputSupported] = createSignal(engine.supportsAudioOutputSelection());
+  const [outputError, setOutputError] = createSignal<string | null>(null);
+  const [labelsHidden, setLabelsHidden] = createSignal(false);
+
+  const refreshOutputs = async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) {
+      setOutputDevices([]);
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter(d => d.kind === 'audiooutput');
+      setOutputDevices(outputs);
+      setLabelsHidden(outputs.length > 0 && outputs.every(d => !d.label));
+    } catch {
+      /* ignore enumeration failures */
+    }
+  };
+
+  onMount(() => {
+    const supported = engine.supportsAudioOutputSelection();
+    setOutputSupported(supported);
+    const saved = readOutput();
+    setOutputId(saved);
+    if (supported) {
+      void engine.setAudioOutputDevice(saved).then(ok => {
+        if (!ok) setOutputError('Could not select the saved output device.');
+      });
+    }
+    void refreshOutputs();
+
+    const media = navigator.mediaDevices;
+    const onDeviceChange = () => { void refreshOutputs(); };
+    media?.addEventListener('devicechange', onDeviceChange);
+    onCleanup(() => media?.removeEventListener('devicechange', onDeviceChange));
+  });
+
+  const chooseOutput = async (id: string) => {
+    const previous = outputId();
+    setOutputId(id);
+    writeOutput(id);
+    setOutputError(null);
+    const ok = await engine.setAudioOutputDevice(id);
+    if (!ok) {
+      setOutputId(previous);
+      writeOutput(previous);
+      setOutputError('This output device could not be selected.');
+    }
+  };
+
   onMount(() => {
     const id = setInterval(() => setTick(t => t + 1), 100);
     onCleanup(() => clearInterval(id));
@@ -770,11 +859,26 @@ const AudioControls: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <svg
+          class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M2.5 6h2L8 3.5v9L4.5 10h-2z" />
+          <path d="M10.5 6.5a2.5 2.5 0 0 1 0 3M12.5 5a5 5 0 0 1 0 6" />
+        </svg>
         <span>Audio</span>
         <Show when={!open()}>
-          <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
-            {Math.round(store.volume() * 100)}% {store.muted() ? '· muted' : ''}{store.stereoDetected() ? ' · stereo' : ''}
-          </span>
+          <div class="ml-auto flex items-center gap-2">
+            <MiniVuMeter />
+            <Show when={store.muted()}>
+              <span class="text-[8px] font-mono uppercase tracking-wider text-amber">Mute</span>
+            </Show>
+          </div>
         </Show>
         {/* Stereo indicator — visible for WFM, AM (auto-detected), and AM Stereo */}
         <Show when={open() && (store.mode() === 'wfm' || store.mode() === 'am' || store.mode() === 'am-stereo')}>
@@ -796,7 +900,7 @@ const AudioControls: Component = () => {
             STEREO
           </span>
         </Show>
-        <span class={`${open() && (store.mode() === 'wfm' || store.mode() === 'am' || store.mode() === 'am-stereo') ? '' : 'ml-auto'} text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
+        <span class={`${open() && !(store.mode() === 'wfm' || store.mode() === 'am' || store.mode() === 'am-stereo') ? 'ml-auto' : ''} text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
       </div>
       <Show when={open()}>
         <div class="p-3 space-y-3">
@@ -879,6 +983,62 @@ const AudioControls: Component = () => {
             >
               Stereo
             </button>
+          </Show>
+        </div>
+
+        {/* Output device — route the decoded audio to a different speaker/device */}
+        <div>
+          <div class="flex justify-between items-center mb-1">
+            <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
+              Output device
+            </label>
+            <button
+              class="text-[9px] font-mono text-text-dim hover:text-text-secondary transition-colors"
+              onClick={() => { setOutputError(null); void refreshOutputs(); }}
+              title="Refresh the list of audio output devices"
+            >
+              Refresh
+            </button>
+          </div>
+          <select
+            class="w-full h-7 bg-sdr-base border border-border rounded-sm px-2
+                   text-[10px] font-mono text-text-secondary
+                   focus:outline-none focus:border-[var(--sdr-accent)] cursor-pointer
+                   disabled:opacity-50"
+            value={outputId()}
+            disabled={!outputSupported()}
+            onChange={(e) => { void chooseOutput(e.currentTarget.value); }}
+            title="Route receiver audio to a different speaker or output device"
+          >
+            <option value="">System default</option>
+            <For each={outputDevices()}>
+              {(device, i) => (
+                <option value={device.deviceId}>
+                  {device.label || `Output ${i() + 1}`}
+                </option>
+              )}
+            </For>
+            <Show when={outputId() && !outputDevices().some(d => d.deviceId === outputId())}>
+              <option value={outputId()}>Selected output (unavailable)</option>
+            </Show>
+          </select>
+          <Show when={!outputSupported()}>
+            <div class="mt-1 text-[9px] font-mono text-text-muted">
+              Output device selection is not supported by this browser.
+            </div>
+          </Show>
+          <Show when={outputSupported() && labelsHidden()}>
+            <div class="mt-1 text-[9px] font-mono text-text-muted">
+              Device names may be hidden until microphone permission is allowed.
+            </div>
+          </Show>
+          <Show when={outputSupported() && outputDevices().length === 0}>
+            <div class="mt-1 text-[9px] font-mono text-text-muted">
+              No output devices listed; System default will be used.
+            </div>
+          </Show>
+          <Show when={outputError()}>
+            <div class="mt-1 text-[9px] font-mono text-amber">{outputError()}</div>
           </Show>
         </div>
 
@@ -1105,6 +1265,17 @@ const NoiseReduction: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <svg
+          class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M2 3h12l-4.5 5v4.5L6.5 14V8z" />
+        </svg>
         <span>Noise Reduction</span>
         <Show when={!open()}>
           <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
@@ -1426,6 +1597,18 @@ const WaterfallSettings: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <svg
+          class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="2" y="2.5" width="12" height="11" rx="1" />
+          <path d="M2 5.5c1.5-1 2.5 1 4 0s2.5 1 4 0 2.5 1 4 0M2 8.5c1.5-1 2.5 1 4 0s2.5 1 4 0 2.5 1 4 0M2 11.5c1.5-1 2.5 1 4 0s2.5 1 4 0 2.5 1 4 0" />
+        </svg>
         <span>Waterfall</span>
         <Show when={!open()}>
           <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
@@ -1608,7 +1791,136 @@ const WaterfallSettings: Component = () => {
 };
 
 // ---- S-Meter ----
-const SMeter: Component = () => {
+// ---- Squelch ----
+// The threshold is in dB, compared against the live signal level. The marker on
+// the slider shows where the current level sits; Auto averages the recent noise
+// floor (signal minus SNR) and sets the threshold a few dB above it, mirroring
+// ka9q_ubersdr's autoSquelch.
+const SQUELCH_MIN = -80;
+const SQUELCH_MAX = 0;
+const SQUELCH_AUTO_SAMPLES = 5;
+const SQUELCH_AUTO_HEADROOM_DB = 3;
+
+const SquelchControl: Component = () => {
+  let noiseHistory: number[] = [];
+
+  onMount(() => {
+    const id = setInterval(() => {
+      const level = store.signalLevel();
+      if (!Number.isFinite(level) || level <= -119) return;
+      noiseHistory.push(level - Math.max(0, store.snr()));
+      if (noiseHistory.length > SQUELCH_AUTO_SAMPLES) noiseHistory.shift();
+    }, 250);
+    onCleanup(() => clearInterval(id));
+  });
+
+  const levelPct = () => {
+    const level = Math.max(SQUELCH_MIN, Math.min(SQUELCH_MAX, store.signalLevel()));
+    return ((level - SQUELCH_MIN) / (SQUELCH_MAX - SQUELCH_MIN)) * 100;
+  };
+
+  const isOpen = () => {
+    const threshold = store.squelch();
+    return threshold === null || store.signalLevel() >= threshold;
+  };
+
+  const autoSquelch = () => {
+    const currentNoise = store.signalLevel() - Math.max(0, store.snr());
+    const samples = noiseHistory.length ? noiseHistory : [currentNoise];
+    const average = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+    const target = Math.round(average + SQUELCH_AUTO_HEADROOM_DB);
+    engine.setSquelch(Math.max(SQUELCH_MIN + 2, Math.min(SQUELCH_MAX, target)));
+  };
+
+  return (
+    <div class="mt-2 pt-2 border-t border-border/40">
+      <div class="flex justify-between items-center mb-1">
+        <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
+          Squelch
+        </label>
+        <span class="text-[10px] font-mono text-text-dim">
+          {store.squelch() !== null ? `${store.squelch()} dB` : 'Off'}
+        </span>
+      </div>
+      <div class="flex items-center gap-2">
+        <div
+          class="relative flex-1 min-w-0"
+          title={`Current level: ${store.signalLevel().toFixed(0)} dB`}
+        >
+          <input
+            type="range"
+            aria-label="Squelch threshold"
+            min={SQUELCH_MIN}
+            max={SQUELCH_MAX}
+            step={1}
+            value={store.squelch() ?? SQUELCH_MIN}
+            onInput={(e) => {
+              const val = parseInt(e.currentTarget.value);
+              engine.setSquelch(val <= SQUELCH_MIN ? null : val);
+            }}
+            class="sdr-range w-full"
+          />
+          {/* Live signal-level marker, coloured by the gate state. */}
+          <div
+            class={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[2px] h-3.5
+                    rounded-full pointer-events-none
+                    ${isOpen() ? 'bg-status-online' : 'bg-amber'}`}
+            style={{
+              left: `${levelPct()}%`,
+              'box-shadow': '0 0 4px rgba(0,0,0,0.9)',
+            }}
+          />
+        </div>
+        <button
+          class="shrink-0 h-5 px-2 text-[9px] font-mono uppercase tracking-wider rounded-sm
+                 border border-border text-text-dim hover:text-cyan hover:border-cyan
+                 transition-colors"
+          onClick={autoSquelch}
+          title="Set the threshold just above the recent noise floor"
+        >
+          Auto
+        </button>
+      </div>
+    </div>
+  );
+};
+
+// SNR text colour, mirroring ubersdr: hue 0 (red) at 0 dB to hue 120
+// (green) at 15 dB, with the same saturation/lightness ramp.
+const snrTextColor = (snr: number): string => {
+  if (!Number.isFinite(snr)) return 'var(--color-text-primary)';
+  const t = Math.max(0, Math.min(15, snr)) / 15;
+  return `hsl(${Math.round(t * 120)}, 90%, 55%)`;
+};
+
+const StatCard: Component<{ label: string; value: string; unit: string; valueColor?: string }> = (props) => (
+  <div class="rounded-sm border border-border bg-sdr-base/50 px-2 py-1.5 min-w-0">
+    <div class="text-[8px] font-mono uppercase tracking-[0.14em] text-text-muted truncate">
+      {props.label}
+    </div>
+    <div class="flex items-baseline gap-1 min-w-0">
+      <span
+        class="text-[15px] font-mono leading-tight truncate"
+        style={{ color: props.valueColor ?? 'var(--color-text-primary)' }}
+      >
+        {props.value}
+      </span>
+      <span class="text-[8px] font-mono text-text-dim">{props.unit}</span>
+    </div>
+  </div>
+);
+
+export const SignalPanel: Component = () => {
+  const toggleStt = () => {
+    const next = !store.sttPanelOpen();
+    if (next) {
+      if (store.decoderPanelOpen()) engine.setDecoder('');
+      store.setAnalysisPanelOpen(false);
+      store.setDecoderPanelOpen(false);
+    }
+    store.setSttPanelOpen(next);
+  };
+
   // Peak hold: tracks the highest level and decays slowly (ghost needle)
   let peakPct = 0;
   let peakDecayTimer: ReturnType<typeof setInterval> | undefined;
@@ -1632,6 +1944,15 @@ const SMeter: Component = () => {
   let graphCanvasRef: HTMLCanvasElement | undefined;
   let graphRafId: number | undefined;
   let graphIntervalId: ReturnType<typeof setInterval> | undefined;
+
+  // ── SNR history + audio level ─────────────────────────────────────────────
+  // 10 seconds at 10 Hz. New samples enter on the right; old ones scroll left.
+  const SNR_HISTORY = 100;
+  let snrSamples: number[] = [];
+  let snrCanvasRef: HTMLCanvasElement | undefined;
+  let snrTimer: ReturnType<typeof setInterval> | undefined;
+  const [audioPct, setAudioPct] = createSignal<number | null>(null);
+  let audioBuf: Float32Array<ArrayBuffer> | null = null;
 
   // Push the latest level into the ring buffer (called each time pct() is read)
   let lastPushedLevel = -120;
@@ -1679,9 +2000,17 @@ const SMeter: Component = () => {
     const MAX_DB = -13;
     const range  = MAX_DB - MIN_DB;
 
+    // Measure the dB labels before laying out the plot so the right gutter is
+    // exactly as wide as the widest label, and keep the top tick clear of the
+    // canvas edge.
+    const labelDb = [-120, -80, -40, -13];
+    const labelFont = Math.max(8, Math.min(11, Math.round(h * 0.18)));
+    ctx.font = `${labelFont}px monospace`;
+    const labelWidth = Math.max(...labelDb.map((db) => ctx.measureText(`${db}`).width));
+
     const padL = 2;
-    const padR = 22; // space for right-side dB labels
-    const padT = 2;
+    const padR = Math.ceil(labelWidth) + 6;
+    const padT = Math.ceil(labelFont / 2) + 2;
     const padB = 2;
     const gw = w - padL - padR;
     const gh = h - padT - padB;
@@ -1728,9 +2057,8 @@ const SMeter: Component = () => {
     ctx.stroke();
 
     // Right-side dB scale labels: -120, -80, -40, -13
-    ctx.font      = `${Math.max(9, h * 0.22)}px monospace`;
     ctx.textAlign = 'right';
-    const labelDb = [-120, -80, -40, -13];
+    ctx.textBaseline = 'middle';
     for (const db of labelDb) {
       const y = toY(db);
       // tick
@@ -1742,7 +2070,7 @@ const SMeter: Component = () => {
       ctx.stroke();
       // label
       ctx.fillStyle = hexToRgba(accentRaw, 0.55);
-      ctx.fillText(`${db}`, w - 2, y + 3);
+      ctx.fillText(`${db}`, w - 2, y);
     }
 
     // Highlight current value (rightmost point)
@@ -1756,6 +2084,88 @@ const SMeter: Component = () => {
     ctx.fill();
 
     graphRafId = requestAnimationFrame(drawGraph);
+  };
+
+  const snrColour = (value: number): string => (
+    value >= 20 ? '#38c180' : value >= 10 ? '#d6a85e' : '#e25d5d'
+  );
+
+  const drawSnrGraph = () => {
+    const canvas = snrCanvasRef;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w === 0 || h === 0) return;
+
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 4;
+    const padR = 4;
+    const padT = 4;
+    const padB = 10;
+    const gw = w - padL - padR;
+    const gh = h - padT - padB;
+    const MIN_SNR = 0;
+    const MAX_SNR = 40;
+    const toY = (value: number) =>
+      padT + gh - (Math.max(MIN_SNR, Math.min(MAX_SNR, value)) / MAX_SNR) * gh;
+
+    // Samples are right-aligned while the buffer fills, then scroll left.
+    const offset = SNR_HISTORY - snrSamples.length;
+    for (let i = 1; i < snrSamples.length; i++) {
+      const x0 = padL + ((offset + i - 1) / (SNR_HISTORY - 1)) * gw;
+      const x1 = padL + ((offset + i) / (SNR_HISTORY - 1)) * gw;
+      ctx.strokeStyle = snrColour(snrSamples[i]);
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(x0, toY(snrSamples[i - 1]));
+      ctx.lineTo(x1, toY(snrSamples[i]));
+      ctx.stroke();
+    }
+
+    // Bottom-left caption.
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(2, h - 10, 82, 9);
+    ctx.font = '8px monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillStyle = 'rgba(215,224,238,0.45)';
+    ctx.fillText('SNR, LAST 10 S', 4, h - 1);
+  };
+
+  const sampleAudio = () => {
+    const [left, right] = engine.getAudioAnalysersLR();
+    if (!left || !right) {
+      setAudioPct(null);
+      return;
+    }
+    const size = left.fftSize;
+    if (!audioBuf || audioBuf.length !== size) audioBuf = new Float32Array(size);
+
+    left.getFloatTimeDomainData(audioBuf);
+    let sumL = 0;
+    for (let i = 0; i < size; i++) sumL += audioBuf[i] * audioBuf[i];
+
+    right.getFloatTimeDomainData(audioBuf);
+    let sumR = 0;
+    for (let i = 0; i < size; i++) sumR += audioBuf[i] * audioBuf[i];
+
+    const rms = Math.max(Math.sqrt(sumL / size), Math.sqrt(sumR / size));
+    const db = rms > 1e-6 ? 20 * Math.log10(rms) : -96;
+    setAudioPct(Math.max(0, Math.min(100, ((db + 60) / 60) * 100)));
   };
 
   // Start peak decay timer on mount
@@ -1775,6 +2185,7 @@ const SMeter: Component = () => {
     if (rafId)            cancelAnimationFrame(rafId);
     if (graphIntervalId)  clearInterval(graphIntervalId);
     if (graphRafId)       cancelAnimationFrame(graphRafId);
+    if (snrTimer)         clearInterval(snrTimer);
   });
 
   const pct = () => {
@@ -2300,11 +2711,26 @@ const SMeter: Component = () => {
     }, 1000 / 25);
   });
 
-  const [open, setOpen] = createSignal(true);
+  // SNR history and audio level run at 10 Hz.
+  onMount(() => {
+    const sample = () => {
+      snrSamples.push(store.snr());
+      if (snrSamples.length > SNR_HISTORY) snrSamples.shift();
+      sampleAudio();
+      drawSnrGraph();
+    };
+    sample();
+    snrTimer = setInterval(sample, 100);
+  });
 
-  const toggleStyle = () => {
-    store.setMeterStyle(store.meterStyle() === 'bar' ? 'needle' : 'bar');
+  const hasLevel = () => store.signalLevel() > -119;
+  const noiseLevel = () => store.signalLevel() - Math.max(0, store.snr());
+  const audioText = () => {
+    const pct = audioPct();
+    return pct === null ? '--' : Math.round(pct).toString();
   };
+
+  const [open, setOpen] = createSignal(true);
 
   return (
     <div class="sdr-panel">
@@ -2312,19 +2738,49 @@ const SMeter: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={(e) => { if ((e.target as HTMLElement).closest('button')) return; setOpen(o => !o); }}
       >
+        <svg
+          class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M2 13V9M5 13V6M8 13V3M11 13V5.5M14 13V8" />
+        </svg>
         <span>Signal</span>
         <Show when={!open()}>
-          <span class="text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
+          <span class="ml-auto min-w-0 text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal truncate">
             {store.signalLevel().toFixed(0)} dBm · SNR {store.snr().toFixed(0)} dB
           </span>
         </Show>
-        <button
-          class="ml-auto text-[10px] font-mono text-text-dim hover:text-text-secondary transition-colors uppercase tracking-wider"
-          onClick={(e) => { e.stopPropagation(); toggleStyle(); }}
-          title={`Switch to ${store.meterStyle() === 'bar' ? 'needle' : 'bar'} meter`}
-        >
-          {store.meterStyle() === 'bar' ? 'Needle' : 'Bar'}
-        </button>
+        <Show when={open()}>
+          <div class="ml-auto flex items-center rounded-sm border border-border overflow-hidden">
+            <button
+              class={`px-1.5 py-0.5 text-[9px] font-mono uppercase tracking-wider transition-colors
+                      ${store.meterStyle() === 'bar'
+                        ? 'bg-sdr-active text-[var(--sdr-accent)]'
+                        : 'text-text-dim hover:text-text-secondary'}`}
+              onClick={(e) => { e.stopPropagation(); store.setMeterStyle('bar'); }}
+              title="Bar meter"
+              aria-label="Bar meter"
+            >
+              Bar
+            </button>
+            <button
+              class={`px-1.5 py-0.5 text-[9px] font-mono uppercase tracking-wider border-l border-border transition-colors
+                      ${store.meterStyle() === 'needle'
+                        ? 'bg-sdr-active text-[var(--sdr-accent)]'
+                        : 'text-text-dim hover:text-text-secondary'}`}
+              onClick={(e) => { e.stopPropagation(); store.setMeterStyle('needle'); }}
+              title="Needle meter"
+              aria-label="Needle meter"
+            >
+              Needle
+            </button>
+          </div>
+        </Show>
         <span class={`text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
       </div>
       <Show when={open()}>
@@ -2399,10 +2855,56 @@ const SMeter: Component = () => {
           <canvas
             ref={(el) => { graphCanvasRef = el; }}
             class="w-full rounded-sm"
-            style={{ height: '36px', 'image-rendering': 'crisp-edges' }}
+            style={{ height: '52px', 'image-rendering': 'crisp-edges' }}
+            title="Signal-level history — last ~4.8 s in dBm (not SNR)"
           />
         </div>
+
+        {/* Live readouts */}
+        <div class="mt-2 grid grid-cols-2 gap-1.5">
+          <StatCard label="Signal" value={hasLevel() ? store.signalLevel().toFixed(1) : '--'} unit="dBm" />
+          <StatCard label="Noise" value={hasLevel() ? noiseLevel().toFixed(1) : '--'} unit="dBm" />
+          <StatCard label="SNR" value={store.snr().toFixed(1)} unit="dB" valueColor={snrTextColor(store.snr())} />
+          <StatCard label="Audio" value={audioText()} unit="%" />
+        </div>
+
+        {/* SNR history */}
+        <canvas
+          ref={(el) => { snrCanvasRef = el; }}
+          class="mt-2 w-full rounded-sm"
+          style={{ height: '40px' }}
+          title="SNR history — last 10 seconds"
+        />
+
+        <SquelchControl />
+
         <ModQualityContent />
+
+        <button
+          class={`mt-2 mil-btn flex-row w-full items-center justify-between ${store.analysisPanelOpen() ? 'active' : ''}`}
+          onClick={() => {
+            const next = !store.analysisPanelOpen();
+            if (next) store.setSttPanelOpen(false);
+            store.setAnalysisPanelOpen(next);
+          }}
+          title="Show or hide the signal analysis workspace below the waterfall"
+        >
+          <span>Signal Analysis</span>
+          <span class={`text-[9px] tracking-wider ${store.analysisPanelOpen() ? 'text-cyan' : 'text-text-dim'}`}>
+            {store.analysisPanelOpen() ? 'ON' : 'OFF'}
+          </span>
+        </button>
+
+        <button
+          class={`mt-1 mil-btn flex-row w-full items-center justify-between ${store.sttPanelOpen() ? 'active' : ''}`}
+          onClick={toggleStt}
+          title="Show or hide the browser Whisper speech-to-text workspace below the waterfall"
+        >
+          <span>Speech to Text</span>
+          <span class={`text-[9px] tracking-wider ${store.sttPanelOpen() ? 'text-cyan' : 'text-text-dim'}`}>
+            {store.sttPanelOpen() ? 'ON' : 'OFF'}
+          </span>
+        </button>
       </div>
       </Show>
     </div>
@@ -2492,7 +2994,7 @@ const ModQualityContent: Component = () => {
 };
 
 // ---- Codec Settings ----
-const CodecSettings: Component = () => {
+export const CodecSettings: Component = () => {
   const allFftCodecs: { value: FftCodecType; label: string; title: string }[] = [
     { value: 'none', label: 'None', title: 'Uncompressed uint8 bins' },
     { value: 'adpcm', label: 'ADPCM', title: 'IMA ADPCM — 4 bits per bin' },
@@ -2556,6 +3058,18 @@ const CodecSettings: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <svg
+          class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="2.5" y="3" width="11" height="10" rx="1" />
+          <path d="M8 5.5v5M6 7.5L8 5.5l2 2M6 8.5L8 10.5l2-2" />
+        </svg>
         <span>Compression</span>
         <Show when={!open()}>
           <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
@@ -2690,6 +3204,17 @@ const Bookmarks: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <svg
+          class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.3"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M4 2.5h8v11l-4-2.5-4 2.5z" />
+        </svg>
         <span>Bookmarks</span>
         <Show when={!open()}>
           <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
