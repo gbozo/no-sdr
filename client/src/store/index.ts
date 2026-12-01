@@ -422,6 +422,8 @@ function createStore() {
   // ---- Audio Start State ----
   // Persisted so HMR/reconnect can restore audio without another user gesture.
   const [audioStarted, setAudioStarted] = persist<boolean>('audio.started', false);
+  /** Server-side FreeDV RADE decode. The selected IQ codec transports the decoded speech. */
+  const [freedvRade, setFreedvRade] = persist<boolean>('audio.freedvRade', false);
   // Non-persisted: true only once AudioContext is actually running this session.
   const [audioRunning, setAudioRunning] = createSignal(false);
 
@@ -522,6 +524,7 @@ function createStore() {
   // Initialized to all codecs; restricted by server on connect.
   const [availableFftCodecs, setAvailableFftCodecs] = createSignal<FftCodecType[]>(ALL_FFT_CODECS);
   const [availableIqCodecs, setAvailableIqCodecs] = createSignal<IqCodecType[]>(ALL_IQ_CODECS);
+  const [serverRadeAvailable, setServerRadeAvailable] = createSignal(false);
 
   // ---- Bandwidth / Throughput Metrics ----
   const [fftRate, setFftRate] = createSignal(0);         // FFT frames/sec
@@ -1483,6 +1486,7 @@ function createStore() {
 
     // UI State
     audioStarted, setAudioStarted,
+    freedvRade, setFreedvRade,
     audioRunning, setAudioRunning,
     sidebarOpen, setSidebarOpen,
     rightSidebarOpen, setRightSidebarOpen,
@@ -1517,6 +1521,7 @@ function createStore() {
     // Available Codecs (server-reported)
     availableFftCodecs, setAvailableFftCodecs,
     availableIqCodecs, setAvailableIqCodecs,
+    serverRadeAvailable, setServerRadeAvailable,
 
     // Bandwidth / Throughput
     fftRate, setFftRate,

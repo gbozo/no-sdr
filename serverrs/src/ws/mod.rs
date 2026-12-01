@@ -12,7 +12,8 @@ pub use client::{
 };
 pub use manager::{SharedWsManager, UpgradeQuery, WsManager, SERVER_VERSION};
 pub use protocol::{
-    pack_analysis_scope, pack_audio_message, pack_audio_opus_message, pack_codec_status_message,
+    pack_analysis_scope, pack_audio_adpcm_message, pack_audio_message, pack_audio_opus_message,
+    pack_codec_status_message,
     pack_decoder_message, pack_decoder_scope, pack_fft_adpcm_message, pack_fft_compressed_message,
     pack_fft_deflate_message, pack_fft_message, pack_iq_adpcm_message, pack_iq_message,
     pack_meta_message, pack_rds_message, pack_signal_level_message, parse_client_command,

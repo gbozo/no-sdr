@@ -118,6 +118,9 @@ const WaterfallDisplay: Component = () => {
   const [hoverFreq, setHoverFreq] = createSignal<string | null>(null);
   const [cursorX,   setCursorX]   = createSignal(0);
   const [cursorY,   setCursorY]   = createSignal(0);
+  // Shared vertical guide line across the spectrum and waterfall.
+  const [hoverActive, setHoverActive] = createSignal(false);
+  const [hoverFrac,   setHoverFrac]   = createSignal(0);
 
   // Zoom drag state (range select mode)
   const [dragStart,  setDragStart]  = createSignal<number | null>(null);
@@ -570,6 +573,11 @@ const WaterfallDisplay: Component = () => {
     setCursorX(e.clientX);
     setCursorY(e.clientY);
     setHoverFreq(freqFromEvent(e));
+    const rect = spectrumRef?.getBoundingClientRect();
+    if (rect && rect.width > 0) {
+      setHoverFrac((e.clientX - rect.left) / rect.width);
+      setHoverActive(true);
+    }
     if (isDragging()) {
       setDragEnd(spectrumRelX(e));
     } else if (panAnchor() !== null) {
@@ -688,6 +696,7 @@ const WaterfallDisplay: Component = () => {
 
   const handleMouseLeave = () => {
     setHoverFreq(null);
+    setHoverActive(false);
     if (panAnchor() !== null) {
       setPanAnchor(null);
       engine.endWaterfallPan();
@@ -728,6 +737,11 @@ const WaterfallDisplay: Component = () => {
     setCursorX(e.clientX);
     setCursorY(e.clientY);
     setHoverFreq(freqFromEvent(e));
+    const rect = waterfallRef?.getBoundingClientRect();
+    if (rect && rect.width > 0) {
+      setHoverFrac((e.clientX - rect.left) / rect.width);
+      setHoverActive(true);
+    }
 
     if (scrubAnchorY === null) return;
 
@@ -1126,6 +1140,18 @@ const WaterfallDisplay: Component = () => {
           onTouchEnd={handleSpectrumTouchEnd}
         />
 
+        {/* Hover guide — transparent vertical line under the tooltip */}
+        <Show when={hoverActive()}>
+          <div
+            class="pointer-events-none absolute inset-y-0 z-[1] w-px"
+            style={{
+              left: `${hoverFrac() * 100}%`,
+              background: 'var(--sdr-accent)',
+              opacity: 0.35,
+            }}
+          />
+        </Show>
+
         {/* Range-select drag overlay */}
         <Show when={dragRect() !== null}>
           <div
@@ -1261,6 +1287,18 @@ const WaterfallDisplay: Component = () => {
           class="absolute inset-0 w-full h-full pointer-events-none"
           style={{ background: 'transparent' }}
         />
+
+        {/* Hover guide — same line continues through the waterfall */}
+        <Show when={hoverActive()}>
+          <div
+            class="pointer-events-none absolute inset-y-0 z-[1] w-px"
+            style={{
+              left: `${hoverFrac() * 100}%`,
+              background: 'var(--sdr-accent)',
+              opacity: 0.35,
+            }}
+          />
+        </Show>
         {/* <div class="sdr-scanlines" /> */}
         <RdsOverlay />
 

@@ -64,7 +64,7 @@ jobs:
             # compiled for the runner CPU, not for the selected -v4 CPU.
             RUSTFLAGS="-C target-cpu=$target_cpu" \
               cargo build --release --target x86_64-unknown-linux-gnu \
-              --all-features --bin serverrs \
+              --bin serverrs \
               --manifest-path serverrs/Cargo.toml
             cp serverrs/target/x86_64-unknown-linux-gnu/release/serverrs \
               "dist/serverrs-linux-amd64-$level"
@@ -91,7 +91,7 @@ jobs:
           mkdir -p dist
           for cpu in cortex-a53 cortex-a72 cortex-a76; do
             RUSTFLAGS="-C target-cpu=$cpu" \
-              cargo build --release --all-features --bin serverrs \
+              cargo build --release --bin serverrs \
               --manifest-path serverrs/Cargo.toml
             cp serverrs/target/release/serverrs "dist/serverrs-linux-arm64-$cpu"
           done
@@ -114,7 +114,7 @@ jobs:
         run: command -v cmake >/dev/null || brew install cmake
       - name: Build Apple Silicon
         run: |
-          cargo build --release --all-features --bin serverrs \
+          cargo build --release --bin serverrs \
             --manifest-path serverrs/Cargo.toml
           mkdir -p dist
           cp serverrs/target/release/serverrs dist/serverrs-macos-arm64
@@ -137,7 +137,7 @@ jobs:
         run: command -v cmake >/dev/null || brew install cmake
       - name: Build Intel
         run: |
-          cargo build --release --all-features --bin serverrs \
+          cargo build --release --bin serverrs \
             --manifest-path serverrs/Cargo.toml
           mkdir -p dist
           cp serverrs/target/release/serverrs dist/serverrs-macos-x86_64
@@ -160,7 +160,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          cargo build --release --all-features --bin serverrs `
+          cargo build --release --bin serverrs `
             --manifest-path serverrs/Cargo.toml
           Copy-Item serverrs/target/release/serverrs.exe `
             dist/serverrs-windows-amd64.exe
@@ -203,7 +203,7 @@ jobs:
           NO_SDR_VERSION: ${{ github.event.release.tag_name }}
         run: node desktop/scripts/sync-version.cjs
       - name: Build server
-        run: cargo build --release --all-features --bin serverrs --manifest-path serverrs/Cargo.toml
+        run: cargo build --release --bin serverrs --manifest-path serverrs/Cargo.toml
       - uses: actions/setup-node@v5
         with:
           node-version: 26
@@ -237,7 +237,7 @@ jobs:
           NO_SDR_VERSION: ${{ github.event.release.tag_name }}
         run: node desktop/scripts/sync-version.cjs
       - name: Build server
-        run: cargo build --release --all-features --bin serverrs --manifest-path serverrs/Cargo.toml
+        run: cargo build --release --bin serverrs --manifest-path serverrs/Cargo.toml
       - uses: actions/setup-node@v5
         with:
           node-version: 26
@@ -273,7 +273,7 @@ jobs:
           NO_SDR_VERSION: ${{ github.event.release.tag_name }}
         run: node desktop/scripts/sync-version.cjs
       - name: Build server
-        run: cargo build --release --all-features --bin serverrs --manifest-path serverrs/Cargo.toml
+        run: cargo build --release --bin serverrs --manifest-path serverrs/Cargo.toml
       - uses: actions/setup-node@v5
         with:
           node-version: 26
@@ -309,7 +309,7 @@ jobs:
           NO_SDR_VERSION: ${{ github.event.release.tag_name }}
         run: node desktop/scripts/sync-version.cjs
       - name: Build server
-        run: cargo build --release --all-features --bin serverrs --manifest-path serverrs/Cargo.toml
+        run: cargo build --release --bin serverrs --manifest-path serverrs/Cargo.toml
       - uses: actions/setup-node@v5
         with:
           node-version: 26
@@ -346,7 +346,7 @@ jobs:
       - name: Build server
         shell: pwsh
         run: |
-          cargo build --release --all-features --bin serverrs `
+          cargo build --release --bin serverrs `
             --manifest-path serverrs/Cargo.toml
       - uses: actions/setup-node@v5
         with:

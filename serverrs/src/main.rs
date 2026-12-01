@@ -18,6 +18,17 @@ use serverrs::dongle::Manager;
 use serverrs::ws::{RateLimiter, WsManager};
 
 fn main() -> Result<()> {
+    if std::env::args().any(|a| a == "--rade-helper") {
+        #[cfg(feature = "rade")]
+        {
+            return rade_helper();
+        }
+        #[cfg(not(feature = "rade"))]
+        {
+            anyhow::bail!("RADE support is not compiled in");
+        }
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -278,3 +289,60 @@ fn init_logging(config_level: &str) {
 // Silence unused-import warnings for Config when only referenced in signatures.
 #[allow(dead_code)]
 fn _cfg(_: &Config) {}
+
+#[cfg(feature = "rade")]
+fn rade_helper() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let args: Vec<String> = std::env::args().collect();
+    let input_rate = args
+        .windows(2)
+        .find(|pair| pair[0] == "--input-rate")
+        .and_then(|pair| pair[1].parse::<f64>().ok())
+        .filter(|rate| *rate > 0.0)
+        .unwrap_or(48_000.0);
+    let audio_rate = 48_000.0;
+
+    let mut worker = sdroxide_rade::RadeWorker::new(input_rate, audio_rate)
+        .map_err(|e| anyhow::anyhow!("RADE worker: {e}"))?;
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mut bytes = [0u8; 8192];
+    let mut pcm = Vec::<f32>::new();
+    let mut decoded = Vec::<f32>::new();
+    let mut out_bytes = Vec::<u8>::new();
+
+    loop {
+        let n = reader.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        let n = n & !1;
+        pcm.clear();
+        pcm.reserve(n / 2);
+        for chunk in bytes[..n].chunks_exact(2) {
+            pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0);
+        }
+        if !pcm.is_empty() {
+            worker.push_rx(&pcm);
+        }
+
+        decoded.clear();
+        worker.pop_rx(&mut decoded);
+        if decoded.is_empty() {
+            continue;
+        }
+        out_bytes.clear();
+        out_bytes.reserve(decoded.len() * 2);
+        for sample in &decoded {
+            let v = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        writer.write_all(&out_bytes)?;
+        writer.flush()?;
+    }
+    Ok(())
+}

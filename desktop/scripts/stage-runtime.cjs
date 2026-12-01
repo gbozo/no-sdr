@@ -16,7 +16,7 @@ const runtime = path.join(desktop, 'runtime');
 
 if (!fs.existsSync(source)) {
   console.error(`serverrs binary not found: ${source}`);
-  console.error('Build it first: cargo build --release --all-features --manifest-path serverrs/Cargo.toml');
+  console.error('Build it first: cargo build --release --manifest-path serverrs/Cargo.toml');
   process.exit(1);
 }
 

@@ -17,6 +17,7 @@ import {
   MSG_IQ_ADPCM,
   MSG_AUDIO,
   MSG_AUDIO_OPUS,
+  MSG_AUDIO_ADPCM,
   MSG_META,
   MSG_DECODER,
   MSG_DECODER_SCOPE,
@@ -247,6 +248,7 @@ export class SdrEngine {
 
   // ADPCM decoder for IQ sub-band (stateful, streaming)
   private iqAdpcmDecoder = new ImaAdpcmDecoder();
+  private audioAdpcmDecoder = new ImaAdpcmDecoder();
 
   // Opus decoder for server-side demodulated audio (WASM, async init)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1080,6 +1082,19 @@ export class SdrEngine {
         break;
       }
 
+      case MSG_AUDIO_ADPCM: {
+        // Server-side decoded audio (FreeDV RADE) compressed with IMA ADPCM.
+        // Wire: [Uint16 sampleCount LE][ADPCM nibbles...] — 48 kHz mono.
+        if (payload.byteLength < 3) break;
+        const view = new DataView(payload);
+        const samples = view.getUint16(0, true);
+        const decoded = this.audioAdpcmDecoder.decode(new Uint8Array(payload, 3));
+        const pcm = samples < decoded.length ? decoded.subarray(0, samples) : decoded;
+        this.bwIqRawBytes += pcm.length * 2;
+        this.audio.pushAudio(pcm);
+        break;
+      }
+
       case MSG_AUDIO_OPUS: {
         // Server-side demodulated + Opus-encoded audio (mono or stereo)
         // Wire: [Uint16 sampleCount LE] [Uint8 channels] [Opus packet bytes]
@@ -1637,6 +1652,7 @@ export class SdrEngine {
         const allowedFft = meta.allowedFftCodecs ?? ALL_FFT_CODECS;
         store.setAvailableFftCodecs(allowedFft);
         store.setAvailableIqCodecs(meta.allowedIqCodecs ?? ALL_IQ_CODECS);
+        store.setServerRadeAvailable(meta.radeAvailable === true);
         // Persisted selections may name a codec this server no longer offers
         // (e.g. the retired `deflate-floor`). Fall back to the best available.
         if (!allowedFft.includes(store.fftCodec())) {
@@ -1647,6 +1663,7 @@ export class SdrEngine {
         break;
 
       case 'subscribed': {
+        this.audioAdpcmDecoder.reset();
         // Capture client-side state before the server profile defaults overwrite it.
         // hadPriorSubscription persists across reconnects (unlike activeDongleId which
         // is cleared on disconnect), so this correctly identifies a reconnect scenario.
@@ -1706,6 +1723,7 @@ export class SdrEngine {
            this.send({ cmd: 'stereo_enabled', enabled: store.stereoEnabled() });
          }
          this.send({ cmd: 'codec', fftCodec: store.fftCodec(), iqCodec: store.iqCodec() });
+         this.send({ cmd: 'freedv_rade', enabled: store.freedvRade() });
          // De-emphasis is per-client server-side state; a fresh pipeline
          // defaults to 75 µs, so restore the user's choice.
          this.send({ cmd: 'deemphasis', deemphasis: store.deemphasisUs() });
@@ -2096,6 +2114,15 @@ export class SdrEngine {
           }
         }
         break;
+
+      case 'freedv_status': {
+        if (typeof meta.enabled === 'boolean') store.setFreedvRade(meta.enabled);
+        if (meta.error) {
+          console.warn(`[SDR] ${meta.error}`);
+          store.addToast(meta.error, 'codec');
+        }
+        break;
+      }
 
       case 'codec_status': {
         if (meta.fftCodec && meta.fftCodec !== store.fftCodec()) {
@@ -2595,10 +2622,17 @@ export class SdrEngine {
     this.send({ cmd: 'codec', fftCodec: codec as FftCodecType });
   }
 
+  setFreedvRade(enabled: boolean): void {
+    store.setFreedvRade(enabled);
+    this.audioAdpcmDecoder.reset();
+    this.send({ cmd: 'freedv_rade', enabled });
+  }
+
   setIqCodec(codec: CodecType): void {
     store.setIqCodec(codec as any);
     // Reset codec decoders when switching codecs
     this.iqAdpcmDecoder.reset();
+    this.audioAdpcmDecoder.reset();
     // Do NOT proactively initialize the Opus decoder here.
     // MSG_AUDIO_OPUS is the sole owner of decoder lifecycle — it initialises
     // (via resetOpusDecoderState) when the first server packet arrives with

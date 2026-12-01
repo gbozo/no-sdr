@@ -67,7 +67,7 @@ pipelines.
 | Build | npm workspaces (client + desktop), Cargo crate (serverrs) |
 | Dev reload | Vite HMR (client), concurrently; Rust runs as a normal process |
 | Config | YAML; `serverrs/src/config.rs` |
-| Optional deps | libopus (`opus`); native RTL-SDR (`rtlsdr`); bias-T (`bias-t`); HackRF (`hackrf`); Airspy R2/Mini (`airspy`); Airspy HF+ (`airspyhf`); HydraSDR (`hydrasdr`); ELAD (`elad`); RX-888 (`rx888`); Pluto (`pluto`); SDRplay (`sdrplay`); LimeSDR (`lime`); Fobos (`fobos`); background decoders (`decoders`, `mfsk-core`, `adsb`, `ais`, `vdl2`, `hfdl`, `aprs`, `navtex`, `ism`, `packet`, `wefax`, `sstv`, `hell`, `text`, `meteor`, `wspr`, `pi4`, `js8`, `time`). All are default Cargo features |
+| Optional deps | libopus (`opus`); FreeDV RADE (`rade`, container images only); native RTL-SDR (`rtlsdr`); bias-T (`bias-t`); HackRF (`hackrf`); Airspy R2/Mini (`airspy`); Airspy HF+ (`airspyhf`); HydraSDR (`hydrasdr`); ELAD (`elad`); RX-888 (`rx888`); Pluto (`pluto`); SDRplay (`sdrplay`); LimeSDR (`lime`); Fobos (`fobos`); background decoders (`decoders`, `mfsk-core`, `adsb`, `ais`, `vdl2`, `hfdl`, `aprs`, `navtex`, `ism`, `packet`, `wefax`, `sstv`, `hell`, `text`, `meteor`, `wspr`, `pi4`, `js8`, `time`). All except `rade` are default Cargo features |
 
 ## Key Files (by responsibility)
 
@@ -231,9 +231,11 @@ npm run start:demo                 # Same but demo mode (simulated signals)
   `hydrasdr` (native HydraSDR RFOne), `elad` (native ELAD FDM), `rx888`
   (native RX-888 Mk2), `pluto` (PlutoSDR over IIOD), `sdrplay` (SDRplay RSP via
   the vendor API service), `lime` (LimeSDR via LimeSuite) and `fobos`
-  (RigExpert Fobos via libfobos). All are **enabled by default**;
+  (RigExpert Fobos via libfobos). All are **enabled by default** except
+  `rade`, which is built only in the container images;
   use `--no-default-features` for a dependency-free build and add features
-  back explicitly. All release targets build with `--all-features`. The
+  back explicitly. Container images build with `--features rade`; binary and
+  Electron release targets use the default features. The
   `hackrf`/`airspy`/`airspyhf`/`hydrasdr`/`elad`/`rx888`/`pluto`/`sdrplay`/
   `lime`/`fobos` drivers use the pinned `sdroxide` git crates and a local
   `sdroxide-dsp` shim under `serverrs/vendor/`. The last three open their

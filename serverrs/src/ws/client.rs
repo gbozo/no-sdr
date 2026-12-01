@@ -169,6 +169,8 @@ pub struct ClientState {
     pub dongle_id: String,
     pub profile_id: String,
     pub audio_enabled: bool,
+    /// Server-side FreeDV RADE decode, using the selected IQ codec for output.
+    pub freedv_rade: bool,
     pub stereo_enabled: bool,
     pub fft_codec: String,
     pub iq_codec: String,
@@ -453,6 +455,14 @@ impl Client {
         self.state.lock().audio_enabled
     }
 
+    pub fn freedv_rade(&self) -> bool {
+        self.state.lock().freedv_rade
+    }
+
+    pub fn set_freedv_rade(&self, enabled: bool) {
+        self.state.lock().freedv_rade = enabled;
+    }
+
     pub fn stereo_enabled(&self) -> bool {
         self.state.lock().stereo_enabled
     }
@@ -623,6 +633,8 @@ pub struct ClientInfo {
     pub tune_offset: i64,
     pub bandwidth: i64,
     pub audio_enabled: bool,
+    /// Server-side FreeDV RADE decode, using the selected IQ codec for output.
+    pub freedv_rade: bool,
     pub stereo_enabled: bool,
     pub connected_at: DateTime<Utc>,
     /// Full geolocation record (city/coordinates included) for the admin view.
@@ -647,6 +659,7 @@ impl ClientInfo {
             tune_offset: st.tune_offset,
             bandwidth: st.bandwidth,
             audio_enabled: st.audio_enabled,
+            freedv_rade: st.freedv_rade,
             stereo_enabled: st.stereo_enabled,
             connected_at: c.connected_at,
             geo: st.geo,

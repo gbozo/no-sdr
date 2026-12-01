@@ -25,6 +25,7 @@ pub mod demo;
 pub mod hackrf;
 pub mod manager;
 pub mod opus_pipeline;
+pub mod rade;
 pub mod recorder;
 pub mod rtlsdr;
 pub mod rtltcp;

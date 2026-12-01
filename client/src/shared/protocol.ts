@@ -49,6 +49,8 @@ export const MSG_FFT_DEFLATE = 0x0B;
 /** Range-coded FFT — adaptive entropy coding over the delta residual */
 export const MSG_FFT_RANGE = 0x10;
 export const MSG_AUDIO_OPUS = 0x0C;
+/** ADPCM-encoded decoded audio — Uint16 sample count followed by IMA ADPCM nibbles (48 kHz mono). */
+export const MSG_AUDIO_ADPCM = 0x11;
 
 /**
  * RDS (Radio Data System) data packet — JSON-encoded RDS fields, per-user.
@@ -113,6 +115,7 @@ export type ClientCommand =
   | { cmd: 'codec'; fftCodec?: FftCodecType; iqCodec?: IqCodecType }
   | { cmd: 'fft_transport'; mode: 'origin' | 'edge' | 'off' }
   | { cmd: 'stereo_enabled'; enabled: boolean }
+  | { cmd: 'freedv_rade'; enabled: boolean }
   | { cmd: 'deemphasis'; deemphasis: number }
   | { cmd: 'request_history' }
   | { cmd: 'ribbon_hidden'; hidden: boolean }
@@ -208,7 +211,7 @@ export interface UserLocation {
 }
 
 export type ServerMeta =
-  | { type: 'welcome'; clientId: string; connIndex: number; serverVersion: string; allowedFftCodecs?: FftCodecType[]; allowedIqCodecs?: IqCodecType[] }
+  | { type: 'welcome'; clientId: string; connIndex: number; serverVersion: string; allowedFftCodecs?: FftCodecType[]; allowedIqCodecs?: IqCodecType[]; radeAvailable?: boolean }
   | { type: 'subscribed'; dongleId: string; profileId: string; centerFreq: number; sampleRate: number; fftSize: number; iqSampleRate: number; mode: string; tuningStep?: number; tuneOffset?: number }
   | { type: 'profile_changed'; dongleId: string; profileId: string; centerFreq: number; sampleRate: number; fftSize: number; iqSampleRate: number; mode: string; tuningStep?: number; tuneOffset?: number }
   | { type: 'dongle_status'; dongleId: string; running: boolean; clientCount: number }
@@ -233,6 +236,7 @@ export type ServerMeta =
   | { type: 'config_saved'; version?: number }
   | { type: 'dongle_disconnected'; dongleId: string; message?: string; reason?: string }
   | { type: 'codec_status'; fftCodec?: string; fftMsg?: string; iqCodec?: string; iqMsg?: string }
+  | { type: 'freedv_status'; enabled: boolean; error?: string }
   // Music identification — one-time token response
   | { type: 'identify_token'; message: string }
   // Server-initiated toast notification (info / warning / error)

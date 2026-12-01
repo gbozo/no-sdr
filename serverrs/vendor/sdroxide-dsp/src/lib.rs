@@ -12,6 +12,7 @@ pub mod simd;
 pub mod wbddc;
 pub mod wbspectrum;
 pub mod window;
+pub mod resample;
 
 pub type Complex32 = num_complex::Complex<f32>;
 
@@ -21,6 +22,7 @@ pub use nco::Nco;
 pub use wbddc::{WbDdc, clamp_center_hz, reachable_range_hz};
 pub use wbspectrum::WideSpectrum;
 pub use window::{blackman_harris, blackman_harris_derivative, hann};
+pub use resample::{ComplexResampler, MonoResampler, StereoResampler};
 
 /// Reinterpret a complex slice as interleaved floats.
 pub fn as_interleaved(z: &[Complex32]) -> &[f32] {

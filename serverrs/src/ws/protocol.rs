@@ -29,6 +29,7 @@ pub const MSG_DECODER_SCOPE: u8 = 0x0E; // [version][flags][reserved][startHz][b
 /// the demodulator bandwidth. Independent of the decoder scope and of the
 /// main waterfall FFT. Subscribed with `{"cmd":"analysis_scope"}`.
 pub const MSG_ANALYSIS_SCOPE: u8 = 0x0F; // same body as MSG_DECODER_SCOPE
+pub const MSG_AUDIO_ADPCM: u8 = 0x11; // Uint16(sampleCount) + IMA ADPCM bytes (48 kHz mono)
 
 /// One connected listener's tuning position for the users ribbon.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -103,6 +104,8 @@ pub struct ServerMeta {
     pub allowed_fft_codecs: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_iq_codecs: Option<Vec<String>>,
+    #[serde(rename = "radeAvailable", skip_serializing_if = "Option::is_none")]
+    pub rade_available: Option<bool>,
     // Dongle status fields
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
@@ -111,6 +114,11 @@ pub struct ServerMeta {
     // Users ribbon
     #[serde(skip_serializing_if = "Option::is_none")]
     pub users: Option<Vec<UserLocation>>,
+    // FreeDV RADE state
+    #[serde(rename = "enabled", skip_serializing_if = "Option::is_none")]
+    pub freedv_enabled: Option<bool>,
+    #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
+    pub freedv_error: Option<String>,
 }
 
 /// Parsed command from the client (JSON text).
@@ -378,6 +386,16 @@ pub fn pack_audio_opus_message(packet: &[u8], sample_count: u16, channels: u8) -
     buf.extend_from_slice(&sample_count.to_le_bytes());
     buf.push(channels);
     buf.extend_from_slice(packet);
+    buf
+}
+
+/// Pack an ADPCM-encoded decoded-audio frame:
+/// `[0x11][u16 sampleCount][IMA ADPCM nibbles]`. Always 48 kHz mono.
+pub fn pack_audio_adpcm_message(data: &[u8], sample_count: u16) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(1 + 2 + data.len());
+    buf.push(MSG_AUDIO_ADPCM);
+    buf.extend_from_slice(&sample_count.to_le_bytes());
+    buf.extend_from_slice(data);
     buf
 }
 

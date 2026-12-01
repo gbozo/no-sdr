@@ -26,7 +26,8 @@ use crate::dsp::fft_processor::INV_U8_SCALE;
 use crate::dsp::{FftProcessor, FftProcessorConfig, IqCorrect, IqExtractor, IqExtractorConfig};
 use crate::history::FftBuffer;
 use crate::ws::{
-    pack_audio_opus_message, pack_codec_status_message, pack_fft_adpcm_message,
+    pack_audio_adpcm_message, pack_audio_message, pack_audio_opus_message,
+    pack_codec_status_message, pack_fft_adpcm_message,
     pack_fft_compressed_message, pack_iq_adpcm_message, pack_iq_message, pack_meta_message,
     pack_rds_message, ClientCommand, CodecStatus, ServerMeta, UserLocation, WsManager, MSG_META,
 };
@@ -49,6 +50,7 @@ use super::fobos::{config_from_dongle as fobos_config, FobosSource};
 #[cfg(feature = "sdrplay")]
 use super::sdrplay::{config_from_dongle as sdrplay_config, SdrPlaySource};
 use super::opus_pipeline::{bitrate_for_quality, OpusPipeline, OpusPipelineConfig};
+use super::rade::{RadePacket, RadePipeline};
 #[cfg(feature = "pluto")]
 use super::pluto::{config_from_dongle as pluto_config, PlutoSource};
 use super::recorder::{Recorder, RecordingStatus};
@@ -250,6 +252,7 @@ struct ClientPipeline {
     extractor: IqExtractor,
     adpcm_enc: ImaAdpcmEncoder,
     opus_pipeline: Option<OpusPipeline>,
+    rade_pipeline: Option<RadePipeline>,
     sub_band: Vec<i16>,
     accum_buf: Vec<i16>,
     accum_pos: usize,
@@ -2109,6 +2112,36 @@ impl Manager {
             return;
         }
 
+        if cp.rade_pipeline.is_some() {
+            if cp.audio_enabled {
+                let packets = {
+                    let rade = cp.rade_pipeline.as_mut().unwrap();
+                    rade.process(&sub_band)
+                };
+                for packet in packets {
+                    match packet {
+                        RadePacket::Opus { packet, samples, channels } => {
+                            self.ws.send_to(
+                                client_id,
+                                pack_audio_opus_message(&packet, samples as u16, channels as u8),
+                            );
+                        }
+                        RadePacket::Adpcm { data, samples } => {
+                            self.ws.send_to(
+                                client_id,
+                                pack_audio_adpcm_message(&data, samples as u16),
+                            );
+                        }
+                        RadePacket::Pcm { samples } => {
+                            self.ws.send_to(client_id, pack_audio_message(&samples));
+                        }
+                    }
+                }
+            }
+            cp.sub_band = sub_band;
+            return;
+        }
+
         if cp.opus_pipeline.is_some() {
             let fade_out_finished = {
                 let opus = cp.opus_pipeline.as_mut().unwrap();
@@ -2328,6 +2361,7 @@ impl Manager {
             extractor,
             adpcm_enc: ImaAdpcmEncoder::new(),
             opus_pipeline: None,
+            rade_pipeline: None,
             sub_band: Vec::new(),
             accum_buf: vec![0; chunk_size.max(2)],
             accum_pos: 0,
@@ -2415,7 +2449,32 @@ impl Manager {
         Self::rebuild_analysis_scope(client_id, &mut cp);
 
         let mut fallback_status: Option<CodecStatus> = None;
-        if is_opus_codec(&iq_codec) {
+        let mut rade_active = false;
+
+        if client.freedv_rade() {
+            let complexity = self.cfg.read().server.opus_complexity;
+            match RadePipeline::new(&mode, output_rate, bandwidth, &iq_codec, complexity) {
+                Ok(p) => {
+                    cp.rade_pipeline = Some(p);
+                    rade_active = true;
+                }
+                Err(e) => {
+                    error!(client = %client_id, error = %e, "failed to create FreeDV RADE pipeline");
+                    client.set_freedv_rade(false);
+                    self.ws.send_to(
+                        client_id,
+                        pack_meta_message(&ServerMeta {
+                            msg_type: "freedv_status".to_string(),
+                            freedv_enabled: Some(false),
+                            freedv_error: Some(format!("FreeDV RADE unavailable: {e}")),
+                            ..Default::default()
+                        }),
+                    );
+                }
+            }
+        }
+
+        if !rade_active && is_opus_codec(&iq_codec) {
             let complexity = self.cfg.read().server.opus_complexity;
             match OpusPipeline::new(OpusPipelineConfig {
                 mode: mode.clone(),
@@ -2462,12 +2521,15 @@ impl Manager {
     fn destroy_client_pipeline(&self, client_id: &str) {
         let removed = self.client_pipelines.lock().remove(client_id);
         if let Some(cp) = removed {
-            let (dongle_id, opus) = {
+            let (dongle_id, opus, rade) = {
                 let mut cp = cp.lock();
-                (cp.dongle_id.clone(), cp.opus_pipeline.take())
+                (cp.dongle_id.clone(), cp.opus_pipeline.take(), cp.rade_pipeline.take())
             };
             if let Some(mut opus) = opus {
                 opus.close();
+            }
+            if let Some(mut rade) = rade {
+                rade.close();
             }
             // The WS client is already removed from the manager, so the ribbon
             // must be refreshed from the pipeline's last dongle id.
@@ -2649,6 +2711,7 @@ impl Manager {
             }
             "fft_transport" => self.handle_fft_transport(client_id, cmd),
             "stereo_enabled" => self.handle_stereo_enabled(client_id, cmd),
+            "freedv_rade" => self.handle_freedv_rade(client_id, cmd),
             "deemphasis" => self.handle_set_deemphasis(client_id, cmd),
             "admin_set_profile" => self.handle_admin_set_profile(client_id, cmd),
             "admin_auth" => self.handle_admin_auth(client_id, cmd),
@@ -3081,6 +3144,9 @@ impl Manager {
             cp.resolve_pending_tune();
             let bandwidth = cmd.hz as i32;
             cp.set_bandwidth(bandwidth);
+            if let Some(rade) = cp.rade_pipeline.as_mut() {
+                rade.set_bandwidth(bandwidth);
+            }
             if cp.mode == "raw" {
                 let rate = output_rate_for_mode_bandwidth("raw", bandwidth);
                 cp.extractor.set_output_sample_rate(rate);
@@ -3130,6 +3196,15 @@ impl Manager {
             }
             opus.set_bandwidth(bandwidth);
         }
+        if let Some(rade) = cp.rade_pipeline.as_mut() {
+            if let Err(e) = rade.update_sample_rate(rate) {
+                error!(client = %client_id, error = %e, "failed to update FreeDV RADE rate");
+            }
+            if let Err(e) = rade.set_mode(&cmd.mode) {
+                error!(client = %client_id, error = %e, "failed to set FreeDV RADE mode");
+            }
+            rade.set_bandwidth(bandwidth);
+        }
         cp.accum_pos = 0;
         cp.adpcm_enc.reset();
         #[cfg(feature = "decoders")]
@@ -3139,6 +3214,27 @@ impl Manager {
             if !dongle_id.is_empty() {
                 self.broadcast_user_locations_throttled(&dongle_id);
             }
+        }
+    }
+
+    fn handle_freedv_rade(&self, client_id: &str, cmd: &ClientCommand) {
+        let client = match self.ws.get_client(client_id) {
+            Some(client) => client,
+            None => return,
+        };
+        let enabled = cmd.enabled.unwrap_or(false);
+        if client.freedv_rade() == enabled {
+            return;
+        }
+        client.set_freedv_rade(enabled);
+
+        self.destroy_client_pipeline(client_id);
+        let needs_pipeline = client.audio_enabled()
+            || !client.decoder().is_empty()
+            || client.decoder_scope()
+            || client.analysis_scope();
+        if needs_pipeline {
+            self.create_client_pipeline(client_id);
         }
     }
 
@@ -3184,6 +3280,17 @@ impl Manager {
             None => return,
         };
         if new_codec.is_empty() {
+            return;
+        }
+        let rade_active = self
+            .client_pipelines
+            .lock()
+            .get(client_id)
+            .map(|cp| cp.lock().rade_pipeline.is_some())
+            .unwrap_or(false);
+        if rade_active {
+            self.destroy_client_pipeline(client_id);
+            self.create_client_pipeline(client_id);
             return;
         }
         let cp = match self.client_pipelines.lock().get(client_id).cloned() {

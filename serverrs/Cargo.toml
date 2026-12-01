@@ -74,6 +74,7 @@ sdroxide-hfdl = { git = "https://github.com/dividebysandwich/sdroxide", rev = "6
 sdroxide-aprs = { git = "https://github.com/dividebysandwich/sdroxide", rev = "6f0994e72850a15d2a7440d1fde742934a38aea0", optional = true }
 sdroxide-ax25 = { git = "https://github.com/dividebysandwich/sdroxide", rev = "6f0994e72850a15d2a7440d1fde742934a38aea0", optional = true }
 sdroxide-ism = { git = "https://github.com/dividebysandwich/sdroxide", rev = "6f0994e72850a15d2a7440d1fde742934a38aea0", optional = true }
+sdroxide-rade = { git = "https://github.com/dividebysandwich/sdroxide", rev = "6f0994e72850a15d2a7440d1fde742934a38aea0", optional = true }
 # WSJT-family background decoders (FT8/FT4 first). Pure Rust; GPL-3.0-only.
 mfsk-core = { version = "0.14.0", default-features = false, features = ["std", "ft8", "ft4", "fst4", "q65", "jt65", "jt9", "wspr", "msk144", "parallel", "fft-rustfft"], optional = true }
 rayon = { version = "1", optional = true }
@@ -116,6 +117,7 @@ aprs = ["decoders", "dep:sdroxide-aprs", "dep:sdroxide-ax25"]
 packet = ["decoders", "dep:sdroxide-ax25"]
 navtex = ["decoders"]
 ism = ["decoders", "dep:sdroxide-ism", "dep:sdroxide-types"]
+rade = ["dep:sdroxide-rade"]
 wefax = ["decoders"]
 sstv = ["decoders", "dep:sdroxide-types"]
 hell = ["decoders", "dep:sdroxide-types"]

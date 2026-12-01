@@ -638,6 +638,14 @@ export const ReceiverPanel: Component = () => {
     }
   };
 
+  const toggleRade = () => {
+    const next = !store.freedvRade();
+    if (next && !['usb', 'lsb'].includes(store.mode())) {
+      engine.setMode(store.tunedFrequency() >= 10_000_000 ? 'usb' : 'lsb');
+    }
+    engine.setFreedvRade(next);
+  };
+
   return (
     <div class="sdr-panel">
       <div
@@ -720,6 +728,23 @@ export const ReceiverPanel: Component = () => {
               {store.decoderPanelOpen() ? 'ON' : 'OFF'}
             </span>
           </button>
+          <Show when={store.serverRadeAvailable()}>
+            <button
+              class={`mil-btn flex-row w-full items-center justify-between ${store.freedvRade() ? 'active' : ''}`}
+              onClick={toggleRade}
+              title="Server-side FreeDV RADE decode; switches to USB/LSB and sends decoded speech through the selected codec"
+            >
+              <span>FreeDV RADE</span>
+              <span class={`text-[9px] tracking-wider ${store.freedvRade() ? 'text-cyan' : 'text-text-dim'}`}>
+                {store.freedvRade() ? 'ON' : 'OFF'}
+              </span>
+            </button>
+            <Show when={store.freedvRade()}>
+              <div class="text-[8px] font-mono text-text-dim leading-snug">
+                Server-side RADE decode · USB/LSB · audio uses the selected compression codec.
+              </div>
+            </Show>
+          </Show>
         </div>
       </div>
       </Show>
