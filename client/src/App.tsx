@@ -43,10 +43,13 @@ const App: Component = () => {
   });
 
   createEffect(() => {
-    const label = stationCallsign() || stationLocation();
-    document.title = !label || label.toUpperCase() === 'NO-SDR'
-      ? 'NO-SDR — WebSDR'
-      : `${label} — NO-SDR`;
+    const label = stationCallsign() || 'UFO';
+    const title = label.toUpperCase() === 'NO-SDR'
+      ? 'NO-SDR'
+      : `NO-SDR — ${label}`;
+    document.title = title;
+    document.querySelector('meta[property="og:title"]')?.setAttribute('content', title);
+    document.querySelector('meta[name="twitter:title"]')?.setAttribute('content', title);
 
     // Keep the crawler-facing meta tags in step with the configured station.
     const baseDescription = 'NO-SDR is a multi-user WebSDR for RTL-SDR and other SDR hardware, with live spectrum and waterfall, FM/AM/SSB/CW demodulation, digital-mode decoding and signal analysis.';
@@ -342,16 +345,12 @@ const App: Component = () => {
               store.connectionState() === 'unconfigured' ? 'bg-amber' :
               'bg-status-error'
             }`} />
-            <span class="text-[10px] font-mono text-text-dim">
-              {reconnectedFlash() ? 'Reconnected' :
-               store.connectionState() === 'connected' ? 'Online' :
-               store.connectionState() === 'connecting' ? 'Connecting...' :
-               store.connectionState() === 'unconfigured' ? 'No Receivers' :
-               'Offline'}
-            </span>
-            <Show when={store.serverVersion()}>
-              <span class="text-[9px] font-mono text-text-dim/50 border-l border-border/40 pl-1.5">
-                v{store.serverVersion()}
+            <Show when={reconnectedFlash() || store.connectionState() !== 'connected'}>
+              <span class="text-[10px] font-mono text-text-dim">
+                {reconnectedFlash() ? 'Reconnected' :
+                 store.connectionState() === 'connecting' ? 'Connecting...' :
+                 store.connectionState() === 'unconfigured' ? 'No Receivers' :
+                 'Offline'}
               </span>
             </Show>
           </div>
@@ -625,6 +624,12 @@ const App: Component = () => {
             >
               GeoIP by DB-IP
             </a>
+          </Show>
+
+          <Show when={store.serverVersion()}>
+            <span class="hidden sm:inline border-l border-border pl-2 text-[9px] font-mono text-text-dim/60 normal-case tracking-normal">
+              v{store.serverVersion()}
+            </span>
           </Show>
 
           {/* Theme Selector */}

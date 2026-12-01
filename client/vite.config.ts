@@ -23,7 +23,7 @@ export default defineConfig({
       },
       // Web app manifest
       manifest: {
-        name: 'NO-SDR — WebSDR',
+        name: 'NO-SDR',
         short_name: 'NO-SDR',
         description: 'Multi-user WebSDR with live spectrum and waterfall, analog and digital demodulation, and deep signal analysis.',
         start_url: '/',
