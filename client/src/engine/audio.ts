@@ -31,6 +31,8 @@ export class AudioEngine {
   private analyserNodeR: AnalyserNode | null = null;
   private initialized = false;
   private _loudnessEnabled = false;
+  private volume = 1;
+  private muted = false;
 
   // Standalone capture ring — filled by every push call regardless of worklet/AudioContext state.
   // 12s × 48kHz = 576 000 samples. Never decremented by playback.
@@ -621,21 +623,23 @@ export class AudioEngine {
    * Set volume (0.0 - 1.0)
    */
   setVolume(volume: number): void {
+    this.volume = Math.max(0, Math.min(1, volume));
     if (this.gainNode && this.audioCtx) {
       this.gainNode.gain.setValueAtTime(
-        Math.max(0, Math.min(1, volume)),
+        this.muted ? 0 : this.volume,
         this.audioCtx.currentTime,
       );
     }
   }
 
   /**
-   * Mute / unmute
+   * Mute / unmute. Unmuting restores the current volume, not full scale.
    */
   setMuted(muted: boolean): void {
+    this.muted = muted;
     if (this.gainNode && this.audioCtx) {
       this.gainNode.gain.setValueAtTime(
-        muted ? 0 : 1,
+        muted ? 0 : this.volume,
         this.audioCtx.currentTime,
       );
     }

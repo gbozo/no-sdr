@@ -168,6 +168,9 @@ async fn async_main() -> Result<()> {
     let decoder_catalog = serverrs::api::DecoderCatalogService::new(cfg.clone());
     decoder_catalog.start_scheduler();
 
+    let gaia_weather = serverrs::api::GaiaWeatherService::new(cfg.clone());
+    gaia_weather.start();
+
     let aviation_dir = cfg_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -209,6 +212,7 @@ async fn async_main() -> Result<()> {
         bookmarks_dir,
         bandplan,
         decoder_catalog,
+        gaia_weather,
         aviation,
         aircraft_db,
         identify,

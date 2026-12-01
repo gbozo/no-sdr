@@ -5,7 +5,7 @@
 // FFT/audio data bypasses this entirely (imperative canvas/audio).
 // ============================================================
 
-import { createSignal, createRoot } from 'solid-js';
+import { createSignal, createRoot, createEffect } from 'solid-js';
 import type {
   CodecType,
   FftCodecType,
@@ -95,11 +95,15 @@ export type PanelId =
   | 'noiseReduction'
   | 'waterfall'
   | 'bookmarks'
+  | 'markers'
   | 'signal'
   | 'audio'
   | 'compression'
   | 'audioScope'
-  | 'worldClocks';
+  | 'worldClocks'
+  | 'gaiaWeather';
+
+export type MarkerFilter = 'bookmarks' | 'local' | 'decoder' | 'band';
 
 // ---- localStorage persistence helper ----
 export type EdgeStatus = 'disabled' | 'connecting' | 'live' | 'degraded';
@@ -128,6 +132,23 @@ function persist<T>(key: string, defaultValue: T): [() => T, (v: T) => void] {
     try { localStorage.setItem(NS + key, JSON.stringify(v)); } catch { /* quota exceeded etc */ }
   };
   return [get, set];
+}
+
+function loadWaterfallRange(): [number, number] {
+  try {
+    const raw = localStorage.getItem(NS + 'waterfallRange');
+    if (raw) {
+      const value = JSON.parse(raw);
+      if (
+        Array.isArray(value) &&
+        value.length === 2 &&
+        value.every((v) => Number.isFinite(Number(v)))
+      ) {
+        return [Number(value[0]), Number(value[1])];
+      }
+    }
+  } catch { /* ignore invalid saved range */ }
+  return [-60, -10];
 }
 
 function createStore() {
@@ -323,7 +344,7 @@ function createStore() {
 
   // ---- Audio ----
   const [volume, setVolume] = persist<number>('audio.volume', 0.8);
-  const [muted, setMuted] = createSignal(false);
+  const [muted, setMuted] = persist<boolean>('audio.muted', false);
   const [squelch, setSquelch] = persist<number | null>('audio.squelch', null);
   const [signalLevel, setSignalLevel] = createSignal(-120); // dB
   const [snr, setSnr] = createSignal(0); // dB, FFT-derived
@@ -367,11 +388,32 @@ function createStore() {
   // ---- Display ----
   const [waterfallTheme, setWaterfallTheme] = persist<WaterfallColorTheme>('waterfallTheme', 'classic');
   const [uiTheme, setUITheme] = persist<UITheme>('uiTheme', 'vfd');
-  const [waterfallMin, setWaterfallMin] = createSignal(-60);
-  const [waterfallMax, setWaterfallMax] = createSignal(-10);
-  const [waterfallAutoRange, setWaterfallAutoRange] = createSignal(true);
+  const [storedWaterfallMin, storedWaterfallMax] = loadWaterfallRange();
+  const [waterfallMin, setWaterfallMin] = createSignal(storedWaterfallMin);
+  const [waterfallMax, setWaterfallMax] = createSignal(storedWaterfallMax);
+  const [waterfallAutoRange, setWaterfallAutoRange] = persist<boolean>('waterfallAutoRange', true);
   const [waterfallGamma, setWaterfallGamma] = persist<number>('waterfallGamma', 1.0);
-  const [waterfallSpeed, setWaterfallSpeed] = createSignal(30); // fps
+  const [waterfallSpeed, setWaterfallSpeed] = persist<number>('waterfallSpeed', 30); // fps
+  let waterfallRangeTimer: ReturnType<typeof setTimeout> | undefined;
+  // Auto-range updates the live min/max continuously, so only persist the
+  // manual range (and debounce it) to avoid writing localStorage every frame.
+  createEffect(() => {
+    const min = waterfallMin();
+    const max = waterfallMax();
+    if (waterfallAutoRange()) {
+      if (waterfallRangeTimer) {
+        clearTimeout(waterfallRangeTimer);
+        waterfallRangeTimer = undefined;
+      }
+      return;
+    }
+    if (waterfallRangeTimer) clearTimeout(waterfallRangeTimer);
+    waterfallRangeTimer = setTimeout(() => {
+      try {
+        localStorage.setItem(NS + 'waterfallRange', JSON.stringify([min, max]));
+      } catch { /* storage unavailable */ }
+    }, 250);
+  });
   const [spectrumPlotHeight, setSpectrumPlotHeight] = persist<number>('spectrumPlotHeight', 120);
   const [fftSize, setFftSize] = createSignal(2048);
   // Per-client secondary FFT (decoder + signal analysis) frame rate.
@@ -400,11 +442,13 @@ function createStore() {
     noiseReduction: false,
     waterfall: false,
     bookmarks: false,
+    markers: false,
     signal: true,
     audio: false,
     compression: false,
     audioScope: false,
     worldClocks: false,
+    gaiaWeather: false,
   };
   const [panelState, setPanelState] = persist<Partial<Record<PanelId, boolean>>>('panelsOpen', {});
   const isPanelOpen = (id: PanelId) => panelState()[id] ?? DEFAULT_PANEL_STATE[id];
@@ -434,6 +478,12 @@ function createStore() {
   const bookmarks = bookmarksRaw;
   // Init markers from stored bookmarks on load
   setSignalMarkers(bookmarksRaw().map(b => b.hz));
+
+  // ---- Marker navigation filters ----
+  const [markerFilters, setMarkerFilters] = persist<MarkerFilter[]>(
+    'markerFilters',
+    ['bookmarks', 'local', 'decoder', 'band'],
+  );
 
   // ---- Admin Bookmarks (fetched from /api/bookmarks after connect) ----
   const [adminBookmarks, setAdminBookmarks] = createSignal<AdminBookmark[]>([]);
@@ -1454,6 +1504,7 @@ function createStore() {
     spectrumRangeSelect, setSpectrumRangeSelect,
     signalMarkers, setSignalMarkers,
     bookmarks, setBookmarks,
+    markerFilters, setMarkerFilters,
     adminBookmarks, setAdminBookmarks,
     decoderCatalog, setDecoderCatalog,
     decoderCatalogLoading,

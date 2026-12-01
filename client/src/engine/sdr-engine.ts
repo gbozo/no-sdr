@@ -3048,6 +3048,7 @@ export class SdrEngine {
     await this.audio.init();
     store.setAudioRunning(true);
     // Apply all persisted audio settings to the Web Audio graph
+    this.audio.setMuted(store.muted());
     this.audio.setVolume(store.volume());
     this.audio.setBalance(store.balance());
     this.audio.setEqLow(store.eqLow());

@@ -105,6 +105,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/edge", get(edge_info))
         .route("/bookmarks", get(public_bookmarks))
         .route("/bandplan", get(bandplan))
+        .route("/gaiaweather", get(gaiaweather))
         .route("/decoder/catalog", get(super::decoder_catalog::catalog_json))
         .route("/map/checkpoint", get(super::map::checkpoint))
         .route("/map/aviation", get(super::aviation::aviation))
@@ -250,6 +251,22 @@ async fn capabilities(State(state): State<AppState>) -> Response {
 
 /// Public edge descriptor for browser fallback. Never includes the ingest
 /// token; the edge is only advertised when it is enabled.
+async fn gaiaweather(State(state): State<AppState>) -> Response {
+    match state.gaia_weather.get() {
+        Some(data) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "public, max-age=300")],
+            Json(data),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "public, max-age=30")],
+        )
+            .into_response(),
+    }
+}
+
 async fn edge_info(State(state): State<AppState>) -> Response {
     let cfg = state.cfg.read();
     let edge = &cfg.edge;

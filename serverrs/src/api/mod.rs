@@ -6,6 +6,7 @@ pub mod aviation;
 pub mod bandplan;
 pub mod bookmarks;
 pub mod decoder_catalog;
+pub mod gaiaweather;
 #[cfg(feature = "decoders")]
 pub mod decoders;
 pub mod identify;
@@ -30,6 +31,7 @@ pub use aviation::AviationService;
 pub use bandplan::{BandEntry, BandPlanService};
 pub use bookmarks::PublicBookmark;
 pub use decoder_catalog::DecoderCatalogService;
+pub use gaiaweather::GaiaWeatherService;
 pub use identify::IdentifyService;
 pub use router::build_router;
 
@@ -44,6 +46,7 @@ pub struct AppState {
     pub bookmarks_dir: String,
     pub bandplan: Arc<BandPlanService>,
     pub decoder_catalog: Arc<DecoderCatalogService>,
+    pub gaia_weather: Arc<GaiaWeatherService>,
     pub aviation: Arc<AviationService>,
     pub aircraft_db: Arc<AircraftDb>,
     pub identify: Arc<IdentifyService>,

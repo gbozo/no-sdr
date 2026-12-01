@@ -22,6 +22,7 @@ type ScopeView = 'both' | 'scope' | 'waterfall';
 type ScopeShape = 'line' | 'bars' | 'wave';
 
 interface ScopeSettings {
+  enabled: boolean;
   view: ScopeView;
   shape: ScopeShape;
   fftSize: number;
@@ -37,6 +38,7 @@ interface ScopeSettings {
 }
 
 const DEFAULTS: ScopeSettings = {
+  enabled: false,
   view: 'both',
   shape: 'line',
   fftSize: 4096,
@@ -111,6 +113,7 @@ function loadSettings(): ScopeSettings {
     if (!raw || typeof raw !== 'object') return DEFAULTS;
     const s = raw as Partial<ScopeSettings>;
     return {
+      enabled: s.enabled === true,
       view: s.view === 'both' || s.view === 'scope' || s.view === 'waterfall' ? s.view : DEFAULTS.view,
       shape: s.shape === 'line' || s.shape === 'bars' || s.shape === 'wave' ? s.shape : DEFAULTS.shape,
       fftSize: [2048, 4096, 8192, 16384].includes(Number(s.fftSize)) ? Number(s.fftSize) : DEFAULTS.fftSize,
@@ -230,7 +233,7 @@ const Toggle: Component<{
 const AudioScope: Component = () => {
   const saved = loadSettings();
   const [open, setOpen] = usePanelState('audioScope');
-  const [enabled, setEnabled] = createSignal(false);
+  const [enabled, setEnabled] = createSignal(saved.enabled);
   const [view, setView] = createSignal<ScopeView>(saved.view);
   const [shape, setShape] = createSignal<ScopeShape>(saved.shape);
   const [fftSize, setFftSize] = createSignal(saved.fftSize);
@@ -803,6 +806,7 @@ const AudioScope: Component = () => {
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   createEffect(() => {
     const next: ScopeSettings = {
+      enabled: enabled(),
       view: view(),
       shape: shape(),
       fftSize: fftSize(),

@@ -16,6 +16,8 @@ import {
 } from './ControlPanel.js';
 import AudioScope from './AudioScope.js';
 import WorldClocks from './WorldClocks.js';
+import MarkersPanel from './MarkersPanel.js';
+import GaiaWeatherPanel from './GaiaWeatherPanel.js';
 
 const PANEL_COMPONENTS: Record<PanelId, Component> = {
   receiver: ReceiverPanel,
@@ -23,11 +25,13 @@ const PANEL_COMPONENTS: Record<PanelId, Component> = {
   noiseReduction: NoiseReduction,
   waterfall: WaterfallSettings,
   bookmarks: Bookmarks,
+  markers: MarkersPanel,
   signal: SignalPanel,
   audio: AudioControls,
   audioScope: AudioScope,
   compression: CodecSettings,
   worldClocks: WorldClocks,
+  gaiaWeather: GaiaWeatherPanel,
 };
 
 const SidePanelList: Component<{ side: PanelSide }> = (props) => {

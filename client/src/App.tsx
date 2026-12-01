@@ -609,8 +609,8 @@ const App: Component = () => {
             >
               <svg viewBox="0 0 16 16" fill="currentColor" class="w-3 h-3">
                 {store.muted()
-                  ? <path d="M3 5H1v6h2l4 4V1L3 5zm8.5 3A2.5 2.5 0 009 5.5v1a1.5 1.5 0 010 3v1a2.5 2.5 0 002.5-2.5zM12 8a3 3 0 00-3-3v1a2 2 0 010 4v1a3 3 0 003-3zm4 0a6 6 0 00-6-6v1a5 5 0 010 10v1a6 6 0 006-6z"/>
-                  : <><path d="M3 5H1v6h2l4 4V1L3 5zm5 3a2 2 0 114 0 2 2 0 01-4 0zm5 0a4 4 0 00-4-4v1a3 3 0 010 6v1a4 4 0 004-4z"/><line x1="14" y1="2" x2="2" y2="14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></>
+                  ? <><path d="M3 5H1v6h2l4 4V1L3 5zm5 3a2 2 0 114 0 2 2 0 01-4 0zm5 0a4 4 0 00-4-4v1a3 3 0 010 6v1a4 4 0 004-4z"/><line x1="14" y1="2" x2="2" y2="14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></>
+                  : <path d="M3 5H1v6h2l4 4V1L3 5zm8.5 3A2.5 2.5 0 009 5.5v1a1.5 1.5 0 010 3v1a2.5 2.5 0 002.5-2.5zM12 8a3 3 0 00-3-3v1a2 2 0 010 4v1a3 3 0 003-3zm4 0a6 6 0 00-6-6v1a5 5 0 010 10v1a6 6 0 006-6z"/>
                 }
               </svg>
             </button>

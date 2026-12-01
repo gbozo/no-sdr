@@ -12,11 +12,13 @@ export type PanelId =
   | 'noiseReduction'
   | 'waterfall'
   | 'bookmarks'
+  | 'markers'
   | 'signal'
   | 'audio'
   | 'audioScope'
   | 'compression'
-  | 'worldClocks';
+  | 'worldClocks'
+  | 'gaiaWeather';
 
 export type PanelSide = 'left' | 'right';
 
@@ -31,11 +33,13 @@ export const PANEL_LABELS: Record<PanelId, string> = {
   noiseReduction: 'Noise Reduction',
   waterfall: 'Waterfall',
   bookmarks: 'Bookmarks',
+  markers: 'Markers',
   signal: 'Signal',
   audio: 'Audio',
   audioScope: 'Audio Scope',
   compression: 'Compression',
   worldClocks: 'World Clocks',
+  gaiaWeather: 'Gaia Weather',
 };
 
 const FIXED_SIDE: Partial<Record<PanelId, PanelSide>> = {
@@ -49,11 +53,13 @@ const DEFAULT_SIDE: Record<PanelId, PanelSide> = {
   noiseReduction: 'left',
   waterfall: 'left',
   bookmarks: 'left',
+  markers: 'left',
   signal: 'right',
   audio: 'right',
   audioScope: 'right',
   compression: 'right',
   worldClocks: 'right',
+  gaiaWeather: 'right',
 };
 
 const ALL_PANELS = Object.keys(PANEL_LABELS) as PanelId[];
@@ -62,8 +68,8 @@ const STORAGE_KEY = 'node-sdr:panelLayout';
 
 function defaults(): PanelLayout {
   return {
-    left: ['receiver', 'profile', 'noiseReduction', 'waterfall', 'bookmarks'],
-    right: ['signal', 'audio', 'audioScope', 'compression', 'worldClocks'],
+    left: ['receiver', 'profile', 'noiseReduction', 'waterfall', 'bookmarks', 'markers'],
+    right: ['signal', 'audio', 'audioScope', 'compression', 'worldClocks', 'gaiaWeather'],
   };
 }
 
