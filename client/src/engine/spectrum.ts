@@ -119,7 +119,7 @@ export class SpectrumRenderer {
    * Draw the spectrum for one FFT frame.
    * Throttled to ~30fps to avoid excessive redraws.
    */
-  draw(fftData: Float32Array): boolean {
+  draw(fftData: Float32Array, mobile = false): boolean {
     if (fftData.length === 0 || !this.ready) return false;
 
     // Pause: freeze on the last frame, stop updating
@@ -156,6 +156,7 @@ export class SpectrumRenderer {
     ctx.clearRect(0, 0, w, h);
 
     // Grid lines (every 10 dB)
+    const gridScale = mobile ? 3 : 1;
     ctx.strokeStyle = this.gridColor;
     ctx.lineWidth = 0.4;
     for (let db = Math.ceil(this.minDb / 10) * 10; db <= this.maxDb; db += 10) {
@@ -168,11 +169,11 @@ export class SpectrumRenderer {
 
     // dB labels
     ctx.fillStyle = '#6f7f94';
-    ctx.font = '10px monospace';
+    ctx.font = `${10 * gridScale}px monospace`;
     ctx.textAlign = 'left';
     for (let db = Math.ceil(this.minDb / 20) * 20; db <= this.maxDb; db += 20) {
       const y = h - ((db - this.minDb) / range) * h;
-      ctx.fillText(`${db}`, 4, y - 2);
+      ctx.fillText(`${db}`, 4 * gridScale, y - 2 * gridScale);
     }
 
     // Precompute per-pixel dB values — zoom-aware bin mapping
@@ -390,6 +391,7 @@ export class SpectrumRenderer {
     sideband: 'both' | 'upper' | 'lower' | 'none' = 'both',
     centerFrequency?: number,
     snr?: number,
+    mobile = false,
   ): void {
     if (!this.ready || this.paused) return;
 
@@ -495,21 +497,26 @@ export class SpectrumRenderer {
       const tagSnr = onScreen ? this.peakTrackSnr : (snr ?? 0);
       const snrPart = tagSnr > 0 ? ` +${Math.round(tagSnr)}` : '';
       const text = `${formatTuneFrequency(tagHz)}${snrPart}`;
-      ctx.font = 'bold 10px monospace';
+      const scale = mobile ? 2.5 : 1;
+      ctx.font = `bold ${10 * scale}px monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
       const textWidth = ctx.measureText(text).width;
-      const labelX = Math.max(textWidth / 2 + 4, Math.min(w - textWidth / 2 - 4, tagX));
+      const margin = 4 * scale;
+      const labelX = Math.max(textWidth / 2 + margin, Math.min(w - textWidth / 2 - margin, tagX));
+      const labelTop = scale;
+      const labelHeight = 12 * scale;
+      const padX = 3 * scale;
 
       ctx.fillStyle = 'rgba(0,0,0,0.6)';
-      ctx.fillRect(labelX - textWidth / 2 - 3, 1, textWidth + 6, 12);
+      ctx.fillRect(labelX - textWidth / 2 - padX, labelTop, textWidth + padX * 2, labelHeight);
       ctx.fillStyle = '#08a2fb';
-      ctx.fillText(text, labelX, 12);
+      ctx.fillText(text, labelX, labelTop + 11 * scale);
 
       ctx.beginPath();
-      ctx.moveTo(tagX, 18);
-      ctx.lineTo(tagX - 4, 11);
-      ctx.lineTo(tagX + 4, 11);
+      ctx.moveTo(tagX, 18 * scale);
+      ctx.lineTo(tagX - 4 * scale, 11 * scale);
+      ctx.lineTo(tagX + 4 * scale, 11 * scale);
       ctx.closePath();
       ctx.fill();
 
@@ -517,14 +524,15 @@ export class SpectrumRenderer {
     }
 
     const range = this.maxDb - this.minDb;
-    // dB labels
+    // dB labels — larger on mobile where the canvas is DPR-scaled.
+    const gridScale = mobile ? 3 : 1;
     ctx.fillStyle = '#ffffff65';
-    ctx.font = '9px monospace';
+    ctx.font = `${9 * gridScale}px monospace`;
     ctx.textAlign = 'center';
 
     for (let db = Math.ceil(this.minDb / 20) * 20; db <= this.maxDb; db += 10) {
       const y = h - ((db - this.minDb) / range) * h;
-      ctx.fillText(`${db}`, right + 9, y - 2);
+      ctx.fillText(`${db}`, right + 9 * gridScale, y - 2 * gridScale);
     }
   }
 

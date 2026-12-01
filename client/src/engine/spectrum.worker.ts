@@ -71,7 +71,7 @@ self.onmessage = (e: MessageEvent) => {
     case 'frame': {
       if (!renderer) break;
       const fftData = msg.fftData as Float32Array;
-      if (!renderer.draw(fftData)) break;
+      if (!renderer.draw(fftData, msg.mobile === true)) break;
       renderer.drawTuningIndicator(
         msg.tuneOffset as number,
         msg.bandwidth as number,
@@ -79,6 +79,7 @@ self.onmessage = (e: MessageEvent) => {
         (msg.sideband as 'both' | 'upper' | 'lower' | 'none' | undefined) ?? 'both',
         msg.centerFrequency as number | undefined,
         msg.snr as number | undefined,
+        msg.mobile === true,
       );
       if (
         typeof msg.decoderStartOffset === 'number' &&

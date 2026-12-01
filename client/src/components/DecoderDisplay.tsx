@@ -352,37 +352,11 @@ const DecoderDisplay: Component = () => {
     <div class="relative flex flex-col h-full min-h-0 bg-sdr-surface/30">
       <div class="flex items-center gap-2 px-2 py-1 border-b border-border/40 shrink-0 min-w-0">
         <span class="hidden sm:inline text-[9px] font-mono uppercase tracking-wider text-text-dim shrink-0">Digital Decoder</span>
-        {/* Small screens: one compact picker instead of a full chip row. */}
-        <select
-          class="lg:hidden flex-1 min-w-0 bg-sdr-base border border-border/50 rounded-sm text-[10px] font-mono text-text-secondary px-1 py-0.5"
-          value={store.decoderMode()}
-          onChange={(e) => choose(e.currentTarget.value)}
-          title="Select digital decoder"
-        >
-          <option value="">Decoder…</option>
-          <For each={DECODERS}>
-            {(decoder) => <option value={decoder.id}>{decoder.label}</option>}
-          </For>
-        </select>
-        <div class="hidden lg:flex flex-1 min-w-0 items-center gap-1 overflow-x-auto">
-          <For each={DECODERS}>
-            {(decoder) => (
-              <button
-                onClick={() => select(decoder.id)}
-                class={`mil-btn text-[10px] px-2 py-0.5 shrink-0 ${
-                  store.decoderMode() === decoder.id ? 'active border-cyan text-cyan' : ''
-                } ${decoderInRange(decoder.id) ? 'decoder-in-range' : ''}`}
-                title={
-                  decoderInRange(decoder.id)
-                    ? `${decoder.label} — has typical frequencies in the current receiver span`
-                    : decoder.label
-                }
-              >
-                {decoder.label}
-              </button>
-            )}
-          </For>
-        </div>
+        <Show when={store.decoderMode()}>
+          <span class="text-[9px] font-mono uppercase tracking-wider text-cyan shrink-0">
+            {DECODERS.find((d) => d.id === store.decoderMode())?.label ?? store.decoderMode()}
+          </span>
+        </Show>
         <div class="ml-auto flex items-center gap-1 shrink-0">
           <Show when={store.pushServerConfig()?.identifyEnabled !== false}>
             <button
@@ -423,16 +397,46 @@ const DecoderDisplay: Component = () => {
             >
               ⓘ Info
             </button>
-            <button
-              onClick={() => engine.setDecoder('')}
-              class="text-[9px] font-mono uppercase tracking-wider text-text-dim hover:text-amber px-1"
-            >
-              Off
-            </button>
           </Show>
+          <button
+            onClick={() => {
+              engine.setDecoder('');
+              store.setDecoderPanelOpen(false);
+            }}
+            class="text-[10px] font-mono text-text-dim hover:text-amber px-1"
+            title="Close decoder workspace"
+            aria-label="Close decoder workspace"
+          >
+            ✕
+          </button>
         </div>
       </div>
 
+      <div class="flex-1 min-h-0 flex">
+        {/* Decoder selection — vertical rail, thin scrollbar */}
+        <div class="decoder-rail-scroll w-[92px] shrink-0 border-r border-border/40 overflow-y-auto p-1 flex flex-col gap-1">
+          <For each={DECODERS}>
+            {(decoder) => {
+              const active = () => store.decoderMode() === decoder.id;
+              const inRange = () => decoderInRange(decoder.id);
+              return (
+                <button
+                  onClick={() => select(decoder.id)}
+                  class={`decoder-rail-btn ${active() ? 'active' : ''} ${inRange() ? 'in-range' : ''}`}
+                  title={inRange()
+                    ? `${decoder.label} — has typical frequencies in the current receiver span`
+                    : decoder.label}
+                  aria-pressed={active()}
+                >
+                  <span class="decoder-rail-dot" />
+                  <span class="truncate">{decoder.label}</span>
+                </button>
+              );
+            }}
+          </For>
+        </div>
+
+        <div class="flex-1 min-w-0 min-h-0 flex flex-col">
       <Show when={!isAdsb() && !isAcars() && !isAis() && !isVdl2() && !isHfdl() && !isAprs() && !isNavtex() && !isPacket() && !isIsm() && !isWefax() && !isSstv() && !isHell() && !isText() && !isJs8() && !isTimeSignal()}>
       {/* All WSJT weak-signal modes share the reference/live details strip,
           decode table and secondary waterfall. */}
@@ -588,6 +592,8 @@ const DecoderDisplay: Component = () => {
           onClose={() => setShowHistory(false)}
         />
       </Show>
+        </div>
+      </div>
     </div>
   );
 };

@@ -189,6 +189,52 @@ const WaterfallDisplay: Component = () => {
   let scrubAnchorOffset = 0;                     // seekOffset value at drag start
   const [isScrubbing, setIsScrubbing] = createSignal(false); // true once vertical threshold crossed
 
+  // Mobile history lever: a physical fader on the waterfall's right edge.
+  // Touching the waterfall itself scrolls the page on mobile, so this is the
+  // only scrub control there.
+  let leverRef: HTMLDivElement | undefined;
+  let leverDragging = false;
+  const LEVER_TRACK_TOP = 12;
+  const LEVER_TRACK_H = 136;
+  const LEVER_HANDLE_H = 18;
+  const leverTop = () => {
+    const total = bufferCount();
+    const pct = total > 0 ? 1 - seekOffset() / total : 1;
+    return LEVER_TRACK_TOP + pct * LEVER_TRACK_H - LEVER_HANDLE_H / 2;
+  };
+  const setLeverFromY = (clientY: number) => {
+    if (!leverRef || bufferCount() <= 0) return;
+    const rect = leverRef.getBoundingClientRect();
+    const pct = Math.max(
+      0,
+      Math.min(1, (clientY - rect.top - LEVER_TRACK_TOP) / LEVER_TRACK_H),
+    );
+    setSeekOffset(Math.round((1 - pct) * bufferCount()));
+  };
+  const handleLeverDown = (e: PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    leverDragging = true;
+    setIsScrubbing(true);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    setLeverFromY(e.clientY);
+  };
+  const handleLeverMove = (e: PointerEvent) => {
+    if (!leverDragging) return;
+    e.preventDefault();
+    setLeverFromY(e.clientY);
+  };
+  const handleLeverUp = (e: PointerEvent) => {
+    if (!leverDragging) return;
+    leverDragging = false;
+    setIsScrubbing(false);
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      /* already released */
+    }
+  };
+
   // Tune indicator overlay — drawn on a separate transparent canvas layered over the waterfall.
   // Redraws reactively whenever tune offset, bandwidth, sample rate, or zoom changes.
   // This avoids compositing artefacts on the worker-owned waterfall canvas.
@@ -773,6 +819,7 @@ const WaterfallDisplay: Component = () => {
   let touchPanAnchor: number | null = null;       // last touch X (0-1) for 1-finger pan
   let touchPinchDist: number | null = null;       // last pinch distance in px
   let touchPinchMid:  number | null = null;       // last pinch midpoint (0-1)
+  let touchTune = false;                          // mobile: touch began on the tuner dial
 
   const touchRelX = (t: Touch, el: HTMLElement): number => {
     const r = el.getBoundingClientRect();
@@ -784,11 +831,32 @@ const WaterfallDisplay: Component = () => {
 
   const handleSpectrumTouchStart = (e: TouchEvent) => {
     if (e.touches.length === 1) {
-      touchPanAnchor = touchRelX(e.touches[0], e.currentTarget as HTMLElement);
+      const relX = touchRelX(e.touches[0], e.currentTarget as HTMLElement);
       touchPinchDist = null;
       touchPinchMid  = null;
+
+      // On phones, a touch that starts on the tuner passband adjusts the dial;
+      // panning is reserved for the rest of the spectrum.
+      if (window.innerWidth < 768 && isInsideFilterBand(relX)) {
+        touchTune = true;
+        touchPanAnchor = null;
+        setTuneMode('finetune');
+        setTuneBaseOffset(store.tuneOffset());
+        setTuneBaseX(e.touches[0].clientX);
+        setTuneInsideBand(true);
+        setTuneClickHz(xFracToHz(relX));
+        return;
+      }
+
+      touchTune = false;
+      touchPanAnchor = relX;
       engine.beginWaterfallPan();
     } else if (e.touches.length === 2) {
+      if (touchTune) {
+        touchTune = false;
+        setTuneMode(null);
+        setTuneInsideBand(false);
+      }
       touchPanAnchor = null;
       touchPinchDist = pinchDist(e.touches[0], e.touches[1]);
       const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -799,12 +867,19 @@ const WaterfallDisplay: Component = () => {
   const handleSpectrumTouchMove = (e: TouchEvent) => {
     const [zs, ze] = store.spectrumZoom();
     const span = ze - zs;
+    if (touchTune && e.touches.length === 1) {
+      const dxPx = e.touches[0].clientX - tuneBaseX();
+      const newOffset = tuneBaseOffset() + Math.round(dxPx * fineTuneHzPerPx());
+      if (newOffset !== store.tuneOffset()) engine.tune(newOffset);
+      return;
+    }
     if (e.touches.length === 1 && touchPanAnchor !== null) {
       const rx = touchRelX(e.touches[0], e.currentTarget as HTMLElement);
       pan((touchPanAnchor - rx) * span);
       touchPanAnchor = rx;
       engine.drawWaterfallPan();
     } else if (e.touches.length === 2 && touchPinchDist !== null && touchPinchMid !== null) {
+      e.preventDefault();
       const newDist = pinchDist(e.touches[0], e.touches[1]);
       const scale = touchPinchDist / newDist; // >1 = zoom out, <1 = zoom in
       touchPinchDist = newDist;
@@ -822,12 +897,34 @@ const WaterfallDisplay: Component = () => {
 
   const handleSpectrumTouchEnd = (e: TouchEvent) => {
     if (e.touches.length === 0) {
+      const wasTuning = touchTune;
+      touchTune = false;
       touchPanAnchor = null;
       touchPinchDist = null;
       touchPinchMid  = null;
-      engine.endWaterfallPan();
+      if (wasTuning) {
+        // A tap (rather than a drag) nudges toward the touched point, using
+        // the same step curve as the mouse click-to-tune path.
+        const touch = e.changedTouches[0];
+        if (touch && Math.abs(touch.clientX - tuneBaseX()) < 3) {
+          const targetOffset = Math.round(tuneClickHz() - store.centerFrequency());
+          const currentOffset = store.tuneOffset();
+          const diff = targetOffset - currentOffset;
+          if (Math.abs(diff) > 1) {
+            const halfBw = store.bandwidth() / 2;
+            const t = Math.min(1, Math.abs(diff) / halfBw);
+            const step = halfBw * (0.05 + t * 0.20);
+            engine.tune(Math.round(currentOffset + Math.sign(diff) * Math.min(step, Math.abs(diff))));
+          }
+        }
+        setTuneMode(null);
+        setTuneInsideBand(false);
+      } else {
+        engine.endWaterfallPan();
+      }
     } else if (e.touches.length === 1) {
       // Lifted one finger during pinch → switch to pan
+      touchTune = false;
       touchPinchDist = null;
       touchPinchMid  = null;
       touchPanAnchor = touchRelX(e.touches[0], e.currentTarget as HTMLElement);
@@ -835,6 +932,19 @@ const WaterfallDisplay: Component = () => {
   };
 
   const handleWaterfallTouchStart = (e: TouchEvent) => {
+    if (window.innerWidth < 768) {
+      // One finger scrolls the page; two fingers zoom the whole display
+      // (spectrum, waterfall and the band/bookmark ribbon).
+      if (e.touches.length === 2) {
+        touchPinchDist = pinchDist(e.touches[0], e.touches[1]);
+        const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+        touchPinchMid = ((e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left) / r.width;
+      } else {
+        touchPinchDist = null;
+        touchPinchMid = null;
+      }
+      return;
+    }
     if (e.touches.length === 1) {
       const t = e.touches[0];
       touchPanAnchor = touchRelX(t, e.currentTarget as HTMLElement);
@@ -853,6 +963,27 @@ const WaterfallDisplay: Component = () => {
   const TOUCH_DIRECTION_THRESHOLD = 8; // px before direction is committed
 
   const handleWaterfallTouchMove = (e: TouchEvent) => {
+    if (window.innerWidth < 768) {
+      if (e.touches.length === 2 && touchPinchDist !== null && touchPinchMid !== null) {
+        e.preventDefault();
+        const [zs, ze] = store.spectrumZoom();
+        const span = ze - zs;
+        const newDist = pinchDist(e.touches[0], e.touches[1]);
+        const scale = touchPinchDist / newDist;
+        touchPinchDist = newDist;
+        const newSpan = Math.min(1, Math.max(MIN_SPECTRUM_ZOOM_SPAN, span * scale));
+        const pivot = touchPinchMid;
+        const pivotFrac = zs + pivot * span;
+        let ns = pivotFrac - pivot * newSpan;
+        let ne = ns + newSpan;
+        if (ns < 0) { ne -= ns; ns = 0; }
+        if (ne > 1) { ns -= (ne - 1); ne = 1; }
+        ns = Math.max(0, ns);
+        ne = Math.min(1, ne);
+        if (Math.abs(ne - ns - newSpan) < 0.001) engine.setSpectrumZoom(ns, ne);
+      }
+      return;
+    }
     if (e.touches.length !== 1 || scrubAnchorY === null) return;
 
     const t = e.touches[0];
@@ -896,6 +1027,11 @@ const WaterfallDisplay: Component = () => {
   };
 
   const handleWaterfallTouchEnd = () => {
+    if (window.innerWidth < 768) {
+      touchPinchDist = null;
+      touchPinchMid = null;
+      return;
+    }
     const wasScrubbingTouch = touchDirectionLocked === 'scrub';
     if (touchDirectionLocked === 'pan') {
       engine.endWaterfallPan();
@@ -915,6 +1051,13 @@ const WaterfallDisplay: Component = () => {
        ? 'border-[var(--sdr-accent)] text-[var(--sdr-accent)]'
        : 'border-border text-text-muted hover:text-text-dim hover:border-border-active'}`;
 
+  const mobileBtnClass = (active: boolean) =>
+    `flex-1 min-w-0 h-10 flex flex-col items-center justify-center gap-0.5 rounded-sm border
+     text-[8px] font-mono uppercase tracking-wider transition-colors
+     ${active
+       ? 'border-[var(--sdr-accent)]/70 bg-[var(--sdr-accent)]/10 text-[var(--sdr-accent)]'
+       : 'border-border/60 bg-sdr-base/40 text-text-muted active:bg-sdr-hover'}`;
+
   const AVG_STEPS: Array<'fast' | 'med' | 'slow'> = ['fast', 'med', 'slow'];
   const nextAvg = () => {
     engine.setSpectrumAveraging(AVG_STEPS[(AVG_STEPS.indexOf(store.spectrumAveraging()) + 1) % 3]);
@@ -932,6 +1075,8 @@ const WaterfallDisplay: Component = () => {
     const lo = Math.min(ds, de), hi = Math.max(ds, de);
     return { left: `${lo * 100}%`, width: `${(hi - lo) * 100}%` };
   };
+
+  const zoomed = () => store.spectrumZoom()[0] > 0 || store.spectrumZoom()[1] < 1;
 
   // Cursor: pan overrides everything when panning; range-select mode uses cell cursor
   const spectrumCursor = () => {
@@ -956,6 +1101,7 @@ const WaterfallDisplay: Component = () => {
           {hoverFreq()}
         </div>
       </Show>
+
 
       {/* Marker bar — band allocations, bookmarks and listeners */}
       <MarkerBar />
@@ -993,7 +1139,7 @@ const WaterfallDisplay: Component = () => {
         <Show when={store.spectrumZoom()[0] > 0 || store.spectrumZoom()[1] < 1}>
           <button
             class="absolute top-1.5 right-2 z-10 px-1.5 h-5
-                   flex items-center text-[9px] font-mono rounded-sm
+                   hidden md:flex items-center text-[9px] font-mono rounded-sm
                    border border-[var(--sdr-accent)] text-[var(--sdr-accent)]
                    hover:bg-[var(--sdr-accent)]/10 transition-colors"
             title="Reset zoom"
@@ -1004,6 +1150,7 @@ const WaterfallDisplay: Component = () => {
         </Show>
 
         {/* ── Toolbar buttons ───────────────────────────────────── */}
+        <div class="hidden md:contents">
 
         {/* Peak hold */}
         <button class={btnClass(store.spectrumPeakHold())}
@@ -1081,6 +1228,7 @@ const WaterfallDisplay: Component = () => {
               stroke-linecap="round" stroke-linejoin="round" fill="none"/>
           </svg>
         </button>
+        </div>
 
         </div>
 
@@ -1094,12 +1242,11 @@ const WaterfallDisplay: Component = () => {
       <div class="relative flex-1 min-h-[240px]">
         <canvas
           ref={waterfallRef!}
-          class={`absolute inset-0 w-full h-full ${
+          class={`absolute inset-0 w-full h-full touch-pan-y md:touch-none ${
             isScrubbing() ? 'cursor-ns-resize' :
             panAnchor() !== null ? 'cursor-grabbing' :
             'cursor-crosshair'
           }`}
-          style={{ 'touch-action': 'none' }}
           onMouseDown={handleWaterfallMouseDown}
           onMouseMove={handleWaterfallMouseMove}
           onMouseUp={handleWaterfallMouseUp}
@@ -1116,6 +1263,40 @@ const WaterfallDisplay: Component = () => {
         />
         {/* <div class="sdr-scanlines" /> */}
         <RdsOverlay />
+
+        {/* Mobile history lever — the waterfall scrolls the page on touch. */}
+        <Show when={bufferCount() > 0}>
+          <div
+            ref={(el) => { leverRef = el; }}
+            class="md:hidden absolute right-1.5 top-1/2 -translate-y-1/2 z-20 h-40 w-9
+                   touch-none select-none cursor-ns-resize"
+            role="slider"
+            aria-label="Waterfall history"
+            aria-valuemin={0}
+            aria-valuemax={bufferCount()}
+            aria-valuenow={seekOffset()}
+            title="Drag to scroll waterfall history"
+            onPointerDown={handleLeverDown}
+            onPointerMove={handleLeverMove}
+            onPointerUp={handleLeverUp}
+            onPointerCancel={handleLeverUp}
+          >
+            <div class="absolute left-1/2 -translate-x-1/2 top-3 bottom-3 w-1.5 rounded-full
+                        bg-black/60 border border-border/60
+                        shadow-[inset_0_1px_2px_rgba(0,0,0,0.8)]" />
+            <div
+              class={`absolute left-1/2 -translate-x-1/2 w-8 h-[18px] rounded-sm border
+                      flex flex-col items-center justify-center gap-[2px] shadow-md
+                      ${isScrubbing()
+                        ? 'border-[var(--sdr-accent)] bg-sdr-active text-[var(--sdr-accent)]'
+                        : 'border-border bg-sdr-elevated text-text-dim'}`}
+              style={{ top: `${leverTop()}px` }}
+            >
+              <span class="block w-4 h-px bg-current opacity-70" />
+              <span class="block w-4 h-px bg-current opacity-70" />
+            </div>
+          </div>
+        </Show>
 
         {/* Seek position indicator — right-edge progress bar + badges */}
         <Show when={bufferCount() > 0 && seekOffset() > 0}>
@@ -1164,7 +1345,7 @@ const WaterfallDisplay: Component = () => {
 
         {/* Scrub hint — shown only when live AND buffer has frames (first visit) */}
         <Show when={bufferCount() > 0 && seekOffset() === 0 && !isScrubbing()}>
-          <div class="absolute bottom-2 left-2 pointer-events-none
+          <div class="hidden md:block absolute bottom-2 left-2 pointer-events-none
                       px-1.5 py-0.5 rounded opacity-30
                       text-[9px] font-mono text-text-muted tracking-wide uppercase">
             drag ↕ to rewind
@@ -1173,6 +1354,111 @@ const WaterfallDisplay: Component = () => {
       </div>
 
       {/* Seek-back scrub bar removed — drag/scroll on waterfall to seek */}
+
+      {/* Mobile spectrum controls — under the waterfall on mobile */}
+      <div class="md:hidden shrink-0 flex items-stretch gap-1 px-1 py-1 bg-sdr-surface border-t border-border/40">
+        <button
+          class={mobileBtnClass(store.spectrumPeakHold())}
+          onClick={() => engine.setSpectrumPeakHold(!store.spectrumPeakHold())}
+          title="Peak hold"
+          aria-pressed={store.spectrumPeakHold()}
+        >
+          <svg viewBox="0 0 14 10" fill="none" class="w-4 h-4">
+            <polyline points="0,9 3,5 5,7 7,2 9,6 11,4 14,9"
+              stroke="currentColor" stroke-width="1.2"
+              stroke-linejoin="round" stroke-linecap="round"/>
+            <line x1="0" y1="1" x2="14" y2="1"
+              stroke="currentColor" stroke-width="1"
+              stroke-dasharray="2 1.5" opacity="0.7"/>
+          </svg>
+          <span>Peak</span>
+        </button>
+
+        <button
+          class={mobileBtnClass(store.spectrumSignalFill() === 'solid')}
+          onClick={nextFill}
+          title={`Signal fill: ${store.spectrumSignalFill()} — tap to cycle`}
+          aria-pressed={store.spectrumSignalFill() === 'solid'}
+        >
+          <span class="flex items-center justify-center h-4">
+            <SignalFillIcon mode={store.spectrumSignalFill()} />
+          </span>
+          <span>Fill</span>
+        </button>
+
+        <button
+          class={mobileBtnClass(store.spectrumPaused())}
+          onClick={() => engine.setSpectrumPaused(!store.spectrumPaused())}
+          title={store.spectrumPaused() ? 'Resume' : 'Freeze spectrum'}
+          aria-pressed={store.spectrumPaused()}
+        >
+          <svg viewBox="0 0 14 14" fill="none" class="w-4 h-4">
+            <rect x="2" y="2" width="3.5" height="10" rx="0.8" fill="currentColor"/>
+            <rect x="8.5" y="2" width="3.5" height="10" rx="0.8" fill="currentColor"/>
+          </svg>
+          <span>{store.spectrumPaused() ? 'Resume' : 'Pause'}</span>
+        </button>
+
+        <button
+          class={mobileBtnClass(store.spectrumAveraging() !== 'fast')}
+          onClick={nextAvg}
+          title={`Averaging: ${store.spectrumAveraging()} — tap to cycle`}
+        >
+          <span class="text-[13px] font-mono font-bold leading-none">
+            {store.spectrumAveraging()[0].toUpperCase()}
+          </span>
+          <span>Avg</span>
+        </button>
+
+        <button
+          class={mobileBtnClass(store.spectrumNoiseFloor())}
+          onClick={() => engine.setSpectrumNoiseFloor(!store.spectrumNoiseFloor())}
+          title="Noise floor"
+          aria-pressed={store.spectrumNoiseFloor()}
+        >
+          <svg viewBox="0 0 14 10" fill="none" class="w-4 h-4">
+            <polyline points="0,7 2,8 4,6.5 6,7.5 8,6 10,7 12,6.5 14,7"
+              stroke="currentColor" stroke-width="1.2"
+              stroke-linecap="round" stroke-linejoin="round"/>
+            <line x1="0" y1="9" x2="14" y2="9"
+              stroke="currentColor" stroke-width="1"
+              stroke-dasharray="2 1.5" opacity="0.6"/>
+          </svg>
+          <span>Floor</span>
+        </button>
+
+        <button
+          class={mobileBtnClass(store.spectrumRangeSelect())}
+          onClick={() => store.setSpectrumRangeSelect(!store.spectrumRangeSelect())}
+          title={store.spectrumRangeSelect() ? 'Range select: on — drag to zoom' : 'Range select: off'}
+          aria-pressed={store.spectrumRangeSelect()}
+        >
+          <svg viewBox="0 0 14 12" fill="none" class="w-4 h-4">
+            <rect x="3" y="1" width="8" height="10" rx="0.5"
+              stroke="currentColor" stroke-width="1.1"
+              stroke-dasharray="2 1" fill="currentColor" fill-opacity="0.1"/>
+            <line x1="3" y1="6" x2="0" y2="6" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>
+            <line x1="11" y1="6" x2="14" y2="6" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>
+            <polyline points="1.5,4.5 0,6 1.5,7.5" stroke="currentColor" stroke-width="1.1"
+              stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            <polyline points="12.5,4.5 14,6 12.5,7.5" stroke="currentColor" stroke-width="1.1"
+              stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+          </svg>
+          <span>Range</span>
+        </button>
+
+        <Show when={zoomed()}>
+          <button
+            class={mobileBtnClass(false)}
+            onClick={() => engine.resetSpectrumZoom()}
+            title="Reset zoom"
+          >
+            <span class="text-[15px] leading-none">↺</span>
+            <span>Reset</span>
+          </button>
+        </Show>
+      </div>
+
     </div>
   );
 };

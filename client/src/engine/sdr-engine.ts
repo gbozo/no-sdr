@@ -1389,6 +1389,7 @@ export class SdrEngine {
           sideband: DEMOD_MODES[store.mode()]?.sideband ?? 'both',
           centerFrequency: center,
           snr: store.snr(),
+          mobile: typeof window !== 'undefined' && window.innerWidth < 768,
           decoderStartOffset: decoderWindow ? decoderWindow.window.startHz - center : null,
           decoderEndOffset: decoderWindow ? decoderWindow.window.endHz - center : null,
         },

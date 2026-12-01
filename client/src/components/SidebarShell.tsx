@@ -61,9 +61,6 @@ const SidebarShell: Component<SidebarShellProps> = (props) => {
             aria-label={`Show ${props.title}`}
           >
             <PanelIcon side={props.side} />
-            <span class="md:hidden text-[9px] font-mono uppercase tracking-[0.14em]">
-              {props.title}
-            </span>
           </button>
         </aside>
       }
@@ -73,7 +70,7 @@ const SidebarShell: Component<SidebarShellProps> = (props) => {
                 border-t md:border-t-0 ${sideBorder()} border-border md:shrink-0
                 flex flex-col md:min-h-0`}
       >
-        <div class="h-8 shrink-0 flex items-center gap-2 px-2 bg-sdr-elevated border-b border-border">
+        <div class="h-8 shrink-0 hidden md:flex items-center gap-2 px-2 bg-sdr-elevated border-b border-border">
           <button
             onClick={props.onToggle}
             class="p-0.5 rounded-sm text-text-dim hover:text-cyan transition-colors"
@@ -86,7 +83,7 @@ const SidebarShell: Component<SidebarShellProps> = (props) => {
             {props.title}
           </span>
         </div>
-        <div class="flex-1 min-h-0 p-3 md:overflow-y-auto">
+        <div class="flex-1 min-h-0 p-0 md:p-3 md:overflow-y-auto">
           {props.children}
         </div>
       </aside>

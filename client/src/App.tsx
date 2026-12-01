@@ -24,6 +24,9 @@ const App: Component = () => {
   const [installPrompt, setInstallPrompt] = createSignal<any>(null);
   const [installed, setInstalled] = createSignal(false);
   const [reconnectedFlash, setReconnectedFlash] = createSignal(false);
+  const [isMobile, setIsMobile] = createSignal(
+    typeof window !== 'undefined' && window.innerWidth < 768,
+  );
   const bothWorkspaces = () => store.decoderPanelOpen() && store.analysisPanelOpen();
   const station = () => store.pushServerConfig();
   const stationCallsign = () => station()?.callsign?.trim() ?? '';
@@ -37,6 +40,14 @@ const App: Component = () => {
   const hasStationInfo = () =>
     !!(stationCallsign() || stationLocation() || stationGrid() || stationDescription());
   const identifyEnabled = () => station()?.identifyEnabled !== false;
+
+  onMount(() => {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsMobile(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    onCleanup(() => mq.removeEventListener('change', sync));
+  });
 
   createEffect(() => {
     if (!identifyEnabled()) store.setIdentifierOpen(false);
@@ -289,6 +300,39 @@ const App: Component = () => {
     setInstallPrompt(null);
   };
 
+  const stationIdentity = (compact = false) => (
+    <Show when={hasStationInfo()}>
+      <div class={`${compact ? 'flex' : 'hidden md:flex'} items-center gap-2 min-w-0 ${compact ? '' : 'pl-2 ml-1 border-l border-border/50'}`}>
+        <Show when={stationCallsign()}>
+          <span class="text-[11px] font-mono font-bold tracking-[0.12em] text-cyan uppercase whitespace-nowrap">
+            {stationCallsign()}
+          </span>
+        </Show>
+        <Show when={stationGrid()}>
+          <span
+            class="text-[9px] font-mono uppercase tracking-wider text-cyan/80 border border-cyan/30 rounded px-1 whitespace-nowrap"
+            title="Receiver Maidenhead grid"
+          >
+            {stationGrid()}
+          </span>
+        </Show>
+        <Show when={stationLocation()}>
+          <span class="text-[10px] font-mono text-text-secondary truncate">
+            {stationLocation()}
+          </span>
+        </Show>
+        <Show when={stationDescription()}>
+          <span
+            class="hidden lg:inline text-[9px] font-mono text-text-dim truncate max-w-[280px]"
+            title={stationDescription()}
+          >
+            {stationDescription()}
+          </span>
+        </Show>
+      </div>
+    </Show>
+  );
+
   return (
     <div class="min-h-screen md:h-screen md:overflow-hidden flex flex-col bg-sdr-base text-text-primary select-none">
       {/* Toast notifications — fixed overlay, doesn't affect layout */}
@@ -298,11 +342,12 @@ const App: Component = () => {
       </Show>
 
       {/* Top Bar */}
-      <header class="bg-sdr-surface border-b border-border flex items-center px-3 md:px-4 relative shrink-0 min-h-[44px] flex-wrap gap-y-1 py-1 md:py-0 md:h-11">
+      <header class="bg-sdr-surface border-b border-border flex flex-col md:flex-row md:items-center px-3 md:px-4 relative shrink-0 min-h-[44px] py-1 md:py-0 md:h-11">
         {/* Top accent gradient line */}
         <div class="absolute top-0 inset-x-0 h-[2px]
                     bg-gradient-to-r from-cyan via-amber to-cyan opacity-70" />
 
+        <div class="flex items-center gap-2 w-full min-w-0">
         <div class="flex items-center gap-2 md:gap-3 flex-1 min-w-0">
           <h1 class="font-mono text-xs font-bold tracking-[0.15em] text-text-primary uppercase">
             <span class="text-cyan">NO</span><span class="text-text-primary">-SDR</span>
@@ -356,38 +401,10 @@ const App: Component = () => {
           </div>
 
           {/* Station identity from server config */}
-          <Show when={hasStationInfo()}>
-            <div class="hidden sm:flex items-center gap-2 pl-2 ml-1 border-l border-border/50 min-w-0">
-              <Show when={stationCallsign()}>
-                <span class="text-[11px] font-mono font-bold tracking-[0.12em] text-cyan uppercase whitespace-nowrap">
-                  {stationCallsign()}
-                </span>
-              </Show>
-              <Show when={stationGrid()}>
-                <span
-                  class="text-[9px] font-mono uppercase tracking-wider text-cyan/80 border border-cyan/30 rounded px-1 whitespace-nowrap"
-                  title="Receiver Maidenhead grid"
-                >
-                  {stationGrid()}
-                </span>
-              </Show>
-              <Show when={stationLocation()}>
-                <span class="text-[10px] font-mono text-text-secondary truncate">
-                  {stationLocation()}
-                </span>
-              </Show>
-              <Show when={stationDescription()}>
-                <span
-                  class="hidden lg:inline text-[9px] font-mono text-text-dim truncate max-w-[280px]"
-                  title={stationDescription()}
-                >
-                  {stationDescription()}
-                </span>
-              </Show>
-            </div>
-          </Show>
+          {stationIdentity()}
         </div>
 
+        <div class="flex items-center gap-1 md:gap-2 shrink-0">
         {/* Audio button — "Enable Audio" for new users, "Resume Audio" for returning users */}
         <Show when={!store.audioRunning()}>
           <Show
@@ -395,7 +412,7 @@ const App: Component = () => {
             fallback={
               /* New user — pulsing accent button */
               <button
-                class="ml-4 flex items-center gap-1.5 px-3 py-1 text-[10px] font-mono uppercase tracking-wider
+                class="flex items-center gap-1.5 px-3 py-1 text-[10px] font-mono uppercase tracking-wider
                        rounded-sm border border-[var(--sdr-accent)] text-[var(--sdr-accent)]
                        hover:bg-[var(--sdr-accent)] hover:text-text-inverse
                        transition-colors animate-pulse-glow"
@@ -412,7 +429,7 @@ const App: Component = () => {
           >
             {/* Returning user — muted styling, play icon */}
             <button
-              class="ml-4 flex items-center gap-1.5 px-3 py-1 text-[10px] font-mono uppercase tracking-wider
+              class="flex items-center gap-1.5 px-3 py-1 text-[10px] font-mono uppercase tracking-wider
                      rounded-sm border border-border text-text-dim
                      hover:border-[var(--sdr-accent)] hover:text-[var(--sdr-accent)]
                      transition-colors"
@@ -428,10 +445,42 @@ const App: Component = () => {
           </Show>
         </Show>
 
+        {/* Mute toggle — replaces the audio-start button once audio is running */}
+        <Show when={store.audioRunning()}>
+          <button
+            onClick={() => engine.setMuted(!store.muted())}
+            class={`p-1.5 border rounded-sm transition-colors inline-flex items-center
+              ${store.muted()
+                ? 'border-amber text-amber bg-amber/10 hover:border-amber'
+                : 'border-border text-text-dim hover:text-cyan hover:border-cyan'}`}
+            title={store.muted() ? 'Unmute audio' : 'Mute audio'}
+            aria-label={store.muted() ? 'Unmute audio' : 'Mute audio'}
+            aria-pressed={store.muted()}
+          >
+            <svg class="w-4 h-4" viewBox="0 0 16 16" fill="none"
+                 stroke="currentColor" stroke-width="1.4"
+                 stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 5.5h2L8 2.5v11l-3.5-3h-2z" fill="currentColor" stroke="none" />
+              <Show
+                when={store.muted()}
+                fallback={
+                  <>
+                    <path d="M10.5 5.5a3.2 3.2 0 010 5" />
+                    <path d="M12.5 3.5a5.7 5.7 0 010 9" />
+                  </>
+                }
+              >
+                <line x1="10.5" y1="6" x2="14" y2="9.5" />
+                <line x1="14" y1="6" x2="10.5" y2="9.5" />
+              </Show>
+            </svg>
+          </button>
+        </Show>
+
         {/* Map Button */}
         <a
           href="/map"
-          class="ml-4 p-1.5 border border-border rounded-sm
+          class="p-1.5 border border-border rounded-sm
                  text-text-dim hover:text-cyan hover:border-cyan
                  transition-colors inline-flex items-center"
           title="Open the live map"
@@ -451,7 +500,7 @@ const App: Component = () => {
         {/* Admin Button */}
         <a
           href="/admin"
-          class="ml-4 p-1.5 border border-border rounded-sm
+          class="p-1.5 border border-border rounded-sm
                  text-text-dim hover:text-amber hover:border-amber
                  transition-colors inline-flex items-center"
           title="Admin Settings"
@@ -475,7 +524,7 @@ const App: Component = () => {
           href="https://github.com/gbozo/no-sdr"
           target="_blank"
           rel="noopener noreferrer"
-          class="ml-4 p-1.5 border border-border rounded-sm
+          class="p-1.5 border border-border rounded-sm
                  text-text-dim hover:text-cyan hover:border-cyan
                  transition-colors inline-flex items-center"
           title="View source on GitHub"
@@ -484,6 +533,14 @@ const App: Component = () => {
             <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
           </svg>
         </a>
+        </div>
+        </div>
+
+        <Show when={hasStationInfo()}>
+          <div class="flex md:hidden items-center gap-2 w-full min-w-0 pt-0.5">
+            {stationIdentity(true)}
+          </div>
+        </Show>
       </header>
 
       {/* Main Content */}
@@ -498,7 +555,7 @@ const App: Component = () => {
           open={store.sidebarOpen()}
           onToggle={() => store.setSidebarOpen(!store.sidebarOpen())}
         >
-          <ControlPanel />
+          <ControlPanel mobileSignal={isMobile()} />
         </SidebarShell>
 
         {/* ── Main display column ── */}
@@ -541,7 +598,9 @@ const App: Component = () => {
           onToggle={() => store.setRightSidebarOpen(!store.rightSidebarOpen())}
         >
           <div class="flex flex-col gap-3">
-            <SignalPanel />
+            <Show when={!isMobile()}>
+              <SignalPanel />
+            </Show>
             <AudioControls />
             <AudioScope />
             <CodecSettings />
@@ -666,7 +725,7 @@ const BandwidthMeter: Component = () => {
     return Math.max(...h, 1);
   });
 
-  const barCount = 30;
+  const barCount = 15;
   const barWidth = 2;
   const barGap = 1;
   const sparkWidth = barCount * (barWidth + barGap) - barGap;
@@ -678,7 +737,7 @@ const BandwidthMeter: Component = () => {
       <svg
         width={sparkWidth}
         height={sparkHeight}
-        class="opacity-70"
+        class="hidden md:block opacity-70"
         aria-label="Bandwidth history"
       >
         <For each={history().slice(-barCount)}>
@@ -733,7 +792,7 @@ const EdgeMeter: Component = () => {
     return Math.max(...h, 1);
   });
 
-  const barCount = 30;
+  const barCount = 15;
   const barWidth = 2;
   const barGap = 1;
   const sparkWidth = barCount * (barWidth + barGap) - barGap;
@@ -760,7 +819,7 @@ const EdgeMeter: Component = () => {
       <svg
         width={sparkWidth}
         height={sparkHeight}
-        class="opacity-70"
+        class="hidden md:block opacity-70"
         aria-label="Edge FFT bandwidth history"
       >
         <For each={history().slice(-barCount)}>

@@ -13,7 +13,7 @@ import type { ModQuality } from '../engine/analysis.js';
 import FrequencyDisplay from './FrequencyDisplay.js';
 import { usePanelState } from '../lib/panels.js';
 
-const ControlPanel: Component = () => {
+const ControlPanel: Component<{ mobileSignal?: boolean }> = (props) => {
   return (
     <div class="flex flex-col gap-3">
       {/* Receiver — frequency control + demodulation */}
@@ -21,6 +21,11 @@ const ControlPanel: Component = () => {
 
       {/* Dongle & Profile Selector */}
       <DongleProfileSelector />
+
+      {/* On phones the Signal panel lives directly under the profile. */}
+      <Show when={props.mobileSignal}>
+        <SignalPanel />
+      </Show>
 
       {/* Noise Reduction */}
       <NoiseReduction />

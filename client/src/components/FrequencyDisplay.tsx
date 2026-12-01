@@ -2,7 +2,7 @@
 // node-sdr — Frequency Display Component
 // ============================================================
 
-import { Component, createMemo, For, Show, onMount, onCleanup } from 'solid-js';
+import { Component, createMemo, createSignal, For, Show, onMount, onCleanup } from 'solid-js';
 import { store } from '../store/index.js';
 import { formatFrequencyDotted } from '~/shared';
 
@@ -270,8 +270,20 @@ const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
           </div>
         </div>
 
-          {/* Tuning step: − [dropdown] + quick dials, centred under the digits */}
+        <MobileTuningDial />
+
+          {/* Tuning step: −×10 [−] [dropdown] [+] [+×10], centred under the digits */}
           <div class="mt-2 flex w-full items-center justify-center gap-2">
+            <button
+              class="w-7 h-7 flex items-center justify-center rounded-sm border border-border
+                     text-text-dim hover:text-cyan hover:border-cyan transition-colors
+                     text-[9px] font-mono leading-none"
+              onClick={() => engine_tune_stepped(-getEffectiveStep() * 10)}
+              title={`Step down 10× (${formatStep(getEffectiveStep() * 10)})`}
+              aria-label="Step frequency down 10 steps"
+            >
+              −×10
+            </button>
             <button
               class="w-7 h-7 flex items-center justify-center rounded-sm border border-border
                      text-text-dim hover:text-cyan hover:border-cyan transition-colors
@@ -313,8 +325,142 @@ const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
             >
               +
             </button>
+            <button
+              class="w-7 h-7 flex items-center justify-center rounded-sm border border-border
+                     text-text-dim hover:text-cyan hover:border-cyan transition-colors
+                     text-[9px] font-mono leading-none"
+              onClick={() => engine_tune_stepped(getEffectiveStep() * 10)}
+              title={`Step up 10× (${formatStep(getEffectiveStep() * 10)})`}
+              aria-label="Step frequency up 10 steps"
+            >
+              +×10
+            </button>
           </div>
 
+      </div>
+    </div>
+  );
+};
+
+
+/**
+ * Mobile-only touch tuning dial. A horizontal knurled drum under the frequency
+ * readout: drag to tune, release to coast with friction. Mouse input is ignored.
+ */
+const MobileTuningDial: Component = () => {
+  const [spin, setSpin] = createSignal(0);
+  const [active, setActive] = createSignal(false);
+
+  let raf = 0;
+  let frameT = 0;
+  let activePointer: number | null = null;
+  let lastX = 0;
+  let lastT = 0;
+  let lastMoveAt = 0;
+  let velocity = 0; // px/ms
+
+  const hzPerPx = () => Math.max(0.1, store.bandwidth() / 220);
+  const wrapSpin = (v: number) => ((v % 1000) + 1000) % 1000;
+
+  const cancelMomentum = () => {
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    frameT = 0;
+  };
+
+  const applyDelta = (dx: number) => {
+    if (Math.abs(dx) < 0.0001) return;
+    engine_tune_raw(dx * hzPerPx());
+    setSpin((s) => wrapSpin(s - dx));
+  };
+
+  const coast = (ts: number) => {
+    if (!frameT) frameT = ts;
+    const dt = Math.min(48, ts - frameT);
+    frameT = ts;
+    velocity *= Math.pow(0.93, dt / 16.667);
+    applyDelta(velocity * dt);
+    if (Math.abs(velocity) > 0.012) {
+      raf = requestAnimationFrame(coast);
+    } else {
+      raf = 0;
+      frameT = 0;
+    }
+  };
+
+  const onDown = (e: PointerEvent) => {
+    if (e.pointerType !== 'touch') return;
+    e.preventDefault();
+    cancelMomentum();
+    activePointer = e.pointerId;
+    setActive(true);
+    lastX = e.clientX;
+    lastT = performance.now();
+    lastMoveAt = lastT;
+    velocity = 0;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  };
+
+  const onMove = (e: PointerEvent) => {
+    if (activePointer !== e.pointerId) return;
+    e.preventDefault();
+    const now = performance.now();
+    const dx = e.clientX - lastX;
+    const dt = Math.max(1, now - lastT);
+    velocity = velocity * 0.65 + (dx / dt) * 0.35;
+    lastX = e.clientX;
+    lastT = now;
+    lastMoveAt = now;
+    applyDelta(dx);
+  };
+
+  const onUp = (e: PointerEvent) => {
+    if (activePointer !== e.pointerId) return;
+    activePointer = null;
+    setActive(false);
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      /* already released */
+    }
+    if (performance.now() - lastMoveAt > 80) velocity = 0;
+    if (Math.abs(velocity) > 0.012) {
+      frameT = 0;
+      raf = requestAnimationFrame(coast);
+    }
+  };
+
+  onCleanup(cancelMomentum);
+
+  return (
+    <div class="mt-3 md:hidden">
+      <div
+        class={`relative h-12 overflow-hidden rounded-sm border bg-sdr-base/60
+                touch-none select-none transition-colors
+                ${active() ? 'border-[var(--sdr-accent)]' : 'border-border'}`}
+        title="Touch and drag to tune"
+        aria-label="Touch tuning dial"
+        onPointerDown={onDown}
+        onPointerMove={onMove}
+        onPointerUp={onUp}
+        onPointerCancel={onUp}
+      >
+        <div
+          class="absolute inset-0 opacity-70"
+          style={{
+            'background-image':
+              'repeating-linear-gradient(90deg, rgba(255,255,255,0.38) 0 1px, transparent 1px 40px), repeating-linear-gradient(90deg, rgba(255,255,255,0.16) 0 1px, transparent 1px 8px)',
+            'background-position-x': `${spin()}px`,
+          }}
+        />
+        <div class="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-[var(--sdr-accent)]/90" />
+        <div class="absolute top-0 left-1/2 -translate-x-1/2 border-x-[4px] border-x-transparent border-t-[5px] border-t-[var(--sdr-accent)]" />
+        <div class="absolute bottom-0.5 left-1/2 -translate-x-1/2 rounded-sm bg-sdr-base/70 px-1
+                    text-[7px] font-mono uppercase tracking-[0.15em] text-text-dim">
+          Tune
+        </div>
+        <div class="pointer-events-none absolute inset-y-0 left-0 w-6 bg-gradient-to-r from-sdr-base/90 to-transparent" />
+        <div class="pointer-events-none absolute inset-y-0 right-0 w-6 bg-gradient-to-l from-sdr-base/90 to-transparent" />
       </div>
     </div>
   );

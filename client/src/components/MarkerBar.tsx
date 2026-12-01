@@ -390,8 +390,6 @@ const MarkerBar: Component = () => {
           // A label under a listener dot is dropped rather than moved — losing
           // one repeated band name costs nothing, moving it breaks the spacing.
           if (dots.some((d) => Math.abs(d.x - x) < (d.w + labelWidth) / 2 + LSN_LABEL_PAD)) continue;
-          c.fillStyle = 'rgba(0,0,0,0.45)';
-          c.fillRect(x - labelWidth / 2, 1.5, labelWidth, BAND_H - 3);
           c.fillStyle = 'rgba(255,255,255,0.92)';
           c.fillText(name, x, BAND_H / 2 + 0.5);
         }
