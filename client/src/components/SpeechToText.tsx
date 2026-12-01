@@ -22,11 +22,21 @@ import {
   readVadBuffer,
   speechModelsSupported,
 } from '../lib/whisper.js';
+import {
+  openTranslator,
+  translationErrorReason,
+  translationPair,
+  translatorSupported,
+  translatorTag,
+  type TranslationPair,
+  type TranslatorLike,
+} from '../lib/translate.js';
 
 interface SttLine {
   id: number;
   text: string;
   at: number;
+  translated?: string;
 }
 
 const RATE = 16000;
@@ -34,6 +44,7 @@ const MAX_LINES = 5000;
 const RETUNE_SETTLE_MS = 1200;
 const MODEL_KEY = 'node-sdr:whisperModel';
 const LANG_KEY = 'node-sdr:whisperLang';
+const TRANSLATE_KEY = 'node-sdr:whisperTranslate';
 const SPOKEN_KEY = 'node-sdr:whisperSpeak';
 
 const readKey = (key: string, fallback: string): string => {
@@ -57,6 +68,7 @@ const clock = (at: number) =>
 const SpeechToText: Component = () => {
   const [model, setModel] = createSignal(readKey(MODEL_KEY, 'tiny'));
   const [lang, setLang] = createSignal(readKey(LANG_KEY, 'en'));
+  const [translateTo, setTranslateTo] = createSignal(readKey(TRANSLATE_KEY, ''));
   const [installed, setInstalled] = createSignal<string[]>([]);
   const [vadReady, setVadReady] = createSignal(false);
   const [languages, setLanguages] = createSignal<{ tag: string; label: string }[]>([
@@ -71,12 +83,21 @@ const SpeechToText: Component = () => {
   const [progress, setProgress] = createSignal<{ received: number; total: number } | null>(null);
   const [timestamps, setTimestamps] = createSignal(true);
   const [speakAloud, setSpeakAloud] = createSignal(readKey(SPOKEN_KEY, '0') === '1');
+  const [translateNote, setTranslateNote] = createSignal<string | null>(null);
+  const [translateProgress, setTranslateProgress] = createSignal<number | null>(null);
+  const translationAvailable = translatorSupported();
 
   let transcriptEl: HTMLDivElement | undefined;
   let worker: WhisperWorker | null = null;
   let languagesLoaded = false;
   let loadedModel: string | null = null;
   let tapStop: (() => void) | null = null;
+  let translator: TranslatorLike | null = null;
+  let translatorPromise: Promise<TranslatorLike | null> | null = null;
+  let translatorKey = '';
+  let translatorBroken = false;
+  let translationEpoch = 0;
+  let translationQueue: Promise<void> = Promise.resolve();
   let running = false;
   let nextId = 1;
   let downloadController: AbortController | null = null;
@@ -129,23 +150,119 @@ const SpeechToText: Component = () => {
     loadedModel = null;
   };
 
+  const speak = (text: string, language = lang()) => {
+    if (!speakAloud() || !('speechSynthesis' in window)) return;
+    try {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.lang = language;
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      /* no voices */
+    }
+  };
+
+  const destroyTranslator = () => {
+    translationEpoch += 1;
+    translator?.destroy?.();
+    translator = null;
+    translatorPromise = null;
+    translatorKey = '';
+    translatorBroken = false;
+    setTranslateProgress(null);
+  };
+
+  const ensureTranslator = (pair: TranslationPair): Promise<TranslatorLike | null> => {
+    if (!translationAvailable) return Promise.resolve(null);
+    const key = `${pair.source}>${pair.target}`;
+    if (translator && translatorKey === key) return Promise.resolve(translator);
+    if (translatorPromise && translatorKey === key) return translatorPromise;
+    if (translatorBroken && translatorKey === key) return Promise.resolve(null);
+
+    // A pair change normally destroys the old translator before the next
+    // Start; this is a safety net for a lazy first use.
+    if (translator || translatorPromise) destroyTranslator();
+    const epoch = translationEpoch;
+    translatorKey = key;
+    translatorPromise = openTranslator(pair, (fraction) => {
+      if (epoch === translationEpoch) setTranslateProgress(fraction >= 1 ? null : fraction);
+    }).then(
+      (opened) => {
+        if (epoch !== translationEpoch) {
+          opened.destroy?.();
+          return null;
+        }
+        translator = opened;
+        translatorPromise = null;
+        translatorBroken = false;
+        setTranslateProgress(null);
+        setTranslateNote(null);
+        return opened;
+      },
+      (error) => {
+        if (epoch === translationEpoch) {
+          translatorPromise = null;
+          translatorBroken = true;
+          setTranslateProgress(null);
+          setTranslateNote(translationErrorReason(error));
+        }
+        return null;
+      },
+    );
+    return translatorPromise;
+  };
+
+  const prepareTranslator = () => {
+    const pair = translationPair(lang(), translateTo());
+    if (pair && translationAvailable) void ensureTranslator(pair);
+  };
+
+  const queueTranslation = (lineId: number, text: string, pair: TranslationPair) => {
+    translationQueue = translationQueue
+      .then(async () => {
+        const startEpoch = translationEpoch;
+        const opened = await ensureTranslator(pair);
+        if (!opened) {
+          if (startEpoch === translationEpoch) speak(text);
+          return;
+        }
+        const epoch = translationEpoch;
+        try {
+          const out = (await opened.translate(text)).trim();
+          if (epoch !== translationEpoch) return;
+          if (!out) {
+            speak(text);
+            return;
+          }
+          setLines(prev => prev.map(line => (line.id === lineId ? { ...line, translated: out } : line)));
+          setTranslateNote(null);
+          speak(out, translatorTag(translateTo()) || lang());
+        } catch (error) {
+          if (epoch !== translationEpoch) return;
+          setTranslateNote(translationErrorReason(error));
+          speak(text);
+        }
+      })
+      .catch(() => {
+        /* translation can never stop the transcript */
+      });
+  };
+
   const addLine = (text: string) => {
     const clean = text.replace(/\s+/g, ' ').trim();
     if (!clean) return;
+    const previous = lines();
+    if (previous.length && previous[previous.length - 1].text === clean) return;
+
+    const id = nextId++;
+    const line: SttLine = { id, text: clean, at: Date.now() };
     setLines((prev) => {
-      if (prev.length && prev[prev.length - 1].text === clean) return prev;
-      const next = [...prev, { id: nextId++, text: clean, at: Date.now() }];
+      const next = [...prev, line];
       return next.length > MAX_LINES ? next.slice(-MAX_LINES) : next;
     });
-    if (speakAloud() && 'speechSynthesis' in window) {
-      try {
-        const utterance = new SpeechSynthesisUtterance(clean);
-        utterance.lang = lang();
-        window.speechSynthesis.speak(utterance);
-      } catch {
-        /* no voices */
-      }
-    }
+
+    const pair = translationPair(lang(), translateTo());
+    if (pair && translationAvailable) queueTranslation(id, clean, pair);
+    else speak(clean);
   };
 
   const handleResult = (result: { text: string; final: boolean }) => {
@@ -170,12 +287,23 @@ const SpeechToText: Component = () => {
     tapStop?.();
     tapStop = null;
     worker?.stop();
+    destroyTranslator();
     setListening(false);
     setBusy(null);
     if (settle) {
       const text = live();
       if (text) {
-        addLine(text);
+        const clean = text.replace(/\s+/g, ' ').trim();
+        if (clean) {
+          const previous = lines();
+          if (!previous.length || previous[previous.length - 1].text !== clean) {
+            const line: SttLine = { id: nextId++, text: clean, at: Date.now() };
+            setLines(prev => {
+              const next = [...prev, line];
+              return next.length > MAX_LINES ? next.slice(-MAX_LINES) : next;
+            });
+          }
+        }
         setLive('');
       }
     }
@@ -207,13 +335,24 @@ const SpeechToText: Component = () => {
       setError('This browser cannot run the speech model (WebAssembly, Workers and IndexedDB are required).');
       return;
     }
-    await refreshInstalled();
     if (!ready()) {
       setError('Download a speech model first.');
       return;
     }
     if (store.mode() === 'raw') {
       setError('Speech to Text is not available in IQ mode.');
+      return;
+    }
+
+    // Start opening the translation model in the click, before any await: a
+    // translation model download may need a user gesture. A new Start also
+    // retries one that failed to open earlier.
+    if (translatorBroken) destroyTranslator();
+    if (translationAvailable && translationPair(lang(), translateTo())) prepareTranslator();
+
+    await refreshInstalled();
+    if (!ready()) {
+      setError('Download a speech model first.');
       return;
     }
 
@@ -237,12 +376,12 @@ const SpeechToText: Component = () => {
           setError(e.message);
           if (e.fatal) {
             resetWorker();
-            stopInternal(false);
+            stopInternal(true);
           }
         },
         onEnd: () => {
           if (running) {
-            stopInternal(false);
+            stopInternal(true);
             setNote('Speech recognition stopped.');
           }
         },
@@ -261,6 +400,7 @@ const SpeechToText: Component = () => {
       tapStop = null;
       worker?.stop();
       resetWorker();
+      destroyTranslator();
       setListening(false);
       setBusy(null);
       setError(e instanceof Error ? e.message : String(e));
@@ -300,6 +440,19 @@ const SpeechToText: Component = () => {
   const changeLanguage = (tag: string) => {
     setLang(tag);
     writeKey(LANG_KEY, tag);
+    destroyTranslator();
+    setTranslateNote(null);
+    if (listening()) {
+      stopInternal(true);
+      void start();
+    }
+  };
+
+  const changeTranslate = (tag: string) => {
+    setTranslateTo(tag);
+    writeKey(TRANSLATE_KEY, tag);
+    destroyTranslator();
+    setTranslateNote(null);
     if (listening()) {
       stopInternal(true);
       void start();
@@ -307,7 +460,7 @@ const SpeechToText: Component = () => {
   };
 
   const transcriptText = () =>
-    [...lines().map(l => l.text), ...(live() ? [live()] : [])].join('\n');
+    [...lines().map(l => l.translated ?? l.text), ...(live() ? [live()] : [])].join('\n');
 
   const copyTranscript = async () => {
     try {
@@ -345,6 +498,7 @@ const SpeechToText: Component = () => {
     retuneTimer = window.setTimeout(() => {
       retuneTimer = null;
       if (!running) return;
+      translationEpoch += 1;
       setLines([]);
       setLive('');
       worker?.reset();
@@ -378,6 +532,7 @@ const SpeechToText: Component = () => {
     tapStop = null;
     worker?.stop();
     worker?.terminate();
+    destroyTranslator();
     downloadController?.abort();
     if (retuneTimer !== null) clearTimeout(retuneTimer);
     if ('speechSynthesis' in window) {
@@ -493,6 +648,23 @@ const SpeechToText: Component = () => {
             </For>
           </select>
 
+          <select
+            class="h-6 min-w-[86px] bg-sdr-base border border-border rounded-sm px-1
+                   text-[9px] font-mono text-text-secondary
+                   focus:outline-none focus:border-[var(--sdr-accent)] cursor-pointer disabled:opacity-50"
+            value={translateTo()}
+            disabled={!translationAvailable || !!busy()}
+            onChange={(e) => changeTranslate(e.currentTarget.value)}
+            title={translationAvailable
+              ? 'Translate settled lines to this language on this device'
+              : 'On-device translation requires a browser with the Translator API'}
+          >
+            <option value="">Translate: off</option>
+            <For each={languages()}>
+              {(option) => <option value={option.tag}>{option.label}</option>}
+            </For>
+          </select>
+
           <button
             class={`h-6 px-2 rounded-sm border text-[9px] font-mono uppercase tracking-wider transition-colors
               ${listening()
@@ -544,7 +716,7 @@ const SpeechToText: Component = () => {
           <button
             class="px-1.5 h-5 rounded-sm border border-border text-[8px] font-mono uppercase tracking-wider
                    text-text-dim hover:text-text-secondary transition-colors"
-            onClick={() => { setLines([]); setLive(''); }}
+            onClick={() => { translationEpoch += 1; setLines([]); setLive(''); }}
             title="Clear the transcript"
           >
             Clear
@@ -575,6 +747,19 @@ const SpeechToText: Component = () => {
         <Show when={note()}>
           <div class="text-[9px] font-mono text-text-dim leading-snug">{note()}</div>
         </Show>
+        <Show when={!translationAvailable}>
+          <div class="text-[8px] font-mono text-text-dim leading-snug">
+            On-device translation requires Chrome's Translator API.
+          </div>
+        </Show>
+        <Show when={translateProgress() !== null}>
+          <div class="text-[8px] font-mono text-[var(--sdr-accent)] leading-snug">
+            Translation model… {Math.round((translateProgress() ?? 0) * 100)}%
+          </div>
+        </Show>
+        <Show when={translateNote()}>
+          <div class="text-[9px] font-mono text-amber leading-snug">{translateNote()}</div>
+        </Show>
       </div>
 
       <div
@@ -598,7 +783,12 @@ const SpeechToText: Component = () => {
               <Show when={timestamps()}>
                 <span class="shrink-0 text-[9px] text-text-dim tabular-nums">{clock(line.at)}</span>
               </Show>
-              <span class="min-w-0 text-text-primary">{line.text}</span>
+              <span
+                class="min-w-0 text-text-primary"
+                title={line.translated ? `Original: ${line.text}` : undefined}
+              >
+                {line.translated ?? line.text}
+              </span>
             </div>
           )}
         </For>
