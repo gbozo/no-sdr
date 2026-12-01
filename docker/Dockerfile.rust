@@ -51,26 +51,28 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
     # Cargo does not initialise submodules for git dependencies. sdroxide-rade
     # builds the vendored rade_c C library from vendor/rade_c, so initialise
     # just that submodule in the Cargo checkout before compiling.
-    cargo fetch --locked --features rade; \
+    cargo fetch --locked; \
     for repo in /usr/local/cargo/git/checkouts/sdroxide-*/*; do \
         if [ -d "$repo" ]; then \
             git -C "$repo" submodule update --init --recursive vendor/rade_c || true; \
         fi; \
     done; \
+    # Build for the container's native musl host. Dropping --target makes
+    # RUSTFLAGS apply to build scripts too; sdroxide-rade's bindgen build
+    # script needs a dynamically linked libclang, which statically linked musl
+    # build scripts cannot dlopen.
     if [ "$TARGETARCH" = "amd64" ]; then \
-        rustup target add x86_64-unknown-linux-musl; \
         for level in v1 v2 v3 v4; do \
             if [ "$level" = "v1" ]; then target_cpu="x86-64"; else target_cpu="x86-64-$level"; fi; \
-            RUSTFLAGS="-C target-cpu=$target_cpu" \
-                cargo build --release --target x86_64-unknown-linux-musl --features rade --bin serverrs; \
-            cp target/x86_64-unknown-linux-musl/release/serverrs "/serverrs-$level"; \
+            RUSTFLAGS="-C target-cpu=$target_cpu -C target-feature=-crt-static" \
+                cargo build --release --features rade --bin serverrs; \
+            cp target/release/serverrs "/serverrs-$level"; \
         done; \
     elif [ "$TARGETARCH" = "arm64" ]; then \
-        rustup target add aarch64-unknown-linux-musl; \
         for cpu in cortex-a53 cortex-a72 cortex-a76; do \
-            RUSTFLAGS="-C target-cpu=$cpu" \
-                cargo build --release --target aarch64-unknown-linux-musl --features rade --bin serverrs; \
-            cp target/aarch64-unknown-linux-musl/release/serverrs "/serverrs-$cpu"; \
+            RUSTFLAGS="-C target-cpu=$cpu -C target-feature=-crt-static" \
+                cargo build --release --features rade --bin serverrs; \
+            cp target/release/serverrs "/serverrs-$cpu"; \
         done; \
     else \
         echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1; \
