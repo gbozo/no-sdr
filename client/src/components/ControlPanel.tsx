@@ -11,6 +11,7 @@ import type { CodecType, FftCodecType, IqCodecType, DemodMode, DongleInfo, Dongl
 import { getPaletteNames } from '../engine/palettes.js';
 import type { ModQuality } from '../engine/analysis.js';
 import FrequencyDisplay from './FrequencyDisplay.js';
+import { usePanelState } from '../lib/panels.js';
 
 const ControlPanel: Component = () => {
   return (
@@ -617,7 +618,7 @@ export const DongleProfileSelector: Component = () => {
 
 export const ReceiverPanel: Component = () => {
   const modes: DemodMode[] = ['wfm', 'nfm', 'am', 'sam', 'am-stereo', 'usb', 'lsb', 'cw', 'raw'];
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('receiver');
 
   const toggleDecoderPanel = () => {
     if (store.decoderPanelOpen()) {
@@ -777,7 +778,7 @@ const MiniVuMeter: Component = () => {
 
 // ---- Audio Controls ----
 export const AudioControls: Component = () => {
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('audio');
   // Ticking signal to drive live meters (blend bar, compressor GR) at ~10 fps
   const [tick, setTick] = createSignal(0);
 
@@ -1257,7 +1258,7 @@ const EqBand: Component<{
 
 // ---- Noise Reduction ----
 const NoiseReduction: Component = () => {
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('noiseReduction');
 
   return (
     <div class="sdr-panel">
@@ -1589,7 +1590,7 @@ const WaterfallSettings: Component = () => {
     }
   };
 
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('waterfall');
 
   return (
     <div class="sdr-panel">
@@ -2730,7 +2731,7 @@ export const SignalPanel: Component = () => {
     return pct === null ? '--' : Math.round(pct).toString();
   };
 
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('signal');
 
   return (
     <div class="sdr-panel">
@@ -3050,7 +3051,7 @@ export const CodecSettings: Component = () => {
     return `(-${pct}%)`;
   };
 
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('compression');
 
   return (
     <div class="sdr-panel">
@@ -3196,7 +3197,7 @@ const Bookmarks: Component = () => {
     setEditId(null);
   };
 
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('bookmarks');
 
   return (
     <div class="sdr-panel">

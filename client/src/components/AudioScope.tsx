@@ -12,6 +12,7 @@
 // current mode carries, not Nyquist.
 
 import { Component, For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import { usePanelState } from '../lib/panels.js';
 import { engine } from '../engine/sdr-engine.js';
 import { store } from '../store/index.js';
 import { getPalette } from '../engine/palettes.js';
@@ -227,7 +228,7 @@ const Toggle: Component<{
 
 const AudioScope: Component = () => {
   const saved = loadSettings();
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('audioScope');
   const [enabled, setEnabled] = createSignal(false);
   const [view, setView] = createSignal<ScopeView>(saved.view);
   const [shape, setShape] = createSignal<ScopeShape>(saved.shape);

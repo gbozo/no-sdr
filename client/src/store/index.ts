@@ -90,6 +90,17 @@ export interface AdminBookmark {
 
 export type SpectrumFillMode = 'off' | 'solid' | 'gradient';
 
+export type PanelId =
+  | 'receiver'
+  | 'noiseReduction'
+  | 'waterfall'
+  | 'bookmarks'
+  | 'signal'
+  | 'audio'
+  | 'compression'
+  | 'audioScope'
+  | 'worldClocks';
+
 // ---- localStorage persistence helper ----
 export type EdgeStatus = 'disabled' | 'connecting' | 'live' | 'degraded';
 export type FftTransportMode = 'auto' | 'origin' | 'edge';
@@ -373,14 +384,33 @@ function createStore() {
   const [audioRunning, setAudioRunning] = createSignal(false);
 
   // ---- UI State ----
-  const [sidebarOpen, setSidebarOpen] = createSignal(true);
-  const [rightSidebarOpen, setRightSidebarOpen] = createSignal(true);
+  const [sidebarOpen, setSidebarOpen] = persist<boolean>('sidebarOpen', true);
+  const [rightSidebarOpen, setRightSidebarOpen] = persist<boolean>('rightSidebarOpen', true);
   const [decoderPanelOpen, setDecoderPanelOpen] = createSignal(false);
   const [analysisPanelOpen, setAnalysisPanelOpen] = createSignal(false);
   const [sttPanelOpen, setSttPanelOpen] = createSignal(false);
   const [identifierOpen, setIdentifierOpen] = createSignal(false);
   const [isAdmin, setIsAdmin] = createSignal(false);
   const [adminSection, setAdminSection] = createSignal<'dongles' | 'profiles' | 'server'>('dongles');
+
+  // Collapsible side-panel state. Stored as a sparse map so new panels can be
+  // added with their own default without rewriting every existing preference.
+  const DEFAULT_PANEL_STATE: Record<PanelId, boolean> = {
+    receiver: true,
+    noiseReduction: false,
+    waterfall: false,
+    bookmarks: false,
+    signal: true,
+    audio: false,
+    compression: false,
+    audioScope: false,
+    worldClocks: false,
+  };
+  const [panelState, setPanelState] = persist<Partial<Record<PanelId, boolean>>>('panelsOpen', {});
+  const isPanelOpen = (id: PanelId) => panelState()[id] ?? DEFAULT_PANEL_STATE[id];
+  const setPanelOpen = (id: PanelId, open: boolean) => {
+    setPanelState({ ...panelState(), [id]: open });
+  };
   const [meterStyle, setMeterStyle] = persist<'bar' | 'needle'>('meterStyle', 'needle');
   const [audioSpectrumVisible, setAudioSpectrumVisible] = persist<boolean>('audioSpectrumVisible', true);
   const [spectrumPeakHold, setSpectrumPeakHold] = persist<boolean>('spectrumPeakHold', false);
@@ -1406,6 +1436,7 @@ function createStore() {
     audioRunning, setAudioRunning,
     sidebarOpen, setSidebarOpen,
     rightSidebarOpen, setRightSidebarOpen,
+    isPanelOpen, setPanelOpen,
     decoderPanelOpen, setDecoderPanelOpen,
     analysisPanelOpen, setAnalysisPanelOpen,
     sttPanelOpen, setSttPanelOpen,

@@ -9,6 +9,7 @@
 // and sharp at any sidebar width.
 
 import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { usePanelState } from '../lib/panels.js';
 import {
   CLOCK_CITIES,
   MAX_CLOCKS,
@@ -79,7 +80,7 @@ const ClockFace: Component<{ parts: ClockParts }> = (props) => {
 };
 
 const WorldClocks: Component = () => {
-  const [open, setOpen] = createSignal(true);
+  const [open, setOpen] = usePanelState('worldClocks');
   const [cities, setCities] = createSignal<ClockCity[]>(savedClocks());
   const [mode, setMode] = createSignal<'analogue' | 'digital'>(savedClockMode());
   const [now, setNow] = createSignal(new Date());
