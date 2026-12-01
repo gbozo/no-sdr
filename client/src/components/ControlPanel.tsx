@@ -11,6 +11,7 @@ import type { CodecType, FftCodecType, IqCodecType, DemodMode, DongleInfo, Dongl
 import { getPaletteNames } from '../engine/palettes.js';
 import type { ModQuality } from '../engine/analysis.js';
 import FrequencyDisplay from './FrequencyDisplay.js';
+import PanelDragHandle from './PanelDragHandle.js';
 import { usePanelState } from '../lib/panels.js';
 
 const ControlPanel: Component<{ mobileSignal?: boolean }> = (props) => {
@@ -438,6 +439,7 @@ export const DongleProfileSelector: Component = () => {
     <Show when={store.dongles().length > 0} fallback={
       <div class="sdr-panel">
         <div class="px-3 py-3 flex items-center gap-2">
+          <PanelDragHandle id="profile" />
           <svg class="w-3.5 h-3.5 text-text-muted shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M2 5h12v9H2z" stroke-linejoin="round"/>
             <circle cx="5.5" cy="9.5" r="2"/>
@@ -462,6 +464,7 @@ export const DongleProfileSelector: Component = () => {
           class="w-full flex items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-sdr-hover rounded-sm"
           onClick={() => setOpen(o => !o)}
         >
+          <PanelDragHandle id="profile" />
           {/* Radio icon */}
           <svg class="w-3.5 h-3.5 text-[var(--sdr-accent)] shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M2 5h12v9H2z" stroke-linejoin="round"/>
@@ -865,6 +868,7 @@ export const AudioControls: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <PanelDragHandle id="audio" />
         <svg
           class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
           viewBox="0 0 16 16"
@@ -1262,7 +1266,7 @@ const EqBand: Component<{
 
 
 // ---- Noise Reduction ----
-const NoiseReduction: Component = () => {
+export const NoiseReduction: Component = () => {
   const [open, setOpen] = usePanelState('noiseReduction');
 
   return (
@@ -1271,6 +1275,7 @@ const NoiseReduction: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <PanelDragHandle id="noiseReduction" />
         <svg
           class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
           viewBox="0 0 16 16"
@@ -1564,7 +1569,7 @@ const NoiseReduction: Component = () => {
 };
 
 // ---- Waterfall Settings ----
-const WaterfallSettings: Component = () => {
+export const WaterfallSettings: Component = () => {
   const themes = getPaletteNames();
   const [themeDropdownOpen, setThemeDropdownOpen] = createSignal(false);
 
@@ -1603,6 +1608,7 @@ const WaterfallSettings: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <PanelDragHandle id="waterfall" />
         <svg
           class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
           viewBox="0 0 16 16"
@@ -3064,6 +3070,7 @@ export const CodecSettings: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <PanelDragHandle id="compression" />
         <svg
           class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
           viewBox="0 0 16 16"
@@ -3166,7 +3173,7 @@ export const CodecSettings: Component = () => {
 };
 
 // ---- Frequency Bookmarks ----
-const Bookmarks: Component = () => {
+export const Bookmarks: Component = () => {
   const [label, setLabel] = createSignal('');
   const [editId, setEditId] = createSignal<string | null>(null);
   const [editLabel, setEditLabel] = createSignal('');
@@ -3210,6 +3217,7 @@ const Bookmarks: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen(o => !o)}
       >
+        <PanelDragHandle id="bookmarks" />
         <svg
           class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
           viewBox="0 0 16 16"

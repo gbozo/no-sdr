@@ -9,6 +9,7 @@
 // and sharp at any sidebar width.
 
 import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import PanelDragHandle from './PanelDragHandle.js';
 import { usePanelState } from '../lib/panels.js';
 import {
   CLOCK_CITIES,
@@ -126,6 +127,7 @@ const WorldClocks: Component = () => {
           setOpen((o) => !o);
         }}
       >
+        <PanelDragHandle id="worldClocks" />
         <svg
           class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
           viewBox="0 0 16 16"

@@ -1077,3 +1077,63 @@
   border-color: rgba(74, 163, 255, 0.8);
   background: rgba(74, 163, 255, 0.12);
 }
+
+/* ---- Reorderable side panels ---- */
+.panel-drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 18px;
+  color: var(--color-text-dim);
+  opacity: 0.55;
+  cursor: grab;
+  touch-action: none;
+  transition: color 0.12s, opacity 0.12s;
+}
+.panel-drag-handle:hover {
+  color: var(--sdr-accent);
+  opacity: 1;
+}
+.panel-drag-handle:active {
+  cursor: grabbing;
+}
+.panel-slot {
+  transition: opacity 0.12s;
+}
+.panel-slot-dragging {
+  opacity: 0.35;
+}
+.panel-drop-active {
+  box-shadow: inset 0 0 0 1px rgba(74, 163, 255, 0.35);
+  border-radius: 4px;
+}
+.panel-dragging,
+.panel-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+.panel-drag-ghost {
+  position: fixed;
+  z-index: 10000;
+  pointer-events: none;
+  padding: 5px 9px;
+  border: 1px solid var(--sdr-accent);
+  border-radius: 3px;
+  background: var(--color-sdr-elevated);
+  color: var(--color-text-primary);
+  font: 600 9px var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  opacity: 0.95;
+}
+.panel-drop-line {
+  position: fixed;
+  z-index: 9999;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--sdr-accent);
+  box-shadow: 0 0 6px var(--sdr-accent);
+  pointer-events: none;
+}

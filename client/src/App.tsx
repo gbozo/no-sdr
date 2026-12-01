@@ -13,9 +13,8 @@ import DecoderDisplay from './components/DecoderDisplay.js';
 import SignalAnalysis from './components/SignalAnalysis.js';
 import SpeechToText from './components/SpeechToText.js';
 import SignalIdentifier from './components/SignalIdentifier.js';
-import ControlPanel, { SignalPanel, AudioControls, CodecSettings } from './components/ControlPanel.js';
-import WorldClocks from './components/WorldClocks.js';
-import AudioScope from './components/AudioScope.js';
+import SidePanelList from './components/SidePanelList.js';
+import PanelDragManager from './components/PanelDragManager.js';
 import SidebarShell from './components/SidebarShell.js';
 import ConnectionOverlay from './components/ConnectionOverlay.js';
 
@@ -24,9 +23,6 @@ const App: Component = () => {
   const [installPrompt, setInstallPrompt] = createSignal<any>(null);
   const [installed, setInstalled] = createSignal(false);
   const [reconnectedFlash, setReconnectedFlash] = createSignal(false);
-  const [isMobile, setIsMobile] = createSignal(
-    typeof window !== 'undefined' && window.innerWidth < 768,
-  );
   const bothWorkspaces = () => store.decoderPanelOpen() && store.analysisPanelOpen();
   const station = () => store.pushServerConfig();
   const stationCallsign = () => station()?.callsign?.trim() ?? '';
@@ -41,13 +37,6 @@ const App: Component = () => {
     !!(stationCallsign() || stationLocation() || stationGrid() || stationDescription());
   const identifyEnabled = () => station()?.identifyEnabled !== false;
 
-  onMount(() => {
-    const mq = window.matchMedia('(max-width: 767px)');
-    const sync = () => setIsMobile(mq.matches);
-    sync();
-    mq.addEventListener('change', sync);
-    onCleanup(() => mq.removeEventListener('change', sync));
-  });
 
   createEffect(() => {
     if (!identifyEnabled()) store.setIdentifierOpen(false);
@@ -337,6 +326,7 @@ const App: Component = () => {
     <div class="min-h-screen md:h-screen md:overflow-hidden flex flex-col bg-sdr-base text-text-primary select-none">
       {/* Toast notifications — fixed overlay, doesn't affect layout */}
       <ToastStack />
+      <PanelDragManager />
       <Show when={store.identifierOpen() && identifyEnabled()}>
         <SignalIdentifier onClose={() => store.setIdentifierOpen(false)} />
       </Show>
@@ -555,7 +545,7 @@ const App: Component = () => {
           open={store.sidebarOpen()}
           onToggle={() => store.setSidebarOpen(!store.sidebarOpen())}
         >
-          <ControlPanel mobileSignal={isMobile()} />
+          <SidePanelList side="left" />
         </SidebarShell>
 
         {/* ── Main display column ── */}
@@ -597,15 +587,7 @@ const App: Component = () => {
           open={store.rightSidebarOpen()}
           onToggle={() => store.setRightSidebarOpen(!store.rightSidebarOpen())}
         >
-          <div class="flex flex-col gap-3">
-            <Show when={!isMobile()}>
-              <SignalPanel />
-            </Show>
-            <AudioControls />
-            <AudioScope />
-            <CodecSettings />
-            <WorldClocks />
-          </div>
+          <SidePanelList side="right" />
         </SidebarShell>
       </div>
 

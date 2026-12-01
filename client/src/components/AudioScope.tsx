@@ -12,6 +12,7 @@
 // current mode carries, not Nyquist.
 
 import { Component, For, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import PanelDragHandle from './PanelDragHandle.js';
 import { usePanelState } from '../lib/panels.js';
 import { engine } from '../engine/sdr-engine.js';
 import { store } from '../store/index.js';
@@ -884,6 +885,7 @@ const AudioScope: Component = () => {
         class={`sdr-panel-header collapsible ${open() ? '' : 'collapsed'}`}
         onClick={() => setOpen((o) => !o)}
       >
+        <PanelDragHandle id="audioScope" />
         <svg
           class="w-3.5 h-3.5 shrink-0 text-[var(--sdr-accent)]"
           viewBox="0 0 16 16"
