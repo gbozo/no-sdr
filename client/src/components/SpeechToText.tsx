@@ -477,7 +477,11 @@ const SpeechToText: Component = () => {
         onResult: handleResult,
         onLanguage: applyWhisperLanguage,
         onError: (e) => {
-          setError(e.message);
+          // Only a fatal worker error leaves the panel in its error state. A
+          // non-fatal one is a warning — the backlog was dropped — and must
+          // not keep the header red after the session stops or recovers.
+          if (e.fatal) setError(e.message);
+          else setNote(e.message);
           if (e.fatal) {
             resetWorker();
             stopInternal(true);
