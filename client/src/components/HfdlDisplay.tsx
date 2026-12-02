@@ -34,7 +34,6 @@ const HfdlDisplay: Component = () => {
     const at = selected();
     return at == null ? null : store.hfdlLog().find((entry) => entry.unix === at) ?? null;
   });
-
   return (
     <div class="flex-1 min-h-0 flex flex-col bg-sdr-surface/30">
       <div class="shrink-0 px-2 py-1 border-b border-border/30 text-[9px] font-mono leading-relaxed">

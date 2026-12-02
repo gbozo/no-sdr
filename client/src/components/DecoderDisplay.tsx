@@ -29,6 +29,7 @@ import DecoderInfoPanel from './DecoderInfoPanel.js';
 import DecoderHistoryPanel from './DecoderHistoryPanel.js';
 import DecoderScope from './DecoderScope.js';
 import DecoderDetails from './DecoderDetails.js';
+import DecoderFrequencySuggestions from './DecoderFrequencySuggestions.js';
 
 const DECODERS = [
   { id: 'ft8', label: 'FT8' },
@@ -437,6 +438,9 @@ const DecoderDisplay: Component = () => {
         </div>
 
         <div class="flex-1 min-w-0 min-h-0 flex flex-col">
+      <Show when={store.decoderMode() && !isWeakSignal()}>
+        <DecoderFrequencySuggestions mode={store.decoderMode()} />
+      </Show>
       <Show when={!isAdsb() && !isAcars() && !isAis() && !isVdl2() && !isHfdl() && !isAprs() && !isNavtex() && !isPacket() && !isIsm() && !isWefax() && !isSstv() && !isHell() && !isText() && !isJs8() && !isTimeSignal()}>
       {/* All WSJT weak-signal modes share the reference/live details strip,
           decode table and secondary waterfall. */}
