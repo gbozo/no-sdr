@@ -6,12 +6,25 @@
 // worker in public/whisper-worker.js. Audio is 16 kHz mono PCM16.
 
 export interface WhisperModelPin {
-  id: 'tiny' | 'base' | 'small' | 'large-v3-turbo';
+  id: 'tiny' | 'base' | 'small';
   label: string;
   size: number;
   url: string;
+  /** Shown before the download and while the model is selected. */
+  warning?: string;
 }
 
+// Sizes are checked against the pinned Hugging Face revision; downloadWhisperModel
+// rejects a transfer that does not match them exactly.
+//
+// The worker runs whisper.cpp on one WebAssembly thread. That caps the engine at
+// a 2 GiB heap (getHeapMax in whisper-stt.js builds the memory at 2 GiB) and the
+// model sits in that heap alongside the decoder state. Measured on one thread,
+// tiny takes ~0.3 s and base ~0.7 s of work per second of audio; small is a few
+// times base, so it is the largest model that can be offered here — larger
+// quantisations cannot keep up with live audio and load too close to the heap
+// limit. (A previously pinned large-v3-turbo is retired; installedModelIds
+// removes its stored copy.)
 export const WHISPER_MODELS: WhisperModelPin[] = [
   {
     id: 'tiny',
@@ -30,12 +43,7 @@ export const WHISPER_MODELS: WhisperModelPin[] = [
     label: 'Small',
     size: 190085487,
     url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin',
-  },
-  {
-    id: 'large-v3-turbo',
-    label: 'Large v3 Turbo',
-    size: 574041195,
-    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin',
+    warning: 'Heavy: 190 MB and slower than real time on one WebAssembly thread, so finals may fall back to interim text. Best on a desktop CPU.',
   },
 ];
 
@@ -87,6 +95,17 @@ async function idbPut(key: string, value: Blob): Promise<void> {
   });
 }
 
+async function idbDelete(key: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(DB_STORE, 'readwrite');
+  tx.objectStore(DB_STORE).delete(key);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete aborted'));
+  });
+}
+
 async function idbKeys(): Promise<string[]> {
   const db = await openDb();
   const tx = db.transaction(DB_STORE, 'readonly');
@@ -106,7 +125,16 @@ export async function installedModelIds(): Promise<string[]> {
   if (!speechModelsSupported()) return [];
   try {
     const keys = await idbKeys();
-    return WHISPER_MODELS.map(m => m.id).filter(id => keys.includes(MODEL_PREFIX + id));
+    const offered = new Set(WHISPER_MODELS.map(m => MODEL_PREFIX + m.id));
+    const installed = [...offered]
+      .filter(key => keys.includes(key))
+      .map(key => key.slice(MODEL_PREFIX.length));
+    // Drop copies of models this build no longer offers (the retired large
+    // model), so they do not sit in storage forever with no way to select them.
+    for (const key of keys) {
+      if (key.startsWith(MODEL_PREFIX) && !offered.has(key)) await idbDelete(key);
+    }
+    return installed;
   } catch {
     return [];
   }
@@ -205,6 +233,8 @@ export interface WhisperCallbacks {
   onResult(result: WhisperResult): void;
   onError(error: { code?: string; message: string; fatal?: boolean }): void;
   onEnd(): void;
+  /** The session's language vote for an ``auto`` START. */
+  onLanguage?(event: { code: string; settled: boolean }): void;
 }
 
 type Reply = { resolve: (value: unknown) => void; reject: (error: Error) => void };
@@ -240,6 +270,8 @@ export class WhisperWorker {
         else call.reject(new Error(String(message.error ?? 'Speech worker call failed')));
       } else if (message.type === 'line') {
         this.line(message);
+      } else if (message.type === 'language') {
+        this.language(message);
       } else if (message.type === 'failed') {
         this.fail(String(message.message ?? 'The speech model failed to load'));
       }
@@ -255,9 +287,18 @@ export class WhisperWorker {
       type: 'init',
       moduleUrl: '/whisper/whisper-stt.js',
       wasmUrl: '/whisper/whisper-stt.wasm',
-      verbose: false,
+      // Verbose is what makes the session emit its language vote on the note
+      // channel (see whisper-worker.js); it forwards nothing else from it.
+      verbose: true,
     });
     return worker;
+  }
+
+  private language(message: { epoch?: number; settled?: boolean; code?: string }) {
+    if (message.epoch !== this.epoch || !this.cbs?.onLanguage) return;
+    const code = String(message.code ?? '').trim().toLowerCase();
+    if (!code) return;
+    this.cbs.onLanguage({ code, settled: !!message.settled });
   }
 
   private line(message: { epoch?: number; line?: string }) {

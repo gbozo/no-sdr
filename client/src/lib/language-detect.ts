@@ -28,20 +28,26 @@ interface LanguageDetectorApi {
   }): Promise<CreatedDetector>;
 }
 
+// Short samples make the detector guess. A line shorter than this is ignored
+// and the previous result is kept; the caller feeds several lines where it can.
+const MIN_SAMPLE = 4;
+// Below this the label would flap between languages on noise and music.
+const MIN_CONFIDENCE = 0.4;
+// Tags that name no language, matching Whisper's own "und" handling.
+const NO_LANGUAGE = new Set(['', 'und', 'unknown', 'mul', 'zxx']);
+
+// SAFETY: the LanguageDetector API is not in TypeScript's DOM lib yet, so the
+// window property is declared here and its shape checked (a callable create)
+// before any call is made.
 const api = (): LanguageDetectorApi | undefined | null =>
   (window as unknown as { LanguageDetector?: LanguageDetectorApi }).LanguageDetector;
-
-export function languageDetectorSupported(): boolean {
-  try {
-    return typeof api()?.create === 'function';
-  } catch {
-    return false;
-  }
-}
 
 let detector: CreatedDetector | null = null;
 let detectorPromise: Promise<CreatedDetector | null> | null = null;
 let broken = false;
+// Bumped by destroy so a creation that finishes afterwards cannot turn into a
+// detector nobody owns (or keeps the model alive after the panel released it).
+let generation = 0;
 
 /**
  * Create the detector. Call from the Start click where possible, because the
@@ -55,15 +61,26 @@ export function prepareLanguageDetector(): Promise<CreatedDetector | null> {
   const languageDetector = api();
   if (!languageDetector?.create) return Promise.resolve(null);
 
+  const epoch = generation;
   detectorPromise = languageDetector.create().then(
     (created) => {
+      if (epoch !== generation) {
+        try {
+          created.destroy?.();
+        } catch {
+          /* already gone */
+        }
+        return null;
+      }
       detector = created;
       detectorPromise = null;
       return created;
     },
     () => {
-      detectorPromise = null;
-      broken = true;
+      if (epoch === generation) {
+        detectorPromise = null;
+        broken = true;
+      }
       return null;
     },
   );
@@ -74,7 +91,7 @@ export function prepareLanguageDetector(): Promise<CreatedDetector | null> {
 export async function detectSpokenLanguage(text: string): Promise<string | null> {
   const sample = text.replace(/\s+/g, ' ').trim();
   // Too little text is mostly guessing; leave the previous result in place.
-  if (sample.length < 4 || broken) return null;
+  if (sample.length < MIN_SAMPLE || broken) return null;
 
   const created = await prepareLanguageDetector();
   if (!created) return null;
@@ -89,8 +106,10 @@ export async function detectSpokenLanguage(text: string): Promise<string | null>
         best = { detectedLanguage: String(result.detectedLanguage || ''), confidence };
       }
     }
-    if (!best || best.confidence < 0.4) return null;
-    return translatorTag(best.detectedLanguage) || null;
+    if (!best || best.confidence < MIN_CONFIDENCE) return null;
+    const tag = translatorTag(best.detectedLanguage);
+    if (NO_LANGUAGE.has(tag.toLowerCase())) return null;
+    return tag;
   } catch {
     return null;
   }
@@ -98,6 +117,7 @@ export async function detectSpokenLanguage(text: string): Promise<string | null>
 
 /** Release the detector model when the STT session ends. */
 export function destroyLanguageDetector(): void {
+  generation += 1;
   try {
     detector?.destroy?.();
   } catch {

@@ -24,14 +24,26 @@
 // Messages out:
 //   {type: 'reply', id, ok, value | error}
 //   {type: 'line', epoch, line}        a protocol line, as the helper prints
+//   {type: 'language', epoch, settled, code}  the session's language vote
 //   {type: 'note', text}               for the console
 //   {type: 'failed', message}          the module could not be loaded
+//
+// The session votes on the language for an "auto" START and says so on the note
+// channel, which is verbose-only: "language settled: el" / "language
+// unsettled: ...". The module has no getter for it (whisper_session.cpp keeps
+// settled_ private), so the note is parsed here and sent as a message of its
+// own. That is what lets the page tag the language in any browser, without
+// depending on the browser's own language detector.
 
 /* global importScripts */
 
 const RATE = 16000;
 const MAX_BACKLOG = RATE * 10;
 const KEEP_BACKLOG = RATE * 3;
+// "language settled: el" / "language unsettled: el, after two failed finals"
+// from whisper_session.cpp. jw is Whisper's Javanese code; the module's own
+// language list publishes it as jv.
+const LANGUAGE_NOTE = /^language (settled|unsettled):\s*([a-z]{2,3})\b/i;
 
 let M = null;
 let ready = null;
@@ -70,7 +82,21 @@ function init(m) {
             // The .wasm beside the glue, at the page's version.
             locateFile: (f) => (f.endsWith('.wasm') ? m.wasmUrl : f),
             onLine: (line) => post({ type: 'line', epoch: current, line }),
-            onNote: (text) => { if (verbose) post({ type: 'note', text }); },
+            onNote: (text) => {
+                // The note channel carries the language vote and, verbose, every
+                // decode's diagnostics. Only the vote is a protocol message.
+                for (const part of String(text || '').split('\n')) {
+                    const match = LANGUAGE_NOTE.exec(part.trim());
+                    if (!match) continue;
+                    const code = match[2].toLowerCase();
+                    post({
+                        type: 'language',
+                        epoch: current,
+                        settled: match[1].toLowerCase() === 'settled',
+                        code: code === 'jw' ? 'jv' : code,
+                    });
+                }
+            },
             backlog: () => queued,
         }).then((mod) => {
             M = mod;
@@ -128,7 +154,7 @@ function shed() {
                 type: 'error',
                 session,
                 code: 'falling-behind',
-                message: `Transcription is falling behind the audio; ${(dropped / RATE).toFixed(1)} s of it was skipped. The Tiny model would keep up more easily.`,
+                message: `Transcription is falling behind the audio; ${(dropped / RATE).toFixed(1)} s of it was skipped. A smaller model would keep up more easily.`,
                 fatal: false,
             }),
         });
@@ -151,7 +177,7 @@ function handle(item) {
     current = item.epoch == null ? current : item.epoch;
     switch (item.type) {
     case 'start':
-        try { session = JSON.parse(item.json).session; } catch (e) { session = null; }
+        try { session = JSON.parse(item.json).session; } catch { session = null; }
         warned = false;
         M.ccall('stt_start', 'number', ['string'], [item.json]);
         break;

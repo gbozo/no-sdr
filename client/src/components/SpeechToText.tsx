@@ -25,7 +25,6 @@ import {
 import {
   destroyLanguageDetector,
   detectSpokenLanguage,
-  languageDetectorSupported,
   prepareLanguageDetector,
 } from '../lib/language-detect.js';
 import {
@@ -48,6 +47,9 @@ interface SttLine {
 const RATE = 16000;
 const MAX_LINES = 5000;
 const RETUNE_SETTLE_MS = 1200;
+// The language detector is steadier on a few sentences than on one short line.
+const DETECT_LINES = 3;
+const DETECTOR_NOTE = 'Automatic translation starts once the spoken language is known.';
 const MODEL_KEY = 'node-sdr:whisperModel';
 const LANG_KEY = 'node-sdr:whisperLang';
 const TRANSLATE_KEY = 'node-sdr:whisperTranslate';
@@ -71,8 +73,14 @@ const writeKey = (key: string, value: string): void => {
 const clock = (at: number) =>
   new Date(at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
+const readModel = (): string => {
+  const stored = readKey(MODEL_KEY, 'tiny');
+  // A selection of a model this build no longer offers falls back to Tiny.
+  return WHISPER_MODELS.some(pin => pin.id === stored) ? stored : 'tiny';
+};
+
 const SpeechToText: Component = () => {
-  const [model, setModel] = createSignal(readKey(MODEL_KEY, 'tiny'));
+  const [model, setModel] = createSignal(readModel());
   const [lang, setLang] = createSignal(readKey(LANG_KEY, 'auto'));
   const [translateTo, setTranslateTo] = createSignal(readKey(TRANSLATE_KEY, ''));
   const [installed, setInstalled] = createSignal<string[]>([]);
@@ -82,6 +90,7 @@ const SpeechToText: Component = () => {
     { tag: 'en', label: 'English' },
   ]);
   const [detectedLang, setDetectedLang] = createSignal<string | null>(null);
+  const [detectedSource, setDetectedSource] = createSignal<'whisper' | 'detector' | null>(null);
   const [listening, setListening] = createSignal(false);
   const [busy, setBusy] = createSignal<string | null>(null);
   const [note, setNote] = createSignal<string | null>(null);
@@ -111,6 +120,9 @@ const SpeechToText: Component = () => {
   let downloadController: AbortController | null = null;
   let retuneTimer: number | null = null;
   let lastTune = store.tunedFrequency();
+  // Detection runs after the line is shown, so a slower earlier request must
+  // not overwrite a newer answer.
+  let detectionSeq = 0;
 
   const modelPin = () => WHISPER_MODELS.find(m => m.id === model()) ?? WHISPER_MODELS[0];
   const ready = () => installed().includes(model()) && vadReady();
@@ -158,14 +170,50 @@ const SpeechToText: Component = () => {
     loadedModel = null;
   };
 
-  const languageLabel = (tag: string): string =>
-    languages().find(option => option.tag === tag)?.label ?? tag.toUpperCase();
+  const languageLabel = (tag: string): string => {
+    const primary = translatorTag(tag).split('-')[0];
+    const option = languages().find(entry => entry.tag === tag)
+      ?? languages().find(entry => (
+        entry.tag !== 'auto' && translatorTag(entry.tag).split('-')[0] === primary
+      ));
+    return option?.label ?? tag.toUpperCase();
+  };
 
-  const speak = (text: string, language = lang()) => {
+  // Whisper's own vote for an "auto" session. This is what the worker is
+  // actually told to decode, so it beats a guess made from the transcript, and
+  // it is available in every browser (the browser detector is not).
+  const applyWhisperLanguage = (event: { code: string; settled: boolean }) => {
+    const tag = translatorTag(event.code);
+    if (!tag || tag === 'auto') return;
+    if (event.settled) {
+      setDetectedLang(tag);
+      setDetectedSource('whisper');
+      setTranslateNote(previous => (previous === DETECTOR_NOTE ? null : previous));
+      return;
+    }
+    // Two failed finals under the settled language: it was wrong. Drop it and
+    // let the browser detector or the next vote name the language again.
+    if (detectedSource() === 'whisper' && detectedLang() === tag) {
+      setDetectedLang(null);
+      setDetectedSource(null);
+    }
+  };
+
+  // Whether a detector tag names one of the languages Whisper can transcribe.
+  // Compare primary subtags so zh-TW, nb/no and friends match the worker's list.
+  const knownLanguage = (tag: string): boolean => {
+    const primary = translatorTag(tag).split('-')[0];
+    return primary !== '' && languages().some(option => (
+      option.tag !== 'auto' && translatorTag(option.tag).split('-')[0] === primary
+    ));
+  };
+
+  const speak = (text: string, language?: string) => {
     if (!speakAloud() || !('speechSynthesis' in window)) return;
     try {
       const utterance = new SpeechSynthesisUtterance(text);
-      const tag = translatorTag(language === 'auto' ? (detectedLang() ?? '') : language);
+      const raw = language ?? lang();
+      const tag = translatorTag(raw === 'auto' ? (detectedLang() ?? '') : raw);
       if (tag) utterance.lang = tag;
       window.speechSynthesis.speak(utterance);
     } catch {
@@ -223,6 +271,11 @@ const SpeechToText: Component = () => {
     return translatorPromise;
   };
 
+  // Called from the Start click, before any await: Chrome may need a user
+  // gesture to download a translation model. In auto mode the source is the
+  // language detected during the previous session, which is why Start keeps
+  // it — clearing it here would mean a downloaded model can never be opened
+  // inside the gesture, and the "press Start again" advice would never work.
   const prepareTranslator = () => {
     const source = lang() === 'auto' ? (detectedLang() ?? '') : lang();
     const pair = translationPair(source, translateTo());
@@ -275,16 +328,27 @@ const SpeechToText: Component = () => {
 
     if (lang() === 'auto') {
       const epoch = translationEpoch;
-      if (translateTo() && !languageDetectorSupported()) {
-        setTranslateNote('Automatic translation needs the browser language detector; choose a spoken language instead.');
+      const seq = ++detectionSeq;
+      if (translateTo() && translationAvailable && !detectedLang()) {
+        setTranslateNote(DETECTOR_NOTE);
       }
-      void detectSpokenLanguage(clean).then((detected) => {
-        if (epoch !== translationEpoch) return;
-        if (detected) setDetectedLang(detected);
-        const source = detected ?? detectedLang() ?? '';
+      // The new line plus the ones before it; reading `previous` rather than
+      // `lines()` keeps this independent of when the signal update is applied.
+      const sample = [...previous.slice(1 - DETECT_LINES).map(line => line.text), clean].join(' ');
+      void detectSpokenLanguage(sample).then((detected) => {
+        if (epoch !== translationEpoch || seq !== detectionSeq) return;
+        // A tag Whisper cannot transcribe is not a useful source language.
+        // Whisper's own vote wins; this is only the earlier, approximate guess.
+        if (detected && knownLanguage(detected) && detectedSource() !== 'whisper'
+            && detected !== detectedLang()) {
+          setDetectedLang(detected);
+          setDetectedSource('detector');
+          setTranslateNote(previous => (previous === DETECTOR_NOTE ? null : previous));
+        }
+        const source = detectedLang() ?? '';
         const pair = translationPair(source, translateTo());
         if (pair && translationAvailable) queueTranslation(id, clean, pair);
-        else speak(clean, source || undefined);
+        else speak(clean, source);
       });
       return;
     }
@@ -376,13 +440,17 @@ const SpeechToText: Component = () => {
 
     // Prepare on-device language detection in the click, before any await:
     // Chrome may require a user gesture before downloading its detector model.
-    setDetectedLang(null);
+    // The detected language is deliberately kept: it is the only source tag a
+    // restarted auto session can hand prepareTranslator inside the gesture.
     if (lang() === 'auto') void prepareLanguageDetector();
 
     // Start opening the translation model in the click, before any await: a
     // translation model download may need a user gesture. A new Start also
     // retries one that failed to open earlier.
     if (translatorBroken) destroyTranslator();
+    // A retry may be the one that gets a translation model downloaded in the
+    // gesture, so the earlier "waiting for the language" note is no longer true.
+    setTranslateNote(previous => (previous === DETECTOR_NOTE ? null : previous));
     prepareTranslator();
 
     await refreshInstalled();
@@ -407,6 +475,7 @@ const SpeechToText: Component = () => {
       running = true;
       w.start(lang(), {
         onResult: handleResult,
+        onLanguage: applyWhisperLanguage,
         onError: (e) => {
           setError(e.message);
           if (e.fatal) {
@@ -477,6 +546,7 @@ const SpeechToText: Component = () => {
     setLang(tag);
     writeKey(LANG_KEY, tag);
     setDetectedLang(null);
+    setDetectedSource(null);
     destroyLanguageDetector();
     destroyTranslator();
     setTranslateNote(null);
@@ -540,6 +610,7 @@ const SpeechToText: Component = () => {
       setLines([]);
       setLive('');
       setDetectedLang(null);
+      setDetectedSource(null);
       worker?.reset();
     }, RETUNE_SETTLE_MS);
   });
@@ -640,12 +711,12 @@ const SpeechToText: Component = () => {
             </For>
           </select>
 
-          <Show when={modelPin().size >= 500_000_000}>
+          <Show when={modelPin().warning}>
             <span
               class="text-[7px] font-mono uppercase tracking-wider text-amber border border-amber/30 rounded px-1"
-              title="Large model — needs a desktop-class CPU and plenty of RAM; may not keep up on mobile"
+              title={modelPin().warning}
             >
-              desktop
+              heavy
             </span>
           </Show>
 
@@ -700,9 +771,15 @@ const SpeechToText: Component = () => {
           <Show when={lang() === 'auto'}>
             <span
               class="text-[7px] font-mono uppercase tracking-wider text-cyan/80 border border-cyan/30 rounded px-1"
-              title="Whisper detects the spoken language; the browser names it from settled text"
+              title={detectedSource() === 'whisper'
+                ? 'Whisper settled on this language for the audio it is transcribing'
+                : detectedSource() === 'detector'
+                  ? "Guessed by the browser's language detector from settled text"
+                  : 'Whisper detects the spoken language'}
             >
-              {detectedLang() ? languageLabel(detectedLang()!) : languageDetectorSupported() ? 'detecting' : 'auto'}
+              {detectedLang()
+                ? languageLabel(detectedLang()!)
+                : listening() ? 'detecting' : 'auto'}
             </span>
           </Show>
 
@@ -736,6 +813,10 @@ const SpeechToText: Component = () => {
             {listening() ? 'Stop' : busy() ? '…' : 'Start'}
           </button>
         </div>
+
+        <Show when={modelPin().warning}>
+          <div class="text-[8px] font-mono text-amber/90 leading-snug">{modelPin().warning}</div>
+        </Show>
 
         {progress() && (
           <div class="h-1 rounded-full bg-sdr-base border border-border/40 overflow-hidden">
