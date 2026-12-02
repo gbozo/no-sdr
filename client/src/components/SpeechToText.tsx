@@ -23,6 +23,12 @@ import {
   speechModelsSupported,
 } from '../lib/whisper.js';
 import {
+  destroyLanguageDetector,
+  detectSpokenLanguage,
+  languageDetectorSupported,
+  prepareLanguageDetector,
+} from '../lib/language-detect.js';
+import {
   openTranslator,
   translationErrorReason,
   translationPair,
@@ -67,13 +73,15 @@ const clock = (at: number) =>
 
 const SpeechToText: Component = () => {
   const [model, setModel] = createSignal(readKey(MODEL_KEY, 'tiny'));
-  const [lang, setLang] = createSignal(readKey(LANG_KEY, 'en'));
+  const [lang, setLang] = createSignal(readKey(LANG_KEY, 'auto'));
   const [translateTo, setTranslateTo] = createSignal(readKey(TRANSLATE_KEY, ''));
   const [installed, setInstalled] = createSignal<string[]>([]);
   const [vadReady, setVadReady] = createSignal(false);
   const [languages, setLanguages] = createSignal<{ tag: string; label: string }[]>([
+    { tag: 'auto', label: 'Auto detect' },
     { tag: 'en', label: 'English' },
   ]);
+  const [detectedLang, setDetectedLang] = createSignal<string | null>(null);
   const [listening, setListening] = createSignal(false);
   const [busy, setBusy] = createSignal<string | null>(null);
   const [note, setNote] = createSignal<string | null>(null);
@@ -137,7 +145,7 @@ const SpeechToText: Component = () => {
       });
       if (!list.some(x => x.tag === 'en')) list.push({ tag: 'en', label: 'English' });
       list.sort((a, b) => a.label.localeCompare(b.label, 'en'));
-      setLanguages(list);
+      setLanguages([{ tag: 'auto', label: 'Auto detect' }, ...list]);
       languagesLoaded = true;
     }
     return worker;
@@ -150,11 +158,15 @@ const SpeechToText: Component = () => {
     loadedModel = null;
   };
 
+  const languageLabel = (tag: string): string =>
+    languages().find(option => option.tag === tag)?.label ?? tag.toUpperCase();
+
   const speak = (text: string, language = lang()) => {
     if (!speakAloud() || !('speechSynthesis' in window)) return;
     try {
       const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = language;
+      const tag = translatorTag(language === 'auto' ? (detectedLang() ?? '') : language);
+      if (tag) utterance.lang = tag;
       window.speechSynthesis.speak(utterance);
     } catch {
       /* no voices */
@@ -212,7 +224,8 @@ const SpeechToText: Component = () => {
   };
 
   const prepareTranslator = () => {
-    const pair = translationPair(lang(), translateTo());
+    const source = lang() === 'auto' ? (detectedLang() ?? '') : lang();
+    const pair = translationPair(source, translateTo());
     if (pair && translationAvailable) void ensureTranslator(pair);
   };
 
@@ -260,6 +273,22 @@ const SpeechToText: Component = () => {
       return next.length > MAX_LINES ? next.slice(-MAX_LINES) : next;
     });
 
+    if (lang() === 'auto') {
+      const epoch = translationEpoch;
+      if (translateTo() && !languageDetectorSupported()) {
+        setTranslateNote('Automatic translation needs the browser language detector; choose a spoken language instead.');
+      }
+      void detectSpokenLanguage(clean).then((detected) => {
+        if (epoch !== translationEpoch) return;
+        if (detected) setDetectedLang(detected);
+        const source = detected ?? detectedLang() ?? '';
+        const pair = translationPair(source, translateTo());
+        if (pair && translationAvailable) queueTranslation(id, clean, pair);
+        else speak(clean, source || undefined);
+      });
+      return;
+    }
+
     const pair = translationPair(lang(), translateTo());
     if (pair && translationAvailable) queueTranslation(id, clean, pair);
     else speak(clean);
@@ -288,6 +317,7 @@ const SpeechToText: Component = () => {
     tapStop = null;
     worker?.stop();
     destroyTranslator();
+    destroyLanguageDetector();
     setListening(false);
     setBusy(null);
     if (settle) {
@@ -344,11 +374,16 @@ const SpeechToText: Component = () => {
       return;
     }
 
+    // Prepare on-device language detection in the click, before any await:
+    // Chrome may require a user gesture before downloading its detector model.
+    setDetectedLang(null);
+    if (lang() === 'auto') void prepareLanguageDetector();
+
     // Start opening the translation model in the click, before any await: a
     // translation model download may need a user gesture. A new Start also
     // retries one that failed to open earlier.
     if (translatorBroken) destroyTranslator();
-    if (translationAvailable && translationPair(lang(), translateTo())) prepareTranslator();
+    prepareTranslator();
 
     await refreshInstalled();
     if (!ready()) {
@@ -401,6 +436,7 @@ const SpeechToText: Component = () => {
       worker?.stop();
       resetWorker();
       destroyTranslator();
+      destroyLanguageDetector();
       setListening(false);
       setBusy(null);
       setError(e instanceof Error ? e.message : String(e));
@@ -440,6 +476,8 @@ const SpeechToText: Component = () => {
   const changeLanguage = (tag: string) => {
     setLang(tag);
     writeKey(LANG_KEY, tag);
+    setDetectedLang(null);
+    destroyLanguageDetector();
     destroyTranslator();
     setTranslateNote(null);
     if (listening()) {
@@ -501,6 +539,7 @@ const SpeechToText: Component = () => {
       translationEpoch += 1;
       setLines([]);
       setLive('');
+      setDetectedLang(null);
       worker?.reset();
     }, RETUNE_SETTLE_MS);
   });
@@ -533,6 +572,7 @@ const SpeechToText: Component = () => {
     worker?.stop();
     worker?.terminate();
     destroyTranslator();
+    destroyLanguageDetector();
     downloadController?.abort();
     if (retuneTimer !== null) clearTimeout(retuneTimer);
     if ('speechSynthesis' in window) {
@@ -600,6 +640,15 @@ const SpeechToText: Component = () => {
             </For>
           </select>
 
+          <Show when={modelPin().size >= 500_000_000}>
+            <span
+              class="text-[7px] font-mono uppercase tracking-wider text-amber border border-amber/30 rounded px-1"
+              title="Large model — needs a desktop-class CPU and plenty of RAM; may not keep up on mobile"
+            >
+              desktop
+            </span>
+          </Show>
+
           <Show
             when={!ready()}
             fallback={<span class="text-[8px] font-mono text-green">Model ready</span>}
@@ -641,12 +690,21 @@ const SpeechToText: Component = () => {
             value={lang()}
             disabled={!!busy() || !languages().length}
             onChange={(e) => changeLanguage(e.currentTarget.value)}
-            title="Recognition language"
+            title="Recognition language — Auto detect uses Whisper language identification"
           >
             <For each={languages()}>
               {(option) => <option value={option.tag}>{option.label}</option>}
             </For>
           </select>
+
+          <Show when={lang() === 'auto'}>
+            <span
+              class="text-[7px] font-mono uppercase tracking-wider text-cyan/80 border border-cyan/30 rounded px-1"
+              title="Whisper detects the spoken language; the browser names it from settled text"
+            >
+              {detectedLang() ? languageLabel(detectedLang()!) : languageDetectorSupported() ? 'detecting' : 'auto'}
+            </span>
+          </Show>
 
           <select
             class="h-6 min-w-[86px] bg-sdr-base border border-border rounded-sm px-1
@@ -660,7 +718,7 @@ const SpeechToText: Component = () => {
               : 'On-device translation requires a browser with the Translator API'}
           >
             <option value="">Translate: off</option>
-            <For each={languages()}>
+            <For each={languages().filter(option => option.tag !== 'auto')}>
               {(option) => <option value={option.tag}>{option.label}</option>}
             </For>
           </select>

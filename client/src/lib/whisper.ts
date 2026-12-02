@@ -6,7 +6,7 @@
 // worker in public/whisper-worker.js. Audio is 16 kHz mono PCM16.
 
 export interface WhisperModelPin {
-  id: 'tiny' | 'base';
+  id: 'tiny' | 'base' | 'small' | 'large-v3-turbo';
   label: string;
   size: number;
   url: string;
@@ -24,6 +24,18 @@ export const WHISPER_MODELS: WhisperModelPin[] = [
     label: 'Base',
     size: 59707625,
     url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin',
+  },
+  {
+    id: 'small',
+    label: 'Small',
+    size: 190085487,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin',
+  },
+  {
+    id: 'large-v3-turbo',
+    label: 'Large v3 Turbo',
+    size: 574041195,
+    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin',
   },
 ];
 
