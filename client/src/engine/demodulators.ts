@@ -1155,16 +1155,14 @@ class CQuamDemodulator implements Demodulator {
   // Audio post-processing
   private dcBlockerL: DcBlocker;
   private dcBlockerR: DcBlocker;
-  private agcL: Agc;
-  private agcR: Agc;
+  private agc: Agc;
   private lpFilterL: FirFilter;
   private lpFilterR: FirFilter;
 
   constructor() {
     this.dcBlockerL = new DcBlocker();
     this.dcBlockerR = new DcBlocker();
-    this.agcL = new Agc(0.3, 0.01, 0.0001, 100);
-    this.agcR = new Agc(0.3, 0.01, 0.0001, 100);
+    this.agc = new Agc(0.3, 0.01, 0.0001, 100);
     this.lpFilterL = new FirFilter(31, 5000 / this.inputSampleRate);
     this.lpFilterR = new FirFilter(31, 5000 / this.inputSampleRate);
     this.computePllGains();
@@ -1294,9 +1292,15 @@ class CQuamDemodulator implements Demodulator {
       w2R = w1R;
       w1R = wn0r;
 
-      // 10. LP filter + DC block + AGC per channel
-      left[i] = this.agcL.process(this.dcBlockerL.process(this.lpFilterL.process(rawL)));
-      right[i] = this.agcR.process(this.dcBlockerR.process(this.lpFilterR.process(rawR)));
+      // 10. LP filter + DC block, then one ganged AGC so a fade or a strong
+      // sideband does not move the stereo image.
+      const l = this.dcBlockerL.process(this.lpFilterL.process(rawL));
+      const r = this.dcBlockerR.process(this.lpFilterR.process(rawR));
+      const gangedEnv = 0.5 * (Math.abs(l) + Math.abs(r));
+      const scaled = this.agc.process(gangedEnv);
+      const gain = gangedEnv > 1e-9 ? scaled / gangedEnv : 1;
+      left[i] = l * gain;
+      right[i] = r * gain;
     }
 
     // Save state back
@@ -1337,8 +1341,7 @@ class CQuamDemodulator implements Demodulator {
     this.w2R = 0;
     this.dcBlockerL.reset();
     this.dcBlockerR.reset();
-    this.agcL.reset();
-    this.agcR.reset();
+    this.agc.reset();
     this.lpFilterL.reset();
     this.lpFilterR.reset();
   }
