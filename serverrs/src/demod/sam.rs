@@ -7,6 +7,8 @@ use std::f64::consts::PI;
 use anyhow::Result;
 use num_complex::Complex32;
 
+use super::agc::Agc;
+use super::if_filter::{IfFilter, AM_IF_TAPS};
 use super::Demodulator;
 
 pub struct SamDemod {
@@ -27,6 +29,11 @@ pub struct SamDemod {
     // Low-pass filter
     lp_alpha: f32,
     lp_state: f32,
+
+    // Carrier AGC and IF selectivity, shared with the other AM-family modes.
+    agc: Agc,
+    if_filter: IfFilter,
+    pending_cutoff: Option<f64>,
 }
 
 impl Default for SamDemod {
@@ -51,6 +58,9 @@ impl SamDemod {
             dc_state: 0.0,
             lp_alpha: 0.0,
             lp_state: 0.0,
+            agc: Agc::new(48_000.0, 0.05, 1.0, 0.4, 0.002, 0.3, 100.0),
+            if_filter: IfFilter::new(AM_IF_TAPS),
+            pending_cutoff: None,
         }
     }
 
@@ -101,12 +111,22 @@ impl Demodulator for SamDemod {
         self.lp_alpha = (1.0 - (-2.0 * PI * lp_cutoff / self.sample_rate).exp()) as f32;
         self.lp_state = 0.0;
 
+        self.agc.reset();
+        self.agc.set_sample_rate(sample_rate, 0.05, 1.0, 0.4);
+        self.if_filter.reset();
+        if let Some(cutoff) = self.pending_cutoff.take() {
+            self.set_bandwidth(cutoff);
+        }
+
         Ok(())
     }
 
     fn process(&mut self, input: &[Complex32]) -> Vec<f32> {
         let n = input.len();
         let mut out = vec![0.0f32; n];
+
+        // IF selectivity before the PLL/detector.
+        let filtered = self.if_filter.process(input);
 
         let mut pll_phase = self.pll_phase;
         let mut pll_omega = self.pll_omega;
@@ -120,8 +140,8 @@ impl Demodulator for SamDemod {
         let g2 = self.g2;
 
         for i in 0..n {
-            let re = input[i].re as f64;
-            let im = input[i].im as f64;
+            let re = filtered[i].re as f64;
+            let im = filtered[i].im as f64;
 
             let cos_p = pll_phase.cos();
             let sin_p = pll_phase.sin();
@@ -154,7 +174,9 @@ impl Demodulator for SamDemod {
 
             // LPF.
             lp_state = lp_alpha * sample + (1.0 - lp_alpha) * lp_state;
-            out[i] = lp_state;
+            let env = (re * re + im * im).sqrt() as f32;
+            let gain = self.agc.process(env);
+            out[i] = lp_state * gain;
         }
 
         self.pll_phase = pll_phase;
@@ -175,10 +197,15 @@ impl Demodulator for SamDemod {
         self.locked = false;
         self.dc_state = 0.0;
         self.lp_state = 0.0;
+        self.agc.reset();
+        self.if_filter.reset();
     }
 
     fn set_bandwidth(&mut self, hz: f64) {
         if hz <= 0.0 || self.sample_rate <= 0.0 {
+            if self.sample_rate <= 0.0 {
+                self.pending_cutoff = Some(hz);
+            }
             return;
         }
         let mut cutoff_hz = hz / 2.0;
@@ -190,6 +217,8 @@ impl Demodulator for SamDemod {
         }
         self.lp_alpha = (1.0 - (-2.0 * PI * cutoff_hz / self.sample_rate).exp()) as f32;
         self.lp_state = 0.0; // reset to avoid transient
+        let if_cutoff = (hz * 0.6).min(6000.0).min(self.sample_rate * 0.45);
+        self.if_filter.design(self.sample_rate, if_cutoff);
     }
 }
 
@@ -214,6 +243,15 @@ mod tests {
         assert!(d.is_locked(), "lock_level={}", d.lock_level());
         let rms = (out.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
         assert!(rms > 0.05, "rms={rms}");
+    }
+
+    #[test]
+    fn bandwidth_enables_the_if_filter() {
+        let mut d = SamDemod::new();
+        d.init(48_000.0).unwrap();
+        d.set_bandwidth(10_000.0);
+        assert!(d.if_filter.enabled());
+        assert!(d.if_filter.cutoff_hz() <= 6_000.0);
     }
 
     #[test]

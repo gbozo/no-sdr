@@ -5,18 +5,22 @@
 use anyhow::Result;
 use num_complex::Complex32;
 
+pub mod agc;
 pub mod am;
 pub mod cquam;
 pub mod cw;
 pub mod fm;
+pub mod if_filter;
 pub mod rds;
 pub mod sam;
 pub mod ssb;
 
+pub use agc::Agc;
 pub use am::AmDemod;
 pub use cquam::CquamDemod;
 pub use cw::CwDemod;
 pub use fm::{FmMonoDemod, FmStereoDemod, SimpleFir};
+pub use if_filter::{IfFilter, AM_IF_TAPS, CW_IF_TAPS};
 pub use rds::{EonEntry, RdsData, RdsDecoder, PTY_NAMES};
 pub use sam::SamDemod;
 pub use ssb::{SsbDemod, SsbMode};

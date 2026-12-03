@@ -7,6 +7,8 @@ use std::f64::consts::PI;
 use anyhow::Result;
 use num_complex::Complex32;
 
+use super::agc::Agc;
+use super::if_filter::{IfFilter, AM_IF_TAPS};
 use super::{fast_atan2, Demodulator};
 
 /// Approximation of `1/sqrt(x)` (Quake fast inverse square root + one
@@ -49,13 +51,12 @@ pub struct CquamDemod {
     dc_prev_r: f32,
     dc_prev_out_r: f32,
 
-    // AGC per channel
-    agc_gain_l: f32,
-    agc_gain_r: f32,
-    agc_target: f32,
-    agc_attack: f32,
-    agc_decay: f32,
-    agc_max: f32,
+    // Shared carrier AGC and IF selectivity. The old independent L/R loops
+    // moved the stereo image whenever one channel faded; one gain for both
+    // preserves balance.
+    agc: Agc,
+    if_filter: IfFilter,
+    pending_cutoff: Option<f64>,
 }
 
 impl Default for CquamDemod {
@@ -85,12 +86,9 @@ impl CquamDemod {
             dc_prev_out_l: 0.0,
             dc_prev_r: 0.0,
             dc_prev_out_r: 0.0,
-            agc_gain_l: 1.0,
-            agc_gain_r: 1.0,
-            agc_target: 0.3,
-            agc_attack: 0.01,
-            agc_decay: 0.0001,
-            agc_max: 100.0,
+            agc: Agc::new(48_000.0, 0.05, 1.0, 0.4, 0.002, 0.3, 100.0),
+            if_filter: IfFilter::new(AM_IF_TAPS),
+            pending_cutoff: None,
         }
     }
 
@@ -152,8 +150,12 @@ impl Demodulator for CquamDemod {
         self.dc_prev_r = 0.0;
         self.dc_prev_out_r = 0.0;
 
-        self.agc_gain_l = 1.0;
-        self.agc_gain_r = 1.0;
+        self.agc.reset();
+        self.agc.set_sample_rate(sample_rate, 0.05, 1.0, 0.4);
+        self.if_filter.reset();
+        if let Some(cutoff) = self.pending_cutoff.take() {
+            self.apply_bandwidth(cutoff);
+        }
 
         Ok(())
     }
@@ -161,6 +163,9 @@ impl Demodulator for CquamDemod {
     fn process(&mut self, input: &[Complex32]) -> Vec<f32> {
         let n = input.len();
         let mut out = vec![0.0f32; 2 * n];
+
+        // IF selectivity before the PLL/detector.
+        let filtered = self.if_filter.process(input);
 
         let mut vco_re = self.vco_re;
         let mut vco_im = self.vco_im;
@@ -179,16 +184,9 @@ impl Demodulator for CquamDemod {
         let mut dc_prev_r = self.dc_prev_r;
         let mut dc_prev_out_r = self.dc_prev_out_r;
 
-        let mut gain_l = self.agc_gain_l;
-        let mut gain_r = self.agc_gain_r;
-        let target = self.agc_target;
-        let attack = self.agc_attack;
-        let decay = self.agc_decay;
-        let max_gain = self.agc_max;
-
         for i in 0..n {
-            let in_re = input[i].re;
-            let in_im = input[i].im;
+            let in_re = filtered[i].re;
+            let in_im = filtered[i].im;
 
             // PLL: mix input with the VCO (complex conjugate multiply).
             let mix_re = in_re * vco_re + in_im * vco_im;
@@ -233,34 +231,12 @@ impl Demodulator for CquamDemod {
             dc_prev_r = right;
             dc_prev_out_r = dc_out_r;
 
-            // AGC L.
-            let abs_l = (dc_out_l * gain_l).abs();
-            if abs_l > target {
-                gain_l *= 1.0 - attack;
-            } else {
-                gain_l *= 1.0 + decay;
-            }
-            if gain_l > max_gain {
-                gain_l = max_gain;
-            } else if gain_l < 0.001 {
-                gain_l = 0.001;
-            }
+            // Shared carrier AGC: one gain for both channels, derived from the
+            // IF envelope with a slow attack, so the stereo image is stable.
+            let gain = self.agc.process(envelope);
 
-            // AGC R.
-            let abs_r = (dc_out_r * gain_r).abs();
-            if abs_r > target {
-                gain_r *= 1.0 - attack;
-            } else {
-                gain_r *= 1.0 + decay;
-            }
-            if gain_r > max_gain {
-                gain_r = max_gain;
-            } else if gain_r < 0.001 {
-                gain_r = 0.001;
-            }
-
-            out[2 * i] = dc_out_l * gain_l;
-            out[2 * i + 1] = dc_out_r * gain_r;
+            out[2 * i] = dc_out_l * gain;
+            out[2 * i + 1] = dc_out_r * gain;
 
             // 25 Hz Goertzel on the L-R signal for pilot detection.
             let s0 = l_minus_r + g_coeff * g_s1 - g_s2;
@@ -295,9 +271,6 @@ impl Demodulator for CquamDemod {
         self.dc_prev_r = dc_prev_r;
         self.dc_prev_out_r = dc_prev_out_r;
 
-        self.agc_gain_l = gain_l;
-        self.agc_gain_r = gain_r;
-
         // Lock level based on pilot magnitude.
         const LOCK_THRESHOLD: f32 = 0.01;
         if pilot_mag > LOCK_THRESHOLD {
@@ -323,8 +296,35 @@ impl Demodulator for CquamDemod {
         self.dc_prev_out_l = 0.0;
         self.dc_prev_r = 0.0;
         self.dc_prev_out_r = 0.0;
-        self.agc_gain_l = 1.0;
-        self.agc_gain_r = 1.0;
+        self.agc.reset();
+        self.if_filter.reset();
+    }
+
+    fn set_bandwidth(&mut self, hz: f64) {
+        if self.sample_rate <= 0.0 {
+            self.pending_cutoff = Some(hz);
+            return;
+        }
+        self.apply_bandwidth(hz);
+    }
+}
+
+impl CquamDemod {
+    fn apply_bandwidth(&mut self, hz: f64) {
+        if hz <= 0.0 || self.sample_rate <= 0.0 {
+            self.if_filter.design(self.sample_rate, 0.0);
+            return;
+        }
+        // C-QUAM sidebands live inside the normal AM channel. Cap the IF at
+        // 6 kHz: the old 0.6 * 20 kHz = 12 kHz setting passed neighbours well
+        // outside the 5 kHz audio.
+        let cutoff = (hz * 0.6).min(6000.0).min(self.sample_rate * 0.45);
+        self.if_filter.design(self.sample_rate, cutoff);
+    }
+
+    /// Current AGC gain (tests/diagnostics).
+    pub fn agc_gain(&self) -> f32 {
+        self.agc.gain()
     }
 }
 
@@ -337,7 +337,10 @@ mod tests {
         for &x in &[0.25f32, 1.0, 2.0, 100.0] {
             let got = inv_sqrt32(x);
             let want = 1.0 / x.sqrt();
-            assert!((got - want).abs() / want < 1e-2, "x={x} got={got} want={want}");
+            assert!(
+                (got - want).abs() / want < 1e-2,
+                "x={x} got={got} want={want}"
+            );
         }
     }
 
@@ -366,6 +369,19 @@ mod tests {
         assert_eq!(out.len(), 2 * 150 * chunk);
         assert!(d.lock_level() > 0.5, "lock={}", d.lock_level());
         assert!(out.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn if_bandwidth_is_capped_for_wide_am_stereo() {
+        let mut d = CquamDemod::new();
+        d.init(48_000.0).unwrap();
+        d.set_bandwidth(20_000.0);
+        assert!(d.if_filter.enabled());
+        assert!(
+            d.if_filter.cutoff_hz() <= 6_000.0,
+            "cutoff={}",
+            d.if_filter.cutoff_hz()
+        );
     }
 
     #[test]

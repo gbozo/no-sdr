@@ -8,6 +8,7 @@ use anyhow::Result;
 use num_complex::Complex32;
 
 use super::fm::SimpleFir;
+use super::if_filter::{IfFilter, CW_IF_TAPS};
 use super::Demodulator;
 
 pub struct CwDemod {
@@ -17,6 +18,7 @@ pub struct CwDemod {
     phase_inc: f64,
     audio_lpf: Option<SimpleFir>,
     audio_lpf_buf: Vec<f32>,
+    if_filter: IfFilter,
     pending_cutoff: Option<f64>,
 }
 
@@ -31,6 +33,7 @@ impl CwDemod {
             phase_inc: 0.0,
             audio_lpf: None,
             audio_lpf_buf: Vec::new(),
+            if_filter: IfFilter::new(CW_IF_TAPS),
             pending_cutoff: None,
         }
     }
@@ -73,13 +76,17 @@ impl Demodulator for CwDemod {
         let n = input.len();
         let mut out = vec![0.0f32; n];
 
+        // IF selectivity before the BFO. The extractor's Butterworth alone
+        // leaves a strong station a few hundred Hz away audible.
+        let filtered = self.if_filter.process(input);
+
         let mut phase = self.phase;
         let phase_inc = self.phase_inc;
 
         for i in 0..n {
             let cos_p = phase.cos() as f32;
             let sin_p = phase.sin() as f32;
-            out[i] = input[i].re * cos_p + input[i].im * sin_p;
+            out[i] = filtered[i].re * cos_p + filtered[i].im * sin_p;
             phase += phase_inc;
         }
 
@@ -103,6 +110,7 @@ impl Demodulator for CwDemod {
         if let Some(lpf) = self.audio_lpf.as_mut() {
             lpf.reset();
         }
+        self.if_filter.reset();
     }
 
     fn set_bandwidth(&mut self, hz: f64) {
@@ -116,14 +124,15 @@ impl Demodulator for CwDemod {
 
 impl CwDemod {
     fn apply_bandwidth(&mut self, hz: f64) {
-        let mut cutoff_hz = hz;
-        if cutoff_hz < 50.0 {
-            cutoff_hz = 50.0;
+        if hz <= 0.0 || self.sample_rate <= 0.0 {
+            self.if_filter.design(self.sample_rate, 0.0);
+            return;
         }
-        let mut norm = cutoff_hz / self.sample_rate;
-        if norm >= 0.5 {
-            norm = 0.499;
-        }
+        // The audio band is centred on the BFO, not at DC. A low-pass at `hz`
+        // attenuated the 700 Hz beat whenever the operator narrowed to a
+        // 300-500 Hz CW filter, which made narrow CW sound broken.
+        let audio_cutoff = (self.bfo_hz + hz * 0.75).min(self.sample_rate * 0.45);
+        let norm = audio_cutoff / self.sample_rate;
         match self.audio_lpf.as_mut() {
             None => self.audio_lpf = Some(SimpleFir::new(127, norm)),
             Some(lpf) => {
@@ -131,6 +140,10 @@ impl CwDemod {
                 lpf.reset();
             }
         }
+        // 0.6 * bandwidth compensates the extractor's bandwidth/2 Butterworth,
+        // same as the AM family.
+        let if_cutoff = (hz * 0.6).min(self.sample_rate * 0.45);
+        self.if_filter.design(self.sample_rate, if_cutoff);
     }
 
     /// Exposed for tests/diagnostics.
@@ -142,6 +155,22 @@ impl CwDemod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_filter_keeps_the_bfo_tone() {
+        // A 300 Hz CW filter must not attenuate the 700 Hz beat: the old audio
+        // LPF cutoff was `hz`, so narrow CW lost the tone entirely.
+        let fs = 12_000.0;
+        let mut d = CwDemod::new(700.0);
+        d.init(fs).unwrap();
+        d.set_bandwidth(300.0);
+        let n = 24_000;
+        let input: Vec<Complex32> = vec![Complex32::new(1.0, 0.0); n];
+        let out = d.process(&input);
+        let tail = &out[n / 2..];
+        let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!(rms > 0.3, "700 Hz beat lost: rms={rms}");
+    }
 
     #[test]
     fn bfo_mixes_offset_tone_to_audio() {
