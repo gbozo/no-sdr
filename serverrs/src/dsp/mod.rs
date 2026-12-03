@@ -27,7 +27,7 @@ pub use fft_processor::{FftProcessor, FftProcessorConfig};
 pub use filter::ButterworthBlock;
 pub use interp::Interpolator;
 pub use iq_correct::IqCorrect;
-pub use iq_extractor::{find_decimation_factor, IqExtractor, IqExtractorConfig};
+pub use iq_extractor::{find_decimation_factor, IqExtractor, IqExtractorConfig, Sideband};
 pub use nco::NcoBlock;
 pub use noise_blanker::NoiseBlanker;
 pub use pipeline::Pipeline;

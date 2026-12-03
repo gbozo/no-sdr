@@ -1,4 +1,5 @@
-//! 8th-order Butterworth low-pass filter (4 cascaded biquads).
+//! Channel filters: 8th-order Butterworth low-pass (4 cascaded biquads) and a
+//! linear-phase complex band-pass used for one-sided (SSB) modes.
 //!
 //! Ported from the original Go backend.
 
@@ -136,6 +137,141 @@ impl ButterworthBlock {
     }
 }
 
+/// Linear-phase complex band-pass FIR.
+///
+/// A windowed-sinc low-pass prototype shifted to the passband centre in the
+/// frequency domain. Because the impulse response is complex, negative
+/// frequencies are rejected independently of positive ones — a real I/Q
+/// low-pass cannot do that. SSB uses this to select one sideband instead of
+/// passing both and folding them together in a real-part detector.
+pub struct ComplexBandpass {
+    /// Reversed taps so every output is a forward dot product.
+    taps: Vec<Complex32>,
+    /// Previous `taps.len() - 1` input samples.
+    history: Vec<Complex32>,
+    work: Vec<Complex32>,
+    fs: f64,
+}
+
+impl ComplexBandpass {
+    /// Designs a band-pass from `low_hz` to `high_hz` (signed, so LSB uses
+    /// negative edges) with the given transition width.
+    ///
+    /// Returns `None` for an empty band or one that reaches Nyquist.
+    pub fn design(fs: f64, low_hz: f64, high_hz: f64, transition_hz: f64) -> Option<Self> {
+        if !(fs > 0.0) || !low_hz.is_finite() || !high_hz.is_finite() {
+            return None;
+        }
+        let (low, high) = if low_hz <= high_hz {
+            (low_hz, high_hz)
+        } else {
+            (high_hz, low_hz)
+        };
+        let half = (high - low) / 2.0;
+        let centre = (high + low) / 2.0;
+        if half <= 1.0 || high.abs() >= fs * 0.5 || low < -fs * 0.5 {
+            return None;
+        }
+        let transition = transition_hz.max(50.0).min(half.max(50.0));
+        // 4/Δf taps with a Blackman-Harris window gives ~92 dB of stopband
+        // rejection, which is what adjacent-channel sideband selection needs.
+        let mut n = (4.0 * fs / transition).ceil() as usize;
+        n = n.clamp(31, 2049);
+        if n % 2 == 0 {
+            n += 1;
+        }
+        let m = (n - 1) as f64 / 2.0;
+        let cutoff = half / fs; // -6 dB point of the prototype
+        let mut taps = vec![Complex32::default(); n];
+        let mut sum = 0.0f64;
+        for (i, tap) in taps.iter_mut().enumerate() {
+            let x = i as f64 - m;
+            let sinc = if x.abs() < 1e-12 {
+                2.0 * PI * cutoff
+            } else {
+                (2.0 * PI * cutoff * x).sin() / x
+            };
+            let fi = i as f64;
+            let fn_ = (n - 1) as f64;
+            let w = 0.35875 - 0.48829 * (2.0 * PI * fi / fn_).cos()
+                + 0.14128 * (4.0 * PI * fi / fn_).cos()
+                - 0.01168 * (6.0 * PI * fi / fn_).cos();
+            let a = sinc * w;
+            sum += a;
+            tap.re = a as f32;
+        }
+        if sum.abs() < 1e-12 {
+            return None;
+        }
+        for (i, tap) in taps.iter_mut().enumerate() {
+            let a = tap.re as f64 / sum;
+            let phase = 2.0 * PI * centre * (i as f64 - m) / fs;
+            *tap = Complex32::new((a * phase.cos()) as f32, (a * phase.sin()) as f32);
+        }
+        taps.reverse();
+        Some(Self {
+            taps,
+            history: vec![Complex32::default(); n - 1],
+            work: Vec::new(),
+            fs,
+        })
+    }
+
+    pub fn taps(&self) -> usize {
+        self.taps.len()
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.fs
+    }
+
+    /// Filters `block` in place, carrying history across calls.
+    pub fn process_inplace(&mut self, block: &mut [Complex32]) {
+        let n = self.taps.len();
+        if block.is_empty() || n == 0 {
+            return;
+        }
+        self.work.clear();
+        self.work.reserve(n - 1 + block.len());
+        self.work.extend_from_slice(&self.history);
+        self.work.extend_from_slice(block);
+        for i in 0..block.len() {
+            let window = &self.work[i..i + n];
+            let mut re0 = 0.0f32;
+            let mut im0 = 0.0f32;
+            let mut re1 = 0.0f32;
+            let mut im1 = 0.0f32;
+            let mut j = 0;
+            while j + 2 <= n {
+                let h0 = self.taps[j];
+                let x0 = window[j];
+                let h1 = self.taps[j + 1];
+                let x1 = window[j + 1];
+                re0 += h0.re * x0.re - h0.im * x0.im;
+                im0 += h0.re * x0.im + h0.im * x0.re;
+                re1 += h1.re * x1.re - h1.im * x1.im;
+                im1 += h1.re * x1.im + h1.im * x1.re;
+                j += 2;
+            }
+            if j < n {
+                let h = self.taps[j];
+                let x = window[j];
+                re0 += h.re * x.re - h.im * x.im;
+                im0 += h.re * x.im + h.im * x.re;
+            }
+            block[i] = Complex32::new(re0 + re1, im0 + im1);
+        }
+        let keep = n - 1;
+        self.history.clear();
+        self.history
+            .extend_from_slice(&self.work[self.work.len() - keep..]);
+    }
+
+    pub fn reset(&mut self) {
+        self.history.fill(Complex32::default());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,7 +286,11 @@ mod tests {
     }
 
     fn rms(v: &[Complex32]) -> f64 {
-        (v.iter().map(|c| (c.re * c.re + c.im * c.im) as f64).sum::<f64>() / v.len() as f64).sqrt()
+        (v.iter()
+            .map(|c| (c.re * c.re + c.im * c.im) as f64)
+            .sum::<f64>()
+            / v.len() as f64)
+            .sqrt()
     }
 
     #[test]
@@ -165,5 +305,37 @@ mod tests {
         let high = tone(12_000.0, 48_000.0, 4096);
         let out = f.process_complex(&high);
         assert!(rms(&out[2000..]) < 0.05, "{}", rms(&out[2000..]));
+    }
+
+    fn run_bandpass(mut f: ComplexBandpass, hz: f64) -> f64 {
+        let input = tone(hz, 24_000.0, 8192);
+        let mut buf = input;
+        f.process_inplace(&mut buf);
+        rms(&buf[4096..])
+    }
+
+    #[test]
+    fn complex_bandpass_selects_the_upper_sideband() {
+        let f = ComplexBandpass::design(24_000.0, 144.0, 2400.0, 288.0).unwrap();
+        let pass = run_bandpass(f, 1000.0);
+        let f = ComplexBandpass::design(24_000.0, 144.0, 2400.0, 288.0).unwrap();
+        let image = run_bandpass(f, -1000.0);
+        let f = ComplexBandpass::design(24_000.0, 144.0, 2400.0, 288.0).unwrap();
+        let carrier = run_bandpass(f, 0.0);
+        assert!(pass > 0.9, "pass={pass}");
+        assert!(image < pass * 0.01, "image={image}");
+        // The carrier sits on the stopband edge (the guard starts at 0 Hz);
+        // the demod's DC blocker removes what is left.
+        assert!(carrier < pass * 0.05, "carrier={carrier}");
+    }
+
+    #[test]
+    fn complex_bandpass_selects_the_lower_sideband() {
+        let f = ComplexBandpass::design(24_000.0, -2400.0, -144.0, 288.0).unwrap();
+        let pass = run_bandpass(f, -1000.0);
+        let f = ComplexBandpass::design(24_000.0, -2400.0, -144.0, 288.0).unwrap();
+        let image = run_bandpass(f, 1000.0);
+        assert!(pass > 0.9, "pass={pass}");
+        assert!(image < pass * 0.01, "image={image}");
     }
 }

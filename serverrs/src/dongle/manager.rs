@@ -23,6 +23,7 @@ use crate::codec::fft::compress_fft;
 use crate::codec::{FftDeflateEncoder, FftRangeEncoder, ImaAdpcmEncoder};
 use crate::config::{Config, DongleConfig, DongleProfile};
 use crate::dsp::fft_processor::INV_U8_SCALE;
+use crate::dsp::iq_extractor::Sideband;
 use crate::dsp::{FftProcessor, FftProcessorConfig, IqCorrect, IqExtractor, IqExtractorConfig};
 use crate::history::FftBuffer;
 use crate::ws::{
@@ -325,17 +326,21 @@ struct ClientPipeline {
     foreground_rate: u32,
 }
 
-/// Modes whose audio sits entirely above the tuning point, so a symmetric
-/// `bandwidth / 2` IF filter would throw away half the sideband.
-fn is_one_sided_mode(mode: &str) -> bool {
-    matches!(mode, "usb" | "lsb")
+/// Sideband selection for modes whose audio sits entirely on one side of the
+/// tuning point. Everything else keeps the symmetric double-sideband filter.
+fn sideband_for_mode(mode: &str) -> Sideband {
+    match mode {
+        "usb" => Sideband::Upper,
+        "lsb" => Sideband::Lower,
+        _ => Sideband::None,
+    }
 }
 
 impl ClientPipeline {
     /// Applies a bandwidth hint using the mode's sidedness. `hz` is the full
     /// channel width for DSB modes and the passband width for SSB.
     fn set_bandwidth(&mut self, hz: i32) {
-        self.extractor.set_one_sided(is_one_sided_mode(&self.mode));
+        self.extractor.set_sideband(sideband_for_mode(&self.mode));
         self.extractor.set_bandwidth(hz);
     }
 

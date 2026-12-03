@@ -13,9 +13,22 @@ use super::block::ProcessorBlock;
 use super::dc_block::DcBlocker;
 use super::decimate::DecimateBlock;
 use super::fft_processor::INV_U8_SCALE;
-use super::filter::ButterworthBlock;
+use super::filter::{ButterworthBlock, ComplexBandpass};
 use super::nco::NcoBlock;
 use super::noise_blanker::NoiseBlanker;
+
+/// Which sideband a one-sided channel should select.
+///
+/// `None` is the double-sideband default (AM/FM/SAM/C-QUAM/raw). `Upper`
+/// (USB) and `Lower` (LSB) replace the symmetric IIR with a complex band-pass
+/// so the opposite sideband is actually rejected instead of being folded into
+/// the audio by the demodulator's real-part detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sideband {
+    None,
+    Upper,
+    Lower,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct IqExtractorConfig {
@@ -41,6 +54,8 @@ pub struct IqExtractor {
     nco: NcoBlock,
     decimate: DecimateBlock,
     butter: ButterworthBlock,
+    /// One-sided channel selector, present only for USB/LSB.
+    channel: Option<ComplexBandpass>,
 
     noise_blanker: NoiseBlanker,
     dc_blocker: DcBlocker,
@@ -49,10 +64,8 @@ pub struct IqExtractor {
     output_rate: i32,
     factor: i32,
     bandwidth: i32,
-    /// True for one-sided modes (SSB): the audio band starts at the tuning
-    /// point, so the IF filter must pass `bandwidth` Hz above it rather than
-    /// `bandwidth / 2` on either side.
-    one_sided: bool,
+    /// Sideband selection for one-sided modes; `None` is double-sideband.
+    sideband: Sideband,
 
     // Output level normalization (disabled by default).
     normalize: bool,
@@ -115,13 +128,14 @@ impl IqExtractor {
             nco,
             decimate,
             butter,
+            channel: None,
             noise_blanker: NoiseBlanker::new(10.0, cfg.input_sample_rate as f64),
             dc_blocker,
             input_rate: cfg.input_sample_rate,
             output_rate: actual_output_rate,
             factor,
             bandwidth: 0,
-            one_sided: false,
+            sideband: Sideband::None,
 
             normalize: false,
             norm_gain: 1.0,
@@ -191,7 +205,11 @@ impl IqExtractor {
         if self.decimated.is_empty() {
             return;
         }
-        self.butter.process_complex_inplace(&mut self.decimated);
+        if let Some(channel) = self.channel.as_mut() {
+            channel.process_inplace(&mut self.decimated);
+        } else {
+            self.butter.process_complex_inplace(&mut self.decimated);
+        }
 
         if self.normalize {
             for s in self.decimated.iter_mut() {
@@ -275,31 +293,45 @@ impl IqExtractor {
     /// Sets the RF filter bandwidth in Hz. `0` reverts to Nyquist defaults.
     ///
     /// The bandwidth is the full channel width for double-sideband modes
-    /// (AM/NFM/WFM/SAM/C-QUAM). For one-sided modes call [`set_one_sided`]
-    /// first so the audio band is not halved.
+    /// (AM/NFM/WFM/SAM/C-QUAM). For one-sided modes call [`set_sideband`]
+    /// first so the passband is not halved.
     pub fn set_bandwidth(&mut self, hz: i32) {
         self.bandwidth = if hz <= 0 { 0 } else { hz };
         self.apply_bandwidth();
     }
 
-    /// Switches the bandwidth interpretation between full width (DSB, default)
-    /// and one-sided passband (USB/LSB). Re-applies the current bandwidth.
-    pub fn set_one_sided(&mut self, one_sided: bool) {
-        if self.one_sided == one_sided {
+    /// Selects the sideband. `Upper`/`Lower` rebuild the one-sided channel
+    /// filter and select only that side of the tuning point.
+    pub fn set_sideband(&mut self, sideband: Sideband) {
+        if self.sideband == sideband {
             return;
         }
-        self.one_sided = one_sided;
+        self.sideband = sideband;
         self.apply_bandwidth();
     }
 
+    /// Compatibility wrapper: `true` selects the upper sideband.
+    pub fn set_one_sided(&mut self, one_sided: bool) {
+        self.set_sideband(if one_sided {
+            Sideband::Upper
+        } else {
+            Sideband::None
+        });
+    }
+
+    pub fn sideband(&self) -> Sideband {
+        self.sideband
+    }
+
     pub fn is_one_sided(&self) -> bool {
-        self.one_sided
+        self.sideband != Sideband::None
     }
 
     fn apply_bandwidth(&mut self) {
+        let one_sided = self.sideband != Sideband::None;
         let cutoff_hz = if self.bandwidth <= 0 {
             (self.output_rate as f64 * 0.45).round() as i32
-        } else if self.one_sided {
+        } else if one_sided {
             self.bandwidth
         } else {
             self.bandwidth / 2
@@ -309,7 +341,30 @@ impl IqExtractor {
         } else {
             self.decimate.set_cutoff(cutoff_hz);
         }
-        self.butter.set_cutoff(cutoff_hz as f64);
+
+        if one_sided && self.bandwidth >= 300 {
+            let band = self.bandwidth as f64;
+            // Low-cut guard: the carrier must fall in the stopband, not on the
+            // -6 dB point, or the opposite sideband leaks through the
+            // transition. 150 Hz is the SSB/voice low-cut anyway.
+            let guard = (band * 0.06).clamp(75.0, 200.0);
+            let sign = if self.sideband == Sideband::Upper {
+                1.0
+            } else {
+                -1.0
+            };
+            let low = sign * guard;
+            let high = sign * band;
+            let transition = 2.0 * guard;
+            self.channel = ComplexBandpass::design(self.output_rate as f64, low, high, transition);
+            // The complex band-pass is the channel filter; keep the IIR out of
+            // the path. Leave it configured wide for diagnostics.
+            self.butter
+                .set_cutoff((self.output_rate as f64 * 0.45).max(band * 1.2));
+        } else {
+            self.channel = None;
+            self.butter.set_cutoff(cutoff_hz as f64);
+        }
     }
 
     pub fn bandwidth(&self) -> i32 {
@@ -321,6 +376,9 @@ impl IqExtractor {
         self.nco.reset();
         self.decimate.reset();
         self.butter.reset();
+        if let Some(channel) = self.channel.as_mut() {
+            channel.reset();
+        }
         self.noise_blanker.reset();
         self.dc_blocker.reset();
         self.norm_gain = 1.0;
@@ -367,7 +425,10 @@ impl IqExtractor {
     }
 
     fn update_convert_mode(&mut self) {
-        self.convert_mode = match (self.dc_blocker.is_enabled(), self.noise_blanker.is_enabled()) {
+        self.convert_mode = match (
+            self.dc_blocker.is_enabled(),
+            self.noise_blanker.is_enabled(),
+        ) {
             (true, true) => ConvertMode::DcNoise,
             (true, false) => ConvertMode::Dc,
             (false, true) => ConvertMode::Noise,
@@ -384,12 +445,7 @@ fn convert_only(raw_iq: &[u8], num_samples: usize, out: &mut Vec<Complex32>) {
     }
 }
 
-fn convert_dc(
-    raw_iq: &[u8],
-    num_samples: usize,
-    out: &mut Vec<Complex32>,
-    dc: &mut DcBlocker,
-) {
+fn convert_dc(raw_iq: &[u8], num_samples: usize, out: &mut Vec<Complex32>, dc: &mut DcBlocker) {
     for i in 0..num_samples {
         let i_val = (raw_iq[i * 2] as f32 - 127.5) * INV_U8_SCALE;
         let q_val = (raw_iq[i * 2 + 1] as f32 - 127.5) * INV_U8_SCALE;
@@ -522,7 +578,11 @@ mod tests {
         let raw = tone_iq(5_000.0, 240_000.0, 48_000, 0.5);
         let out = e.process(&raw);
         // ~48000/5 samples in, minus filter group delay.
-        assert!((out.len() as i64 / 2 - 9600).abs() < 50, "{}", out.len() / 2);
+        assert!(
+            (out.len() as i64 / 2 - 9600).abs() < 50,
+            "{}",
+            out.len() / 2
+        );
         assert!(rms_i16(&out[2000..]) > 2000.0, "{}", rms_i16(&out[2000..]));
     }
 
@@ -537,7 +597,11 @@ mod tests {
         .unwrap();
         let raw = vec![200u8; 2_400_000 * 2];
         let out = e.process(&raw);
-        assert!(rms_i16(&out[out.len() - 10_000..]) < 50.0, "{}", rms_i16(&out[out.len() - 10_000..]));
+        assert!(
+            rms_i16(&out[out.len() - 10_000..]) < 50.0,
+            "{}",
+            rms_i16(&out[out.len() - 10_000..])
+        );
     }
 
     #[test]
@@ -592,10 +656,11 @@ mod tests {
     }
 
     #[test]
-    fn one_sided_bandwidth_keeps_the_upper_sideband() {
-        // A 2400 Hz SSB request must pass the whole 0..2400 Hz band, not just
-        // the lower half of a symmetric +-1200 Hz filter.
-        let rms_for = |one_sided: bool, offset: f64| -> f64 {
+    fn one_sided_bandwidth_selects_only_the_requested_sideband() {
+        // USB must pass the 0..2400 Hz band and reject the mirror image below
+        // the carrier; LSB is the mirror. This is the bleed that a symmetric
+        // complex filter plus a real-part detector used to fold into audio.
+        let rms_for = |side: Sideband, offset: f64| -> f64 {
             let mut e = IqExtractor::new(IqExtractorConfig {
                 input_sample_rate: 240_000,
                 output_sample_rate: 24_000,
@@ -603,30 +668,39 @@ mod tests {
                 dc_offset_removal: true,
             })
             .unwrap();
-            e.set_one_sided(one_sided);
+            e.set_sideband(side);
             e.set_bandwidth(2400);
             let raw = tone_iq(offset, 240_000.0, 96_000, 0.5);
             let out = e.process(&raw);
             rms_i16(&out[out.len() - 4000..])
         };
 
-        let dsb_near = rms_for(false, 1000.0);
-        let dsb_far = rms_for(false, 2000.0);
-        let ssb_near = rms_for(true, 1000.0);
-        let ssb_far = rms_for(true, 2000.0);
+        let usb_1k = rms_for(Sideband::Upper, 1000.0);
+        let usb_2k = rms_for(Sideband::Upper, 2000.0);
+        let usb_image_1k = rms_for(Sideband::Upper, -1000.0);
+        let usb_image_2k = rms_for(Sideband::Upper, -2000.0);
+        assert!(
+            usb_2k > usb_1k * 0.7,
+            "USB passband should be flat (1k {usb_1k}, 2k {usb_2k})"
+        );
+        assert!(
+            usb_image_1k < usb_1k * 0.02,
+            "USB must reject -1 kHz (pass {usb_1k}, image {usb_image_1k})"
+        );
+        assert!(
+            usb_image_2k < usb_1k * 0.02,
+            "USB must reject -2 kHz (pass {usb_1k}, image {usb_image_2k})"
+        );
 
-        assert!(dsb_far < dsb_near * 0.1, "DSB filter should cut 2 kHz");
+        let lsb_1k = rms_for(Sideband::Lower, -1000.0);
+        let lsb_image = rms_for(Sideband::Lower, 1000.0);
         assert!(
-            ssb_far > dsb_far * 5.0,
-            "one-sided filter must pass 2 kHz (ssb {ssb_far}, dsb {dsb_far})"
+            lsb_1k > usb_1k * 0.7,
+            "LSB passband should match USB ({lsb_1k} vs {usb_1k})"
         );
         assert!(
-            (ssb_far - ssb_near).abs() < ssb_near * 0.25,
-            "one-sided passband should be flat (1k {ssb_near}, 2k {ssb_far})"
-        );
-        assert!(
-            rms_for(true, -2000.0) > dsb_far * 5.0,
-            "the complex filter is symmetric; both signs survive"
+            lsb_image < lsb_1k * 0.02,
+            "LSB must reject +1 kHz (pass {lsb_1k}, image {lsb_image})"
         );
     }
 
