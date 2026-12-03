@@ -6,12 +6,10 @@
 // worker in public/whisper-worker.js. Audio is 16 kHz mono PCM16.
 
 export interface WhisperModelPin {
-  id: 'tiny' | 'base' | 'small';
+  id: 'tiny' | 'base';
   label: string;
   size: number;
   url: string;
-  /** Shown before the download and while the model is selected. */
-  warning?: string;
 }
 
 // Sizes are checked against the pinned Hugging Face revision; downloadWhisperModel
@@ -20,11 +18,9 @@ export interface WhisperModelPin {
 // The worker runs whisper.cpp on one WebAssembly thread. That caps the engine at
 // a 2 GiB heap (getHeapMax in whisper-stt.js builds the memory at 2 GiB) and the
 // model sits in that heap alongside the decoder state. Measured on one thread,
-// tiny takes ~0.3 s and base ~0.7 s of work per second of audio; small is a few
-// times base, so it is the largest model that can be offered here — larger
-// quantisations cannot keep up with live audio and load too close to the heap
-// limit. (A previously pinned large-v3-turbo is retired; installedModelIds
-// removes its stored copy.)
+// tiny takes ~0.3 s and base ~0.7 s of work per second of audio, so Base is the
+// practical ceiling; Small and above cannot keep up with live audio here.
+// installedModelIds() deletes stored copies of models this list no longer offers.
 export const WHISPER_MODELS: WhisperModelPin[] = [
   {
     id: 'tiny',
@@ -37,13 +33,6 @@ export const WHISPER_MODELS: WhisperModelPin[] = [
     label: 'Base',
     size: 59707625,
     url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin',
-  },
-  {
-    id: 'small',
-    label: 'Small',
-    size: 190085487,
-    url: 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin',
-    warning: 'Heavy: 190 MB and slower than real time on one WebAssembly thread, so finals may fall back to interim text. Best on a desktop CPU.',
   },
 ];
 
@@ -224,7 +213,7 @@ export async function downloadWhisperModel(
   }
 }
 
-export interface WhisperResult {
+interface WhisperResult {
   text: string;
   final: boolean;
 }

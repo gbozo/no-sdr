@@ -1,19 +1,17 @@
 // ============================================================
-// Speech to Text — browser Whisper, under the waterfall
+// Speech to Text — browser engines, under the waterfall
 // ============================================================
-// Ported from ka9q_ubersdr's local Whisper panel (GPL-3.0): a model is
-// downloaded once into IndexedDB, then whisper.cpp in a Web Worker transcribes
-// the receiver's audio (tapped before the volume/mute) into a live transcript.
-//
-// The panel is a workspace pane, mutually exclusive with Signal Analysis and
-// the digital decoder workspace. It owns its worker and audio tap and releases
-// both when it is closed, so nothing runs in the background.
+// Three client-side engines share this panel:
+//   whisper.cpp (WASM)                      — Tiny / Base
+//   Parakeet v3 (OnnxRuntime, int8 on WASM) — 25 European languages
+// A model is downloaded once and cached in the browser: Whisper in IndexedDB,
+// Parakeet in parakeet.js's IndexedDB cache. The engine runs in a worker; the
+// panel owns the audio tap and releases everything when it closes.
 
-import { Component, For, Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
+import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { store } from '../store/index.js';
 import { engine } from '../engine/sdr-engine.js';
 import {
-  WHISPER_MODELS,
   WhisperWorker,
   downloadWhisperModel,
   hasVadModel,
@@ -22,6 +20,13 @@ import {
   readVadBuffer,
   speechModelsSupported,
 } from '../lib/whisper.js';
+import {
+  STT_MODELS,
+  languageName,
+  sttModelSpec,
+} from '../lib/stt-models.js';
+import { ParakeetClient } from '../lib/parakeet.js';
+import { cleanTranscriptText } from '../lib/transcript.js';
 import {
   destroyLanguageDetector,
   detectSpokenLanguage,
@@ -75,8 +80,8 @@ const clock = (at: number) =>
 
 const readModel = (): string => {
   const stored = readKey(MODEL_KEY, 'tiny');
-  // A selection of a model this build no longer offers falls back to Tiny.
-  return WHISPER_MODELS.some(pin => pin.id === stored) ? stored : 'tiny';
+  // A selection this build no longer offers falls back to Tiny.
+  return STT_MODELS.some(spec => spec.id === stored) ? stored : 'tiny';
 };
 
 const SpeechToText: Component = () => {
@@ -91,6 +96,9 @@ const SpeechToText: Component = () => {
   ]);
   const [detectedLang, setDetectedLang] = createSignal<string | null>(null);
   const [detectedSource, setDetectedSource] = createSignal<'whisper' | 'detector' | null>(null);
+  const [parakeetRtf, setParakeetRtf] = createSignal<number | null>(null);
+  const [lagSeconds, setLagSeconds] = createSignal<number | null>(null);
+  const [speakingLineId, setSpeakingLineId] = createSignal<number | null>(null);
   const [listening, setListening] = createSignal(false);
   const [busy, setBusy] = createSignal<string | null>(null);
   const [note, setNote] = createSignal<string | null>(null);
@@ -106,6 +114,7 @@ const SpeechToText: Component = () => {
 
   let transcriptEl: HTMLDivElement | undefined;
   let worker: WhisperWorker | null = null;
+  let parakeet: ParakeetClient | null = null;
   let languagesLoaded = false;
   let loadedModel: string | null = null;
   let tapStop: (() => void) | null = null;
@@ -124,8 +133,50 @@ const SpeechToText: Component = () => {
   // not overwrite a newer answer.
   let detectionSeq = 0;
 
-  const modelPin = () => WHISPER_MODELS.find(m => m.id === model()) ?? WHISPER_MODELS[0];
-  const ready = () => installed().includes(model()) && vadReady();
+  const modelSpec = () => sttModelSpec(model());
+  const ready = () => {
+    const spec = modelSpec();
+    // Parakeet downloads on Start; Whisper needs a completed Download first.
+    return spec.engine === 'whisper' ? installed().includes(spec.id) && vadReady() : true;
+  };
+
+  const setLanguageList = (tags: readonly string[]) => {
+    const list = tags.map(tag => ({ tag, label: languageName(tag) }));
+    if (!list.some(entry => entry.tag === 'en')) list.push({ tag: 'en', label: 'English' });
+    list.sort((a, b) => a.label.localeCompare(b.label, 'en'));
+    setLanguages([{ tag: 'auto', label: 'Auto detect' }, ...list]);
+  };
+
+  // A language saved on another engine may not exist in this one (e.g. Japanese
+  // on Whisper, then Parakeet's 25 European languages). The <select> would then
+  // show Auto detect while state/localStorage still used the old tag, so reset
+  // it to auto and persist that when the current engine does not offer it.
+  const normalizeRecognitionLanguage = () => {
+    const current = lang();
+    if (current === 'auto') return;
+    const offered = languages().some(option => (
+      option.tag !== 'auto' && translatorTag(option.tag) === translatorTag(current)
+    ));
+    if (offered) return;
+    setLang('auto');
+    writeKey(LANG_KEY, 'auto');
+    setDetectedLang(null);
+    setDetectedSource(null);
+  };
+
+  /** Load the language list for the selected engine (Whisper asks its worker). */
+  const applyModelLanguages = async () => {
+    const spec = modelSpec();
+    if (spec.languages === 'whisper') {
+      await ensureWorker();
+      normalizeRecognitionLanguage();
+      return;
+    }
+    setLanguageList(spec.languages);
+    // Force the Whisper list to be fetched again when the user switches back.
+    languagesLoaded = false;
+    normalizeRecognitionLanguage();
+  };
 
   const refreshInstalled = async () => {
     setInstalled(await installedModelIds());
@@ -138,26 +189,7 @@ const SpeechToText: Component = () => {
       loadedModel = null;
     }
     if (!languagesLoaded) {
-      const tags = await worker.languages();
-      const names = (() => {
-        try {
-          return new Intl.DisplayNames(['en'], { type: 'language' });
-        } catch {
-          return null;
-        }
-      })();
-      const list = tags.map((tag) => {
-        let label = tag;
-        try {
-          label = names?.of(tag) ?? tag;
-        } catch {
-          /* unknown tag */
-        }
-        return { tag, label };
-      });
-      if (!list.some(x => x.tag === 'en')) list.push({ tag: 'en', label: 'English' });
-      list.sort((a, b) => a.label.localeCompare(b.label, 'en'));
-      setLanguages([{ tag: 'auto', label: 'Auto detect' }, ...list]);
+      setLanguageList(await worker.languages());
       languagesLoaded = true;
     }
     return worker;
@@ -166,8 +198,14 @@ const SpeechToText: Component = () => {
   const resetWorker = () => {
     worker?.terminate();
     worker = null;
-    languagesLoaded = false;
+    // Keep the language list: recreating the worker does not change it, and
+    // reloading it re-renders the <select> under the user's chosen language.
     loadedModel = null;
+  };
+
+  const resetParakeet = () => {
+    parakeet?.terminate();
+    parakeet = null;
   };
 
   const languageLabel = (tag: string): string => {
@@ -178,6 +216,40 @@ const SpeechToText: Component = () => {
       ));
     return option?.label ?? tag.toUpperCase();
   };
+
+  // The browser's preferred languages, most preferred first, normalised to the
+  // tags the translate list uses.
+  const browserLanguages = ((): string[] => {
+    try {
+      const preferred = navigator.languages?.length ? navigator.languages : [navigator.language];
+      return [...new Set(preferred.map(tag => translatorTag(tag)).filter(Boolean))];
+    } catch {
+      return [];
+    }
+  })();
+
+  // Translate targets: browser languages first (right after "off"), then the
+  // rest of the engine's language list. Browser languages outside the engine's
+  // recognition list are still useful as translation targets.
+  const translateChoices = createMemo(() => {
+    const known = languages().filter(option => option.tag !== 'auto');
+    const byTag = new Map(known.map(option => [translatorTag(option.tag), option]));
+    const browser: { tag: string; label: string }[] = [];
+    const placed = new Set<string>();
+    for (const raw of browserLanguages) {
+      const tag = translatorTag(raw);
+      if (!tag || placed.has(tag)) continue;
+      placed.add(tag);
+      browser.push(byTag.get(tag) ?? { tag, label: languageName(tag) });
+    }
+    const rest = known.filter(option => !placed.has(translatorTag(option.tag)));
+    // Keep a persisted target visible if neither list has it.
+    const current = translateTo();
+    if (current && ![...browser, ...rest].some(option => translatorTag(option.tag) === translatorTag(current))) {
+      rest.unshift({ tag: current, label: languageName(current) });
+    }
+    return { browser, rest };
+  });
 
   // Whisper's own vote for an "auto" session. This is what the worker is
   // actually told to decode, so it beats a guess made from the transcript, and
@@ -208,13 +280,32 @@ const SpeechToText: Component = () => {
     ));
   };
 
-  const speak = (text: string, language?: string) => {
+  // Text lag: live audio the transcript has not caught up with yet.
+  const lagLabel = (seconds: number): string => {
+    if (seconds < 10) return `${seconds.toFixed(1)}s`;
+    const total = Math.round(seconds);
+    if (total < 60) return `${total}s`;
+    return `${Math.floor(total / 60)}m${String(total % 60).padStart(2, '0')}s`;
+  };
+  const lagTone = (seconds: number): string => (
+    seconds < 1 ? 'text-green border-green/30'
+      : seconds < 5 ? 'text-amber border-amber/30'
+        : 'text-[var(--color-status-error)] border-[var(--color-status-error)]/30'
+  );
+
+  const speak = (text: string, language?: string, lineId?: number) => {
     if (!speakAloud() || !('speechSynthesis' in window)) return;
     try {
       const utterance = new SpeechSynthesisUtterance(text);
       const raw = language ?? lang();
       const tag = translatorTag(raw === 'auto' ? (detectedLang() ?? '') : raw);
       if (tag) utterance.lang = tag;
+      if (lineId !== undefined) {
+        // Mark the transcript row while this line is actually being read.
+        utterance.onstart = () => setSpeakingLineId(lineId);
+        utterance.onend = () => setSpeakingLineId(current => (current === lineId ? null : current));
+        utterance.onerror = () => setSpeakingLineId(current => (current === lineId ? null : current));
+      }
       window.speechSynthesis.speak(utterance);
     } catch {
       /* no voices */
@@ -288,7 +379,7 @@ const SpeechToText: Component = () => {
         const startEpoch = translationEpoch;
         const opened = await ensureTranslator(pair);
         if (!opened) {
-          if (startEpoch === translationEpoch) speak(text);
+          if (startEpoch === translationEpoch) speak(text, undefined, lineId);
           return;
         }
         const epoch = translationEpoch;
@@ -296,16 +387,16 @@ const SpeechToText: Component = () => {
           const out = (await opened.translate(text)).trim();
           if (epoch !== translationEpoch) return;
           if (!out) {
-            speak(text);
+            speak(text, undefined, lineId);
             return;
           }
           setLines(prev => prev.map(line => (line.id === lineId ? { ...line, translated: out } : line)));
           setTranslateNote(null);
-          speak(out, translatorTag(translateTo()) || lang());
+          speak(out, translatorTag(translateTo()) || lang(), lineId);
         } catch (error) {
           if (epoch !== translationEpoch) return;
           setTranslateNote(translationErrorReason(error));
-          speak(text);
+          speak(text, undefined, lineId);
         }
       })
       .catch(() => {
@@ -314,7 +405,7 @@ const SpeechToText: Component = () => {
   };
 
   const addLine = (text: string) => {
-    const clean = text.replace(/\s+/g, ' ').trim();
+    const clean = cleanTranscriptText(text);
     if (!clean) return;
     const previous = lines();
     if (previous.length && previous[previous.length - 1].text === clean) return;
@@ -348,18 +439,18 @@ const SpeechToText: Component = () => {
         const source = detectedLang() ?? '';
         const pair = translationPair(source, translateTo());
         if (pair && translationAvailable) queueTranslation(id, clean, pair);
-        else speak(clean, source);
+        else speak(clean, source, id);
       });
       return;
     }
 
     const pair = translationPair(lang(), translateTo());
     if (pair && translationAvailable) queueTranslation(id, clean, pair);
-    else speak(clean);
+    else speak(clean, undefined, id);
   };
 
   const handleResult = (result: { text: string; final: boolean }) => {
-    const text = result.text.replace(/\s+/g, ' ').trim();
+    const text = cleanTranscriptText(result.text);
     if (!text) {
       if (result.final && live()) {
         addLine(live());
@@ -379,6 +470,8 @@ const SpeechToText: Component = () => {
     running = false;
     tapStop?.();
     tapStop = null;
+    setLagSeconds(null);
+    parakeet?.stop();
     worker?.stop();
     destroyTranslator();
     destroyLanguageDetector();
@@ -404,6 +497,22 @@ const SpeechToText: Component = () => {
   };
 
   const handleSamples = (samples: Float32Array, sampleRate: number) => {
+    if (modelSpec().engine === 'parakeet') {
+      if (!running || !parakeet) return;
+      const ratio = sampleRate / RATE;
+      const outLen = Math.floor(samples.length / ratio);
+      if (outLen < 1) return;
+      const pcm = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const from = Math.floor(i * ratio);
+        const to = Math.min(samples.length, Math.floor((i + 1) * ratio));
+        let sum = 0;
+        for (let j = from; j < to; j++) sum += samples[j];
+        pcm[i] = sum / Math.max(1, to - from);
+      }
+      parakeet.push(pcm);
+      return;
+    }
     if (!running || !worker) return;
     const ratio = sampleRate / RATE;
     const outLen = Math.floor(samples.length / ratio);
@@ -429,6 +538,7 @@ const SpeechToText: Component = () => {
       setError('This browser cannot run the speech model (WebAssembly, Workers and IndexedDB are required).');
       return;
     }
+    const spec = modelSpec();
     if (!ready()) {
       setError('Download a speech model first.');
       return;
@@ -463,6 +573,55 @@ const SpeechToText: Component = () => {
     try {
       if (!engine.isAudioInitialized) await engine.initAudio();
       await engine.resumeAudio();
+
+      if (spec.engine === 'parakeet') {
+        parakeet ??= new ParakeetClient();
+        parakeet.use({
+          onStatus: message => setBusy(message),
+          onProgress: progress => setProgress({ received: progress.received, total: progress.total }),
+          onResult: result => {
+            if (result.rtf) setParakeetRtf(result.rtf);
+            handleResult(result);
+          },
+          onLag: seconds => setLagSeconds(seconds),
+          onError: (event) => {
+            if (event.fatal) {
+              setError(event.message);
+              resetParakeet();
+              stopInternal(true);
+            } else {
+              setNote(event.message);
+            }
+          },
+          onEnd: () => {
+            if (running) {
+              stopInternal(true);
+              setNote('Speech recognition stopped.');
+            }
+          },
+        });
+        setLagSeconds(null);
+        if (!parakeet.isLoaded()) {
+          setBusy('Loading Parakeet v3…');
+          setProgress({ received: 0, total: 0 });
+          setParakeetRtf(null);
+          await parakeet.load();
+          setProgress(null);
+        }
+        setBusy('Starting…');
+        running = true;
+        parakeet.start(lang());
+        tapStop = engine.createAudioPcmTap(handleSamples);
+        if (!tapStop) {
+          parakeet.stop();
+          running = false;
+          throw new Error('Audio is not ready. Enable the receiver audio first.');
+        }
+        setListening(true);
+        setBusy(null);
+        return;
+      }
+
       const w = await ensureWorker();
       if (loadedModel !== model()) {
         setBusy('Loading speech model…');
@@ -516,10 +675,19 @@ const SpeechToText: Component = () => {
     }
   };
 
-  const stop = () => stopInternal(true);
+  const stop = () => {
+    stopInternal(true);
+    // Release the engine: the next Start reloads the model from browser
+    // storage. This frees the WASM heap, the ORT sessions and any GPU buffers
+    // that a stopped-but-loaded worker would otherwise keep for the whole tab.
+    resetWorker();
+    resetParakeet();
+    setParakeetRtf(null);
+    setLagSeconds(null);
+  };
 
   const download = async () => {
-    if (downloadController) return;
+    if (modelSpec().engine !== 'whisper' || downloadController) return;
     const controller = new AbortController();
     downloadController = controller;
     setError(null);
@@ -538,12 +706,32 @@ const SpeechToText: Component = () => {
     }
   };
 
-  const cancelDownload = () => downloadController?.abort();
+  const cancelDownload = () => {
+    downloadController?.abort();
+    if (modelSpec().engine === 'parakeet') {
+      resetParakeet();
+      running = false;
+      setListening(false);
+      setBusy(null);
+      setProgress(null);
+      setNote('Download cancelled.');
+    }
+  };
 
   const changeModel = (id: string) => {
+    if (id === model()) return;
+    if (listening()) stopInternal(true);
+    resetWorker();
+    resetParakeet();
+    setParakeetRtf(null);
+    setLagSeconds(null);
     setModel(id);
     writeKey(MODEL_KEY, id);
-    if (listening()) stopInternal(true);
+    setError(null);
+    setNote(null);
+    setDetectedLang(null);
+    setDetectedSource(null);
+    void applyModelLanguages();
   };
 
   const changeLanguage = (tag: string) => {
@@ -554,7 +742,7 @@ const SpeechToText: Component = () => {
     destroyLanguageDetector();
     destroyTranslator();
     setTranslateNote(null);
-    if (listening()) {
+    if (listening() && modelSpec().engine === 'whisper') {
       stopInternal(true);
       void start();
     }
@@ -565,7 +753,7 @@ const SpeechToText: Component = () => {
     writeKey(TRANSLATE_KEY, tag);
     destroyTranslator();
     setTranslateNote(null);
-    if (listening()) {
+    if (listening() && modelSpec().engine === 'whisper') {
       stopInternal(true);
       void start();
     }
@@ -615,7 +803,13 @@ const SpeechToText: Component = () => {
       setLive('');
       setDetectedLang(null);
       setDetectedSource(null);
+      setLagSeconds(null);
+      setSpeakingLineId(null);
+      if ('speechSynthesis' in window) {
+        try { window.speechSynthesis.cancel(); } catch { /* no voices */ }
+      }
       worker?.reset();
+      parakeet?.reset();
     }, RETUNE_SETTLE_MS);
   });
 
@@ -628,7 +822,7 @@ const SpeechToText: Component = () => {
       }
       setBusy('Loading speech engine…');
       try {
-        await ensureWorker();
+        await applyModelLanguages();
       } catch (e) {
         worker?.terminate();
         worker = null;
@@ -646,6 +840,9 @@ const SpeechToText: Component = () => {
     tapStop = null;
     worker?.stop();
     worker?.terminate();
+    parakeet?.stop();
+    parakeet?.terminate();
+    parakeet = null;
     destroyTranslator();
     destroyLanguageDetector();
     downloadController?.abort();
@@ -685,6 +882,14 @@ const SpeechToText: Component = () => {
         <span class="text-[8px] font-mono text-text-dim">
           {error() ? 'error' : listening() ? 'listening' : busy() ? busyLabel() : 'idle'}
         </span>
+        <Show when={lagSeconds() !== null}>
+          <span
+            class={`text-[8px] font-mono uppercase tracking-wider px-1 border rounded ${lagTone(lagSeconds()!)}`}
+            title="Estimated live audio the transcript has not caught up with"
+          >
+            lag {lagLabel(lagSeconds()!)}
+          </span>
+        </Show>
         <button
           class="ml-auto w-5 h-5 flex items-center justify-center rounded-sm
                  text-text-muted hover:text-text-primary hover:bg-sdr-hover transition-colors"
@@ -706,7 +911,7 @@ const SpeechToText: Component = () => {
             onChange={(e) => changeModel(e.currentTarget.value)}
             title="Speech model"
           >
-            <For each={WHISPER_MODELS}>
+            <For each={STT_MODELS}>
               {(m) => (
                 <option value={m.id}>
                   {m.label} · {Math.round(m.size / 1e6)} MB
@@ -715,31 +920,55 @@ const SpeechToText: Component = () => {
             </For>
           </select>
 
-          <Show when={modelPin().warning}>
+          <Show when={parakeetRtf() !== null}>
             <span
-              class="text-[7px] font-mono uppercase tracking-wider text-amber border border-amber/30 rounded px-1"
-              title={modelPin().warning}
+              class="text-[7px] font-mono uppercase tracking-wider text-text-dim border border-border rounded px-1"
+              title="Decode real-time factor for the last utterance (lower is faster)"
             >
-              heavy
+              RTF {parakeetRtf()!.toFixed(2)}
             </span>
           </Show>
 
-          <Show
-            when={!ready()}
-            fallback={<span class="text-[8px] font-mono text-green">Model ready</span>}
-          >
+          <Show when={modelSpec().engine === 'whisper'}>
+            <Show
+              when={!ready()}
+              fallback={<span class="text-[8px] font-mono text-green">Model ready</span>}
+            >
+              <Show
+                when={progress()}
+                fallback={
+                  <button
+                    class="h-6 px-1.5 rounded-sm border border-border text-[8px] font-mono uppercase tracking-wider
+                           text-text-dim hover:text-text-secondary transition-colors"
+                    onClick={() => { void download(); }}
+                    title="Download this model once; it is kept in this browser"
+                  >
+                    Download
+                  </button>
+                }
+              >
+                {(p) => (
+                  <span class="flex items-center gap-1">
+                    <span class="text-[8px] font-mono text-[var(--sdr-accent)]">
+                      {p().total ? `${Math.round((p().received / p().total) * 100)}%` : '…'}
+                    </span>
+                    <button
+                      class="h-5 px-1 rounded-sm border border-border text-[8px] font-mono text-text-dim hover:text-text-secondary"
+                      onClick={cancelDownload}
+                      title="Cancel the download"
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                )}
+              </Show>
+            </Show>
+          </Show>
+
+          <Show when={modelSpec().engine === 'parakeet'}>
             <Show
               when={progress()}
-              fallback={
-                <button
-                  class="h-6 px-1.5 rounded-sm border border-border text-[8px] font-mono uppercase tracking-wider
-                         text-text-dim hover:text-text-secondary transition-colors"
-                  onClick={() => { void download(); }}
-                  title="Download this model once; it is kept in this browser"
-                >
-                  Download
-                </button>
-              }
+              fallback={<span class="text-[8px] font-mono text-text-dim">Downloads on first Start</span>}
             >
               {(p) => (
                 <span class="flex items-center gap-1">
@@ -765,10 +994,14 @@ const SpeechToText: Component = () => {
             value={lang()}
             disabled={!!busy() || !languages().length}
             onChange={(e) => changeLanguage(e.currentTarget.value)}
-            title="Recognition language — Auto detect uses Whisper language identification"
+            title={modelSpec().engine === 'whisper'
+              ? 'Recognition language — Auto detect uses Whisper language identification'
+              : 'Recognition language — Parakeet detects the language; this sets the translation and speech source'}
           >
             <For each={languages()}>
-              {(option) => <option value={option.tag}>{option.label}</option>}
+              {(option) => (
+                <option value={option.tag} selected={option.tag === lang()}>{option.label}</option>
+              )}
             </For>
           </select>
 
@@ -779,7 +1012,9 @@ const SpeechToText: Component = () => {
                 ? 'Whisper settled on this language for the audio it is transcribing'
                 : detectedSource() === 'detector'
                   ? "Guessed by the browser's language detector from settled text"
-                  : 'Whisper detects the spoken language'}
+                  : modelSpec().engine === 'parakeet'
+                    ? 'Parakeet detects the spoken language; this is only a source for translation and speech'
+                    : 'Whisper detects the spoken language'}
             >
               {detectedLang()
                 ? languageLabel(detectedLang()!)
@@ -798,10 +1033,23 @@ const SpeechToText: Component = () => {
               ? 'Translate settled lines to this language on this device'
               : 'On-device translation requires a browser with the Translator API'}
           >
-            <option value="">Translate: off</option>
-            <For each={languages().filter(option => option.tag !== 'auto')}>
-              {(option) => <option value={option.tag}>{option.label}</option>}
-            </For>
+            <option value="" selected={translateTo() === ''}>Translate: off</option>
+            <Show when={translateChoices().browser.length > 0}>
+              <optgroup label="Browser">
+                <For each={translateChoices().browser}>
+                  {(option) => (
+                    <option value={option.tag} selected={option.tag === translateTo()}>{option.label}</option>
+                  )}
+                </For>
+              </optgroup>
+            </Show>
+            <optgroup label="All languages">
+              <For each={translateChoices().rest}>
+                {(option) => (
+                  <option value={option.tag} selected={option.tag === translateTo()}>{option.label}</option>
+                )}
+              </For>
+            </optgroup>
           </select>
 
           <button
@@ -812,15 +1060,11 @@ const SpeechToText: Component = () => {
               disabled:opacity-40`}
             disabled={!listening() && (!ready() || !!busy())}
             onClick={() => { if (listening()) stop(); else void start(); }}
-            title={listening() ? 'Stop transcribing' : 'Start transcribing the receiver audio'}
+            title={listening() ? 'Stop transcribing and release the model' : 'Start transcribing the receiver audio'}
           >
             {listening() ? 'Stop' : busy() ? '…' : 'Start'}
           </button>
         </div>
-
-        <Show when={modelPin().warning}>
-          <div class="text-[8px] font-mono text-amber/90 leading-snug">{modelPin().warning}</div>
-        </Show>
 
         {progress() && (
           <div class="h-1 rounded-full bg-sdr-base border border-border/40 overflow-hidden">
@@ -851,6 +1095,10 @@ const SpeechToText: Component = () => {
               const next = !speakAloud();
               setSpeakAloud(next);
               writeKey(SPOKEN_KEY, next ? '1' : '0');
+              if (!next && 'speechSynthesis' in window) {
+                try { window.speechSynthesis.cancel(); } catch { /* no voices */ }
+                setSpeakingLineId(null);
+              }
             }}
             title="Read settled lines aloud with the browser's speech synthesiser"
           >
@@ -859,7 +1107,15 @@ const SpeechToText: Component = () => {
           <button
             class="px-1.5 h-5 rounded-sm border border-border text-[8px] font-mono uppercase tracking-wider
                    text-text-dim hover:text-text-secondary transition-colors"
-            onClick={() => { translationEpoch += 1; setLines([]); setLive(''); }}
+            onClick={() => {
+              translationEpoch += 1;
+              setLines([]);
+              setLive('');
+              setSpeakingLineId(null);
+              if ('speechSynthesis' in window) {
+                try { window.speechSynthesis.cancel(); } catch { /* no voices */ }
+              }
+            }}
             title="Clear the transcript"
           >
             Clear
@@ -922,7 +1178,14 @@ const SpeechToText: Component = () => {
 
         <For each={lines()}>
           {(line) => (
-            <div class="flex gap-2 py-0.5">
+            <div
+              class={`flex gap-2 py-0.5 border-l-2 pl-1.5 transition-colors ${
+                line.id === speakingLineId()
+                  ? 'border-[var(--sdr-accent)] bg-[var(--sdr-accent)]/10'
+                  : 'border-transparent'
+              }`}
+              title={line.id === speakingLineId() ? 'Being read aloud' : undefined}
+            >
               <Show when={timestamps()}>
                 <span class="shrink-0 text-[9px] text-text-dim tabular-nums">{clock(line.at)}</span>
               </Show>

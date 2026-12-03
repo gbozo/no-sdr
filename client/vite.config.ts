@@ -13,6 +13,10 @@ export default defineConfig({
       // Inline workbox config — generates sw.js at build time
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm,woff2}'],
+        // onnxruntime-web's wasm is 25 MB and is fetched lazily (parakeet.js
+        // points ORT at its CDN by default); precaching it would blow the
+        // service-worker budget and download it for users who never use STT.
+        globIgnores: ['**/ort-wasm-*.wasm'],
         navigateFallbackDenylist: [/^\/api/, /^\/ws/],
         disableDevLogs: true,
         // Take over immediately on update — don't wait for all tabs to close.
@@ -72,6 +76,11 @@ export default defineConfig({
       '~': path.resolve(__dirname, 'src'),
     },
   },
+  // Speech-to-Text's Parakeet worker dynamically imports onnxruntime-web, which
+  // needs ES output; the worker is created with { type: 'module' }.
+  worker: {
+    format: 'es',
+  },
   server: {
     port: 3001,
     proxy: {
@@ -92,6 +101,10 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (id.includes('node_modules')) {
+            // Parakeet's ORT runtime is only fetched when that model is picked;
+            // keeping it out of the eager vendor chunk avoids shipping ~20 MB
+            // of ONNX Runtime to users who never open Speech to Text.
+            if (id.includes('onnxruntime') || id.includes('parakeet.js')) return undefined;
             if (id.includes('solid-js') || id.includes('@solidjs')) return 'solid';
             if (id.includes('opus-decoder') || id.includes('fflate')) return 'codecs';
             return 'vendor';
