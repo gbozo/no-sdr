@@ -317,11 +317,3 @@ See [WORK.md](./WORK.md) for the current task backlog and
 [rustport.md](./rustport.md) for the Rust port status, verified hardware
 results, release packaging and compatibility notes.
 
-## graphify
-
-Knowledge graph at `graphify-out/`.
-
-- Read `graphify-out/GRAPH_REPORT.md` before answering architecture questions
-- Use `graphify query "<question>"` / `graphify path "<A>" "<B>"` for cross-module tracing
-- After modifying code, run `graphify update .` (AST-only, no API cost)
-- God nodes: SdrEngine (client), DongleManager (`serverrs`)

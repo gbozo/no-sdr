@@ -2,7 +2,6 @@
 
 **Project:** no-sdr  
 **Date:** April 2026  
-**Source:** graphify knowledge graph analysis (869 nodes, 1221 edges, 41 communities)
 
 ---
 
@@ -107,16 +106,3 @@
 | OpusAudioPipeline | ~2-3ms | # opus clients | Candidate for worker_threads |
 | deflateRaw | ~1ms | 1× (shared) | Already async (libuv pool) |
 
-## Community Structure (from graphify)
-
-| Community | Members | Cohesion | Description |
-|-----------|---------|----------|-------------|
-| Client Demodulators | 93 | 0.04 | AM/FM/SSB/SAM/C-QUAM demod classes |
-| Server Core | 89 | 0.03 | Config, dongle-manager, fft-processor, index |
-| SDR Engine | 89 | 0.04 | Client orchestration + state management |
-| UI Components | 68 | 0.03 | App shell, admin modal, controls |
-| Binary Protocol | 45 | 0.09 | pack/unpack functions, codec types |
-| Hardware Docs | 44 | 0.06 | Integration roadmap + benchmark docs |
-| Dongle Manager Ops | 43 | 0.07 | DongleManager methods (TCP connect, profiles) |
-| Server RDS | 42 | 0.07 | Server-side RDS decoder (opus path) |
-| Client RDS | 42 | 0.07 | Client-side RDS decoder (IQ path) |
