@@ -1658,6 +1658,9 @@ class CwDemodulator implements Demodulator {
   readonly stereoCapable = false;
 
   private lpFilter: FirFilter;
+  private ifI: FirFilter;
+  private ifQ: FirFilter;
+  private bandwidth = 1500;
   private agc: Agc;
   private dcBlocker: DcBlocker;
   private inputSampleRate: number;
@@ -1674,6 +1677,10 @@ class CwDemodulator implements Demodulator {
 
     // Default CW audio passband: 1500 Hz (BFO is 700 Hz, so this lets the tone through)
     this.lpFilter = new FirFilter(127, 1500 / this.inputSampleRate);
+    // IF selectivity matching the server: 0.6 * bandwidth, two real FIRs on
+    // I/Q, linear phase and a Blackman-Harris stopband.
+    this.ifI = new FirFilter(383, 900 / this.inputSampleRate);
+    this.ifQ = new FirFilter(383, 900 / this.inputSampleRate);
     this.agc = new Agc(0.3, 0.01, 0.0005, 300);
     this.dcBlocker = new DcBlocker();
   }
@@ -1684,8 +1691,9 @@ class CwDemodulator implements Demodulator {
     const output = new Float32Array(n);
 
     for (let k = 0; k < n; k++) {
-      const i = iSamples[k];
-      const q = qSamples[k];
+      // IF selectivity before the BFO, same as the server chain.
+      const i = this.ifI.process(iSamples[k]);
+      const q = this.ifQ.process(qSamples[k]);
 
       // Mix with BFO
       const cos = Math.cos(this.bfoPhase);
@@ -1711,6 +1719,8 @@ class CwDemodulator implements Demodulator {
 
   reset(): void {
     this.lpFilter.reset();
+    this.ifI.reset();
+    this.ifQ.reset();
     this.agc.reset();
     this.dcBlocker.reset();
     this.bfoPhase = 0;
@@ -1719,11 +1729,22 @@ class CwDemodulator implements Demodulator {
   setInputSampleRate(rate: number): void {
     this.inputSampleRate = rate;
     this.bfoPhaseDelta = (2 * Math.PI * this.bfoFreq) / this.inputSampleRate;
-    this.lpFilter.design(500 / this.inputSampleRate);
+    this.ifI.design((0.6 * this.bandwidth) / this.inputSampleRate);
+    this.ifQ.design((0.6 * this.bandwidth) / this.inputSampleRate);
+    // Keep the audio passband around the BFO. At the 1500 Hz default this is
+    // 1825 Hz; a filter at the BFO alone would cut the beat.
+    this.lpFilter.design((this.bfoFreq + 1125) / this.inputSampleRate);
   }
 
   setBandwidth(hz: number): void {
-    this.lpFilter.design(Math.max(50, hz) / this.inputSampleRate);
+    this.bandwidth = Math.max(50, hz);
+    // The audio band is centred on the BFO, not at DC. Using `hz` directly cut
+    // the 700 Hz beat whenever the operator selected a narrow (300-500 Hz)
+    // CW filter.
+    const cutoff = this.bfoFreq + 0.75 * this.bandwidth;
+    this.lpFilter.design(Math.min(cutoff, this.inputSampleRate * 0.45) / this.inputSampleRate);
+    this.ifI.design((0.6 * this.bandwidth) / this.inputSampleRate);
+    this.ifQ.design((0.6 * this.bandwidth) / this.inputSampleRate);
   }
 }
 
