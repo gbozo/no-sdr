@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use anyhow::Result;
 use num_complex::Complex32;
 
+use super::agc::Agc;
 use super::fm::SimpleFir;
 use super::if_filter::{IfFilter, CW_IF_TAPS};
 use super::Demodulator;
@@ -19,6 +20,11 @@ pub struct CwDemod {
     audio_lpf: Option<SimpleFir>,
     audio_lpf_buf: Vec<f32>,
     if_filter: IfFilter,
+    /// Audio AGC. CW has no carrier to reference, so the envelope is the
+    /// rectified, smoothed audio after the IF/audio filters.
+    agc: Agc,
+    agc_env: f32,
+    agc_env_alpha: f32,
     pending_cutoff: Option<f64>,
 }
 
@@ -34,6 +40,9 @@ impl CwDemod {
             audio_lpf: None,
             audio_lpf_buf: Vec::new(),
             if_filter: IfFilter::new(CW_IF_TAPS),
+            agc: Agc::new(12_000.0, 0.01, 0.5, 0.2, 0.001, 0.3, 100.0),
+            agc_env: 0.0,
+            agc_env_alpha: 0.0,
             pending_cutoff: None,
         }
     }
@@ -56,6 +65,13 @@ impl Demodulator for CwDemod {
         self.sample_rate = sample_rate;
         self.phase_inc = 2.0 * PI * self.bfo_hz / self.sample_rate;
         self.phase = 0.0;
+
+        self.agc.reset();
+        self.agc.set_sample_rate(sample_rate, 0.01, 0.5, 0.2);
+        self.agc_env = 0.0;
+        // 5 ms envelope smoother so the audio's own 700 Hz beat does not
+        // modulate the gain.
+        self.agc_env_alpha = (1.0 - (-1.0 / (sample_rate * 0.005)).exp()) as f32;
 
         // Default 1500 Hz audio LPF (wide enough to pass the 700 Hz BFO tone).
         let norm = 1500.0 / self.sample_rate;
@@ -102,6 +118,17 @@ impl Demodulator for CwDemod {
             self.audio_lpf_buf = filtered;
         }
 
+        // Audio AGC after the filters: the envelope is the smoothed rectified
+        // audio, and the gate/hang keep the gain from ramping on key-up.
+        let alpha = self.agc_env_alpha;
+        let mut env = self.agc_env;
+        for sample in out.iter_mut() {
+            env += alpha * (sample.abs() - env);
+            let gain = self.agc.process(env);
+            *sample *= gain;
+        }
+        self.agc_env = env;
+
         out
     }
 
@@ -111,6 +138,8 @@ impl Demodulator for CwDemod {
             lpf.reset();
         }
         self.if_filter.reset();
+        self.agc.reset();
+        self.agc_env = 0.0;
     }
 
     fn set_bandwidth(&mut self, hz: f64) {

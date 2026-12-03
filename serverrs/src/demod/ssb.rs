@@ -1,10 +1,9 @@
-//! SSB demodulator: real-part extraction + DC block + AGC + audio LPF.
-//!
-//! Ported from the original Go backend.
+//! SSB demodulator: real-part extraction + DC block + audio LPF + AGC.
 
 use anyhow::Result;
 use num_complex::Complex32;
 
+use super::agc::Agc;
 use super::fm::SimpleFir;
 use super::Demodulator;
 
@@ -31,12 +30,11 @@ pub struct SsbDemod {
     dc_prev: f32,
     dc_prev_out: f32,
 
-    // AGC — slower attack than AM for SSB
-    agc_gain: f32,
-    agc_target: f32,
-    agc_attack: f32,
-    agc_decay: f32,
-    agc_max: f32,
+    // Audio AGC. SSB has no carrier, so the envelope is the smoothed
+    // rectified audio after the LPF, with hang and a noise gate.
+    agc: Agc,
+    agc_env: f32,
+    agc_env_alpha: f32,
 
     audio_lpf: Option<SimpleFir>,
     audio_lpf_enabled: bool,
@@ -51,11 +49,9 @@ impl SsbDemod {
             sample_rate: 0.0,
             dc_prev: 0.0,
             dc_prev_out: 0.0,
-            agc_gain: 1.0,
-            agc_target: 0.3,
-            agc_attack: 0.005, // slower attack for SSB speech naturalness
-            agc_decay: 0.0001,
-            agc_max: 200.0,
+            agc: Agc::new(48_000.0, 0.01, 0.5, 0.2, 0.001, 0.3, 100.0),
+            agc_env: 0.0,
+            agc_env_alpha: 0.0,
             audio_lpf: None,
             audio_lpf_enabled: false,
             audio_lpf_buf: Vec::new(),
@@ -84,7 +80,10 @@ impl Demodulator for SsbDemod {
         self.sample_rate = sample_rate;
         self.dc_prev = 0.0;
         self.dc_prev_out = 0.0;
-        self.agc_gain = 1.0;
+        self.agc.reset();
+        self.agc.set_sample_rate(sample_rate, 0.01, 0.5, 0.2);
+        self.agc_env = 0.0;
+        self.agc_env_alpha = (1.0 - (-1.0 / (sample_rate * 0.005)).exp()) as f32;
         if let Some(cutoff) = self.pending_cutoff.take() {
             self.apply_bandwidth(cutoff);
         }
@@ -95,11 +94,6 @@ impl Demodulator for SsbDemod {
         let n = input.len();
         let mut out = vec![0.0f32; n];
 
-        let target = self.agc_target;
-        let attack = self.agc_attack;
-        let decay = self.agc_decay;
-        let max_gain = self.agc_max;
-        let mut gain = self.agc_gain;
         let mut dc_prev = self.dc_prev;
         let mut dc_prev_out = self.dc_prev_out;
 
@@ -110,23 +104,9 @@ impl Demodulator for SsbDemod {
             let dc_out = x - dc_prev + 0.995 * dc_prev_out;
             dc_prev = x;
             dc_prev_out = dc_out;
-
-            // AGC
-            let abs_val = (dc_out * gain).abs();
-            if abs_val > target {
-                gain *= 1.0 - attack;
-            } else {
-                gain *= 1.0 + decay;
-            }
-            if gain > max_gain {
-                gain = max_gain;
-            } else if gain < 0.001 {
-                gain = 0.001;
-            }
-            out[i] = dc_out * gain;
+            out[i] = dc_out;
         }
 
-        self.agc_gain = gain;
         self.dc_prev = dc_prev;
         self.dc_prev_out = dc_prev_out;
 
@@ -141,13 +121,24 @@ impl Demodulator for SsbDemod {
             }
         }
 
+        // Audio AGC after the filter, same envelope/hang/gate model as CW.
+        let alpha = self.agc_env_alpha;
+        let mut env = self.agc_env;
+        for sample in out.iter_mut() {
+            env += alpha * (sample.abs() - env);
+            let gain = self.agc.process(env);
+            *sample *= gain;
+        }
+        self.agc_env = env;
+
         out
     }
 
     fn reset(&mut self) {
         self.dc_prev = 0.0;
         self.dc_prev_out = 0.0;
-        self.agc_gain = 1.0;
+        self.agc.reset();
+        self.agc_env = 0.0;
         if let Some(lpf) = self.audio_lpf.as_mut() {
             lpf.reset();
         }

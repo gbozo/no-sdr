@@ -22,10 +22,13 @@ pub struct AmDemod {
     // C-QUAM/SAM/CW so every narrow mode gets the same stopband.
     if_filter: IfFilter,
 
-    // Audio LPF (post-AGC, bandwidth-limiting).
+    // Audio LPF (bandwidth-limiting); the AGC gain is applied after it.
     audio_lpf: Option<SimpleFir>,
     audio_lpf_enabled: bool,
     audio_lpf_buf: Vec<f32>,
+    /// Per-sample AGC gain, applied after the audio LPF so the ordering
+    /// matches SAM/C-QUAM/CW/SSB.
+    gain_buf: Vec<f32>,
     /// Cutoff hint applied when `init` runs (Go stores it in the pre-init path
     /// only indirectly; kept for parity with the Node version).
     pending_cutoff: Option<f64>,
@@ -56,6 +59,7 @@ impl AmDemod {
             audio_lpf: None,
             audio_lpf_enabled: false,
             audio_lpf_buf: Vec::new(),
+            gain_buf: Vec::new(),
             pending_cutoff: None,
         }
     }
@@ -92,6 +96,8 @@ impl Demodulator for AmDemod {
 
         let mut dc_prev = self.dc_prev;
         let mut dc_prev_out = self.dc_prev_out;
+        self.gain_buf.clear();
+        self.gain_buf.resize(n, 0.0);
 
         for i in 0..n {
             let re = filtered[i].re;
@@ -100,14 +106,14 @@ impl Demodulator for AmDemod {
             // with a slow attack, so it tracks the carrier rather than the
             // audio and does not compress the modulation.
             let env = (re * re + im * im).sqrt();
-            let gain = self.agc.process(env);
+            self.gain_buf[i] = self.agc.process(env);
 
             // DC block
             let dc_out = env - dc_prev + 0.995 * dc_prev_out;
             dc_prev = env;
             dc_prev_out = dc_out;
 
-            out[i] = dc_out * gain;
+            out[i] = dc_out;
         }
 
         self.dc_prev = dc_prev;
@@ -122,6 +128,13 @@ impl Demodulator for AmDemod {
                 std::mem::swap(&mut out, &mut filtered);
                 self.audio_lpf_buf = filtered;
             }
+        }
+
+        // Apply the AGC after the bandwidth-limiting LPF, matching the other
+        // demodulators. The gain varies slowly, so this is equivalent to the
+        // old pre-filter placement but keeps the chain consistent.
+        for (sample, gain) in out.iter_mut().zip(self.gain_buf.iter()) {
+            *sample *= *gain;
         }
 
         out
