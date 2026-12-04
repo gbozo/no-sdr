@@ -1,6 +1,6 @@
 {
   "name": "@node-sdr/client",
-  "version": "2.37.0",
+  "version": "2.38.0",
   "private": true,
   "type": "module",
   "scripts": {
