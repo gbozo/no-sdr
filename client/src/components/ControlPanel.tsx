@@ -1401,6 +1401,21 @@ export const NoiseReduction: Component = () => {
               </div>
             </div>
           </Show>
+          <div class="flex justify-between items-center mt-2">
+            <label class="text-[10px] font-mono text-text-dim uppercase tracking-wider">
+              Server AGC
+            </label>
+            <button
+              class={`mil-btn ${store.serverAgcEnabled() ? 'active' : ''}`}
+              onClick={() => engine.setServerAgcEnabled(!store.serverAgcEnabled())}
+              title="Server-side AGC for the Opus/server-demod path (per client)"
+            >
+              {store.serverAgcEnabled() ? 'On' : 'Off'}
+            </button>
+          </div>
+          <div class="text-[9px] font-mono text-text-muted mt-0.5">
+            Applies to server-demod (Opus) modes
+          </div>
         </div>
 
         {/* Rumble Filter (HPF) */}

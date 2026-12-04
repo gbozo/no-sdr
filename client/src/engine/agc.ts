@@ -27,18 +27,18 @@ export interface AgcPreset {
 /** Mode-specific AGC presets */
 export const AGC_PRESETS: Record<string, AgcPreset> = {
   ssb: {
-    attackMs: 2,
-    decayMs: 250,
+    attackMs: 10,
+    decayMs: 500,
     hangMs: 300,
     targetLevel: 0.5,
-    maxGainDb: 40,
+    maxGainDb: 30,
   },
   cw: {
-    attackMs: 2,
-    decayMs: 100,
-    hangMs: 200,
+    attackMs: 10,
+    decayMs: 500,
+    hangMs: 300,
     targetLevel: 0.4,
-    maxGainDb: 40,
+    maxGainDb: 30,
   },
   am: {
     attackMs: 5,

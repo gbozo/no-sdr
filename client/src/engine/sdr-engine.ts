@@ -1723,6 +1723,9 @@ export class SdrEngine {
            this.send({ cmd: 'stereo_enabled', enabled: store.stereoEnabled() });
          }
          this.send({ cmd: 'codec', fftCodec: store.fftCodec(), iqCodec: store.iqCodec() });
+         // Server-side AGC is per-client state; restore the user's choice on
+         // every (re)subscription before the pipeline processes audio.
+         this.send({ cmd: 'server_agc', enabled: store.serverAgcEnabled() });
          this.send({ cmd: 'freedv_rade', enabled: store.freedvRade() });
          // De-emphasis is per-client server-side state; a fresh pipeline
          // defaults to 75 µs, so restore the user's choice.
@@ -2472,6 +2475,12 @@ export class SdrEngine {
     if (!enabled) {
       this.agc.reset();
     }
+  }
+
+  /** Enable/disable the per-client server-side AGC (Opus/server-demod path). */
+  setServerAgcEnabled(enabled: boolean): void {
+    store.setServerAgcEnabled(enabled);
+    this.send({ cmd: 'server_agc', enabled });
   }
 
   setAgcDecay(ms: number): void {

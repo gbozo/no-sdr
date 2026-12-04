@@ -17,6 +17,7 @@ pub struct Agc {
     gate: f32,
     min_gain: f32,
     max_gain: f32,
+    enabled: bool,
 }
 
 impl Agc {
@@ -41,9 +42,24 @@ impl Agc {
             gate,
             min_gain: 0.001,
             max_gain,
+            enabled: true,
         };
         agc.set_sample_rate(sample_rate, attack_s, decay_s, hang_s);
         agc
+    }
+
+    /// Bypasses the AGC. Disabling also resets the gain to unity so enabling
+    /// again starts from a defined level.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.gain = 1.0;
+            self.hang_left = 0;
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn set_sample_rate(&mut self, fs: f64, attack_s: f64, decay_s: f64, hang_s: f64) {
@@ -55,6 +71,9 @@ impl Agc {
 
     /// Updates the gain from the current IF envelope and returns it.
     pub fn process(&mut self, envelope: f32) -> f32 {
+        if !self.enabled {
+            return 1.0;
+        }
         if envelope > self.gate && envelope.is_finite() {
             let desired = (self.target / envelope.max(1e-12)).clamp(self.min_gain, self.max_gain);
             if desired < self.gain {
@@ -99,6 +118,17 @@ mod tests {
             agc.process(0.0);
         }
         assert!((agc.gain() - settled).abs() < 1e-6);
+    }
+
+    #[test]
+    fn disabled_agc_is_unity_and_does_not_accumulate_gain() {
+        let mut agc = Agc::new(48_000.0, 0.05, 0.5, 0.2, 0.002, 0.3, 100.0);
+        agc.set_enabled(false);
+        for _ in 0..48_000 {
+            assert!((agc.process(0.001) - 1.0).abs() < f32::EPSILON);
+        }
+        agc.set_enabled(true);
+        assert!((agc.gain() - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]

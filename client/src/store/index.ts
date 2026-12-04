@@ -367,6 +367,7 @@ function createStore() {
 
   // ---- AGC ----
   const [agcEnabled, setAgcEnabled] = persist<boolean>('audio.agcEnabled', true);
+  const [serverAgcEnabled, setServerAgcEnabled] = persist<boolean>('audio.serverAgcEnabled', true);
   const [agcDecayMs, setAgcDecayMs] = persist<number>('audio.agcDecayMs', 250);
 
   // ---- Audio Filters ----
@@ -1458,6 +1459,7 @@ function createStore() {
 
     // AGC
     agcEnabled, setAgcEnabled,
+    serverAgcEnabled, setServerAgcEnabled,
     agcDecayMs, setAgcDecayMs,
 
     // Audio Filters

@@ -40,7 +40,10 @@ impl CwDemod {
             audio_lpf: None,
             audio_lpf_buf: Vec::new(),
             if_filter: IfFilter::new(CW_IF_TAPS),
-            agc: Agc::new(12_000.0, 0.01, 0.5, 0.2, 0.001, 0.3, 100.0),
+            // Slow leveler, not a compressor: CW elements are short, so a
+            // fast attack would modulate the tone. The client HangAgc handles
+            // peak leveling; this only normalises long-term level.
+            agc: Agc::new(12_000.0, 0.1, 2.0, 0.5, 0.001, 0.5, 30.0),
             agc_env: 0.0,
             agc_env_alpha: 0.0,
             pending_cutoff: None,
@@ -67,11 +70,11 @@ impl Demodulator for CwDemod {
         self.phase = 0.0;
 
         self.agc.reset();
-        self.agc.set_sample_rate(sample_rate, 0.01, 0.5, 0.2);
+        self.agc.set_sample_rate(sample_rate, 0.1, 2.0, 0.5);
         self.agc_env = 0.0;
-        // 5 ms envelope smoother so the audio's own 700 Hz beat does not
-        // modulate the gain.
-        self.agc_env_alpha = (1.0 - (-1.0 / (sample_rate * 0.005)).exp()) as f32;
+        // 20 ms envelope smoother: removes the 700 Hz beat from the detector
+        // so the gain cannot modulate the tone.
+        self.agc_env_alpha = (1.0 - (-1.0 / (sample_rate * 0.02)).exp()) as f32;
 
         // Default 1500 Hz audio LPF (wide enough to pass the 700 Hz BFO tone).
         let norm = 1500.0 / self.sample_rate;
@@ -149,6 +152,10 @@ impl Demodulator for CwDemod {
         }
         self.apply_bandwidth(hz);
     }
+
+    fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc.set_enabled(enabled);
+    }
 }
 
 impl CwDemod {
@@ -199,6 +206,40 @@ mod tests {
         let tail = &out[n / 2..];
         let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
         assert!(rms > 0.3, "700 Hz beat lost: rms={rms}");
+    }
+
+    #[test]
+    fn loud_tone_is_not_agc_distorted() {
+        // A steady 700 Hz beat at full scale must stay a clean tone. A fast
+        // AGC tracking the audio envelope would modulate it and raise the
+        // 1.4 kHz harmonic.
+        fn goertzel(samples: &[f32], rate: f64, hz: f64) -> f64 {
+            let w = 2.0 * PI * hz / rate;
+            let coeff = 2.0 * w.cos();
+            let (mut s1, mut s2) = (0.0f64, 0.0f64);
+            for &x in samples {
+                let s0 = x as f64 + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0).sqrt() * 2.0 / samples.len() as f64
+        }
+
+        let fs = 12_000.0;
+        let mut d = CwDemod::new(700.0);
+        d.init(fs).unwrap();
+        d.set_bandwidth(1_500.0);
+        let n = 48_000;
+        let input: Vec<Complex32> = vec![Complex32::new(1.0, 0.0); n];
+        let out = d.process(&input);
+        let tail = &out[n / 2..];
+        let fundamental = goertzel(tail, fs, 700.0);
+        let harmonic = goertzel(tail, fs, 1_400.0);
+        assert!(fundamental > 0.2, "fundamental={fundamental}");
+        assert!(
+            harmonic < fundamental * 0.03,
+            "AGC distortion: fundamental={fundamental} harmonic={harmonic}"
+        );
     }
 
     #[test]

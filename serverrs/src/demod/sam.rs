@@ -220,6 +220,10 @@ impl Demodulator for SamDemod {
         let if_cutoff = (hz * 0.6).min(6000.0).min(self.sample_rate * 0.45);
         self.if_filter.design(self.sample_rate, if_cutoff);
     }
+
+    fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc.set_enabled(enabled);
+    }
 }
 
 #[cfg(test)]

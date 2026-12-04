@@ -157,6 +157,10 @@ impl Demodulator for AmDemod {
         }
         self.apply_bandwidth(hz);
     }
+
+    fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc.set_enabled(enabled);
+    }
 }
 
 impl AmDemod {

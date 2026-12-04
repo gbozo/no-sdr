@@ -38,6 +38,10 @@ pub trait Demodulator: Send {
     /// Optional bandwidth hint. Default is a no-op.
     fn set_bandwidth(&mut self, _hz: f64) {}
 
+    /// Enables/disables server-side AGC. Default is a no-op for demods that
+    /// have no AGC (FM).
+    fn set_agc_enabled(&mut self, _enabled: bool) {}
+
     /// FM only: de-emphasis time constant in microseconds (75 µs Americas,
     /// 50 µs Europe/Asia). Default is a no-op.
     fn set_deemphasis(&mut self, _us: f64) {}

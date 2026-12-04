@@ -7,11 +7,11 @@ use anyhow::{bail, Result};
 use num_complex::Complex32;
 
 use crate::codec::{OpusEncoder, OpusEncoderConfig};
-use crate::dsp::Interpolator;
 use crate::demod::{
     AmDemod, CquamDemod, CwDemod, Demodulator, FmMonoDemod, FmStereoDemod, RdsDecoder, SamDemod,
     SsbDemod, SsbMode,
 };
+use crate::dsp::Interpolator;
 
 /// One encoded Opus packet plus optional RDS JSON.
 #[derive(Debug, Clone)]
@@ -75,6 +75,8 @@ pub struct OpusPipeline {
     /// FM de-emphasis time constant in microseconds (75 Americas, 50 EU/Asia).
     deemphasis_us: f64,
     stereo_enabled: bool,
+    /// Client-controlled server-side AGC (Opus/server-demod path only).
+    server_agc_enabled: bool,
     stereo_hold_counter: usize,
     pending_channels: usize,
 
@@ -138,6 +140,7 @@ impl OpusPipeline {
         demodulator
             .init(cfg.sample_rate as f64)
             .map_err(|e| anyhow::anyhow!("opus_pipeline: demod init failed: {e}"))?;
+        demodulator.set_agc_enabled(true);
 
         let encoder = OpusEncoder::new(OpusEncoderConfig {
             sample_rate: 48000,
@@ -193,6 +196,7 @@ impl OpusPipeline {
             bandwidth: 0,
             deemphasis_us: 75.0,
             stereo_enabled,
+            server_agc_enabled: true,
             stereo_hold_counter: 0,
             pending_channels: 0,
             rds_decoder,
@@ -346,13 +350,11 @@ impl OpusPipeline {
                 if let Some(up) = self.upsampler.as_mut() {
                     up.process(&audio[..demod_frames], buf);
                 } else {
-                    let est_out =
-                        (demod_frames as f64 * self.upsample_ratio) as usize + 4;
+                    let est_out = (demod_frames as f64 * self.upsample_ratio) as usize + 4;
                     for sample in audio.iter().take(demod_frames) {
                         self.upsample_accum += self.upsample_ratio;
                         while self.upsample_accum >= 1.0 && buf.len() < est_out {
-                            let frac =
-                                (self.upsample_accum - self.upsample_accum.trunc()) as f32;
+                            let frac = (self.upsample_accum - self.upsample_accum.trunc()) as f32;
                             buf.push(self.last_sample + frac * (sample - self.last_sample));
                             self.upsample_accum -= 1.0;
                         }
@@ -371,7 +373,11 @@ impl OpusPipeline {
         // frequency fades in. This makes the join through the 60 ms encoder
         // look like a crossfade instead of a step.
         if !audio_for_opus.is_empty() {
-            let ch = if demod_is_stereo && self.channels == 2 { 2 } else { 1 };
+            let ch = if demod_is_stereo && self.channels == 2 {
+                2
+            } else {
+                1
+            };
             let frames = audio_for_opus.len() / ch;
             if self.retune_fade_out_remaining > 0 {
                 let total = self.retune_fade_out_len.max(1) as f32;
@@ -417,8 +423,7 @@ impl OpusPipeline {
         if demod_is_stereo && self.channels == 2 {
             let frames = out_len / 2;
             for i in 0..frames {
-                self.capture_ring[pos] =
-                    (audio_for_opus[i * 2] + audio_for_opus[i * 2 + 1]) * 0.5;
+                self.capture_ring[pos] = (audio_for_opus[i * 2] + audio_for_opus[i * 2 + 1]) * 0.5;
                 pos += 1;
                 if pos == cap {
                     pos = 0;
@@ -481,9 +486,9 @@ impl OpusPipeline {
     /// Replaces the demodulator.
     pub fn set_mode(&mut self, mode: &str) -> Result<()> {
         let mut new_demod = create_demod_block(mode)?;
-        new_demod
-            .init(self.sample_rate as f64)
-            .map_err(|e| anyhow::anyhow!("opus_pipeline: demod init failed for mode {mode:?}: {e}"))?;
+        new_demod.init(self.sample_rate as f64).map_err(|e| {
+            anyhow::anyhow!("opus_pipeline: demod init failed for mode {mode:?}: {e}")
+        })?;
 
         let mut new_channels = channels_for_mode(mode);
         if !self.stereo_enabled {
@@ -492,8 +497,9 @@ impl OpusPipeline {
         if new_channels != self.channels {
             let bitrate = bitrate_for_quality(&self.quality, new_channels);
             if let Some(enc) = self.encoder.as_mut() {
-                enc.set_channels(new_channels as i32)
-                    .map_err(|e| anyhow::anyhow!("opus_pipeline: failed to set channels to {new_channels}: {e}"))?;
+                enc.set_channels(new_channels as i32).map_err(|e| {
+                    anyhow::anyhow!("opus_pipeline: failed to set channels to {new_channels}: {e}")
+                })?;
                 enc.set_bitrate(bitrate).map_err(|e| {
                     anyhow::anyhow!("opus_pipeline: failed to set bitrate to {bitrate}: {e}")
                 })?;
@@ -503,6 +509,7 @@ impl OpusPipeline {
 
         self.demodulator = new_demod;
         self.demodulator.set_deemphasis(self.deemphasis_us);
+        self.demodulator.set_agc_enabled(self.server_agc_enabled);
         self.mode = mode.to_string();
         self.update_sample_rate(self.sample_rate);
         if self.bandwidth > 0 {
@@ -525,11 +532,7 @@ impl OpusPipeline {
     /// Updates the input sample rate and recomputes rate conversion.
     pub fn update_sample_rate(&mut self, new_rate: i32) {
         self.sample_rate = new_rate;
-        let demod_out_rate = if self.mode == "wfm" {
-            48000
-        } else {
-            new_rate
-        };
+        let demod_out_rate = if self.mode == "wfm" { 48000 } else { new_rate };
         if demod_out_rate > 48000 {
             self.decim_factor = (demod_out_rate / 48000) as usize;
             self.upsample_ratio = 1.0;
@@ -681,6 +684,17 @@ impl OpusPipeline {
     pub fn set_deemphasis(&mut self, us: f64) {
         self.deemphasis_us = us;
         self.demodulator.set_deemphasis(us);
+    }
+
+    /// Enables/disables the server-side AGC for this client. Remembered so a
+    /// later mode change re-applies it to the rebuilt demodulator.
+    pub fn set_agc_enabled(&mut self, enabled: bool) {
+        self.server_agc_enabled = enabled;
+        self.demodulator.set_agc_enabled(enabled);
+    }
+
+    pub fn agc_enabled(&self) -> bool {
+        self.server_agc_enabled
     }
 }
 

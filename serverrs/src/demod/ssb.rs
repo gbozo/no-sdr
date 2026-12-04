@@ -49,7 +49,7 @@ impl SsbDemod {
             sample_rate: 0.0,
             dc_prev: 0.0,
             dc_prev_out: 0.0,
-            agc: Agc::new(48_000.0, 0.01, 0.5, 0.2, 0.001, 0.3, 100.0),
+            agc: Agc::new(48_000.0, 0.02, 1.0, 0.3, 0.001, 0.5, 30.0),
             agc_env: 0.0,
             agc_env_alpha: 0.0,
             audio_lpf: None,
@@ -81,9 +81,11 @@ impl Demodulator for SsbDemod {
         self.dc_prev = 0.0;
         self.dc_prev_out = 0.0;
         self.agc.reset();
-        self.agc.set_sample_rate(sample_rate, 0.01, 0.5, 0.2);
+        self.agc.set_sample_rate(sample_rate, 0.02, 1.0, 0.3);
         self.agc_env = 0.0;
-        self.agc_env_alpha = (1.0 - (-1.0 / (sample_rate * 0.005)).exp()) as f32;
+        // 20 ms envelope smoother; SSB audio starts around 300 Hz, so a fast
+        // detector would modulate the gain at the audio rate.
+        self.agc_env_alpha = (1.0 - (-1.0 / (sample_rate * 0.02)).exp()) as f32;
         if let Some(cutoff) = self.pending_cutoff.take() {
             self.apply_bandwidth(cutoff);
         }
@@ -151,6 +153,10 @@ impl Demodulator for SsbDemod {
         }
         self.apply_bandwidth(hz);
     }
+
+    fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc.set_enabled(enabled);
+    }
 }
 
 impl SsbDemod {
@@ -211,6 +217,42 @@ mod tests {
         let rms = (out.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
         assert!(rms > 0.05, "rms={rms}");
         assert!(out.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn loud_tone_is_not_agc_distorted() {
+        fn goertzel(samples: &[f32], rate: f64, hz: f64) -> f64 {
+            let w = 2.0 * PI * hz / rate;
+            let coeff = 2.0 * w.cos();
+            let (mut s1, mut s2) = (0.0f64, 0.0f64);
+            for &x in samples {
+                let s0 = x as f64 + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0).sqrt() * 2.0 / samples.len() as f64
+        }
+
+        let fs = 48_000.0;
+        let mut d = SsbDemod::new(SsbMode::Usb);
+        d.init(fs).unwrap();
+        d.set_bandwidth(2_400.0);
+        let n = 96_000;
+        let input: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let ph = 2.0 * PI * 1_000.0 * i as f64 / fs;
+                Complex32::new(ph.cos() as f32, 0.0)
+            })
+            .collect();
+        let out = d.process(&input);
+        let tail = &out[n / 2..];
+        let fundamental = goertzel(tail, fs, 1_000.0);
+        let harmonic = goertzel(tail, fs, 2_000.0);
+        assert!(fundamental > 0.2, "fundamental={fundamental}");
+        assert!(
+            harmonic < fundamental * 0.03,
+            "AGC distortion: fundamental={fundamental} harmonic={harmonic}"
+        );
     }
 
     #[test]

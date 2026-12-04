@@ -28,9 +28,9 @@ use crate::dsp::{FftProcessor, FftProcessorConfig, IqCorrect, IqExtractor, IqExt
 use crate::history::FftBuffer;
 use crate::ws::{
     pack_audio_adpcm_message, pack_audio_message, pack_audio_opus_message,
-    pack_codec_status_message, pack_fft_adpcm_message,
-    pack_fft_compressed_message, pack_iq_adpcm_message, pack_iq_message, pack_meta_message,
-    pack_rds_message, ClientCommand, CodecStatus, ServerMeta, UserLocation, WsManager, MSG_META,
+    pack_codec_status_message, pack_fft_adpcm_message, pack_fft_compressed_message,
+    pack_iq_adpcm_message, pack_iq_message, pack_meta_message, pack_rds_message, ClientCommand,
+    CodecStatus, ServerMeta, UserLocation, WsManager, MSG_META,
 };
 
 #[cfg(feature = "airspy")]
@@ -40,26 +40,26 @@ use super::airspyhf::{config_from_dongle as airspyhf_config, AirspyHfSource};
 use super::demo::{DemoConfig, DemoSource};
 #[cfg(feature = "elad")]
 use super::elad::{config_from_dongle as elad_config, EladSource};
+#[cfg(feature = "fobos")]
+use super::fobos::{config_from_dongle as fobos_config, FobosSource};
 #[cfg(feature = "hackrf")]
 use super::hackrf::{config_from_dongle as hackrf_config, HackRfSource};
 #[cfg(feature = "hydrasdr")]
 use super::hydrasdr::{config_from_dongle as hydrasdr_config, HydraSdrSource};
 #[cfg(feature = "lime")]
 use super::lime::{config_from_dongle as lime_config, LimeSource};
-#[cfg(feature = "fobos")]
-use super::fobos::{config_from_dongle as fobos_config, FobosSource};
-#[cfg(feature = "sdrplay")]
-use super::sdrplay::{config_from_dongle as sdrplay_config, SdrPlaySource};
 use super::opus_pipeline::{bitrate_for_quality, OpusPipeline, OpusPipelineConfig};
-use super::rade::{RadePacket, RadePipeline};
 #[cfg(feature = "pluto")]
 use super::pluto::{config_from_dongle as pluto_config, PlutoSource};
+use super::rade::{RadePacket, RadePipeline};
 use super::recorder::{Recorder, RecordingStatus};
 #[cfg(feature = "rtlsdr")]
 use super::rtlsdr::RtlSdrSource;
 use super::rtltcp::{spawn_rtl_tcp, RtlTcpSource};
 #[cfg(feature = "rx888")]
 use super::rx888::{config_from_dongle as rx888_config, Rx888Source};
+#[cfg(feature = "sdrplay")]
+use super::sdrplay::{config_from_dongle as sdrplay_config, SdrPlaySource};
 use super::source::{CommandHandle, Source};
 
 pub const STATUS_STOPPED: &str = "stopped";
@@ -273,6 +273,8 @@ struct ClientPipeline {
     deemphasis_us: f64,
     iq_chunk_count: u64,
     stereo_enabled: bool,
+    /// Client-selected server-side AGC for the Opus/server-demod path.
+    server_agc_enabled: bool,
     adpcm_buf: Vec<u8>,
     /// Whether this client has audio switched on. A decoder-only pipeline can
     /// skip the whole extractor/encoder path and still receive decoder output.
@@ -650,11 +652,8 @@ impl Manager {
                     .collect::<Vec<_>>(),
             )
         };
-        self.decoder_store.purge_with_decoders(
-            retention,
-            max_messages,
-            &decoder_retention,
-        )
+        self.decoder_store
+            .purge_with_decoders(retention, max_messages, &decoder_retention)
     }
 
     pub fn recorder(&self) -> &Recorder {
@@ -1338,10 +1337,9 @@ impl Manager {
                         center,
                         "opening LimeSDR"
                     );
-                    let source =
-                        tokio::task::spawn_blocking(move || LimeSource::open(cfg, center))
-                            .await
-                            .map_err(|e| anyhow!("limesdr open task failed: {e}"))??;
+                    let source = tokio::task::spawn_blocking(move || LimeSource::open(cfg, center))
+                        .await
+                        .map_err(|e| anyhow!("limesdr open task failed: {e}"))??;
                     let command = Source::command_handle(&source);
                     if let Some(cmd) = &command {
                         self.apply_dongle_settings(cmd, dcfg, profile);
@@ -1372,10 +1370,9 @@ impl Manager {
                         center,
                         "opening Fobos SDR"
                     );
-                    let source =
-                        tokio::task::spawn_blocking(move || FobosSource::open(params))
-                            .await
-                            .map_err(|e| anyhow!("fobos open task failed: {e}"))??;
+                    let source = tokio::task::spawn_blocking(move || FobosSource::open(params))
+                        .await
+                        .map_err(|e| anyhow!("fobos open task failed: {e}"))??;
                     let command = Source::command_handle(&source);
                     if let Some(cmd) = &command {
                         self.apply_dongle_settings(cmd, dcfg, profile);
@@ -1486,10 +1483,7 @@ impl Manager {
             if let Some(bw) = get_u8("hdrBw") {
                 let _ = cmd.command(0x35, u32::from(bw));
             }
-            let _ = cmd.command(
-                0x36,
-                u32::from(get_bool("extendedIfGr").unwrap_or(false)),
-            );
+            let _ = cmd.command(0x36, u32::from(get_bool("extendedIfGr").unwrap_or(false)));
             return;
         }
 
@@ -1520,10 +1514,7 @@ impl Manager {
             if let Some(gain) = get_u8("vgaGain") {
                 let _ = cmd.command(0x31, u32::from(gain.min(31)));
             }
-            let _ = cmd.command(
-                0x32,
-                u32::from(get_bool("clkExternal").unwrap_or(false)),
-            );
+            let _ = cmd.command(0x32, u32::from(get_bool("clkExternal").unwrap_or(false)));
             return;
         }
 
@@ -1859,12 +1850,7 @@ impl Manager {
                 "range" => ad
                     .range_enc
                     .lock()
-                    .encode_message(
-                        crate::codec::range::MSG_FFT_RANGE,
-                        frame,
-                        MIN_DB,
-                        MAX_DB,
-                    )
+                    .encode_message(crate::codec::range::MSG_FFT_RANGE, frame, MIN_DB, MAX_DB)
                     .map_err(|e| e.to_string()),
                 "adpcm" => Ok(pack_fft_adpcm_message(&encode_fft_adpcm(
                     frame, MIN_DB, MAX_DB,
@@ -2125,7 +2111,11 @@ impl Manager {
                 };
                 for packet in packets {
                     match packet {
-                        RadePacket::Opus { packet, samples, channels } => {
+                        RadePacket::Opus {
+                            packet,
+                            samples,
+                            channels,
+                        } => {
                             self.ws.send_to(
                                 client_id,
                                 pack_audio_opus_message(&packet, samples as u16, channels as u8),
@@ -2207,10 +2197,9 @@ impl Manager {
                             retune,
                         ),
                     ),
-                    None => self.ws.send_to(
-                        client_id,
-                        pack_iq_message(&cp.accum_buf, out_rate, retune),
-                    ),
+                    None => self
+                        .ws
+                        .send_to(client_id, pack_iq_message(&cp.accum_buf, out_rate, retune)),
                 }
                 cp.accum_pos = 0;
             }
@@ -2360,6 +2349,7 @@ impl Manager {
 
         let chunk_size = (extractor.output_sample_rate() as f64 * 2.0 * 0.020) as usize;
         let stereo_enabled = client.stereo_enabled();
+        let server_agc_enabled = client.server_agc_enabled();
         let audio_enabled = client.audio_enabled();
 
         let mut cp = ClientPipeline {
@@ -2380,6 +2370,7 @@ impl Manager {
             deemphasis_us: 75.0,
             iq_chunk_count: 0,
             stereo_enabled,
+            server_agc_enabled,
             adpcm_buf: vec![0; (chunk_size + 1) / 2],
             audio_enabled,
             retune_flag: false,
@@ -2422,12 +2413,7 @@ impl Manager {
             let id = format!("client-{client_id}");
             self.ws.send_to(
                 client_id,
-                crate::decoders::pack_window_message(
-                    &id,
-                    &cp.foreground_mode,
-                    window,
-                    None,
-                ),
+                crate::decoders::pack_window_message(&id, &cp.foreground_mode, window, None),
             );
         }
 
@@ -2496,6 +2482,7 @@ impl Manager {
                     // command.
                     p.set_bandwidth(bandwidth);
                     p.set_deemphasis(cp.deemphasis_us);
+                    p.set_agc_enabled(cp.server_agc_enabled);
                     cp.opus_pipeline = Some(p);
                 }
                 Err(e) => {
@@ -2528,7 +2515,11 @@ impl Manager {
         if let Some(cp) = removed {
             let (dongle_id, opus, rade) = {
                 let mut cp = cp.lock();
-                (cp.dongle_id.clone(), cp.opus_pipeline.take(), cp.rade_pipeline.take())
+                (
+                    cp.dongle_id.clone(),
+                    cp.opus_pipeline.take(),
+                    cp.rade_pipeline.take(),
+                )
             };
             if let Some(mut opus) = opus {
                 opus.close();
@@ -2580,9 +2571,8 @@ impl Manager {
                     .as_ref()
                     .map(|geo| geo.region_code.clone())
                     .unwrap_or_default();
-                let frequency_hz = profile.center_frequency
-                    + profile.oscillator_offset as i64
-                    + state.tune_offset;
+                let frequency_hz =
+                    profile.center_frequency + profile.oscillator_offset as i64 + state.tune_offset;
                 #[cfg(feature = "analytics")]
                 self.user_store.touch_session(
                     &client.id,
@@ -2624,7 +2614,10 @@ impl Manager {
     }
 
     fn broadcast_user_locations_throttled(&self, dongle_id: &str) {
-        let should_broadcast = self.ribbon_throttle.lock().register(dongle_id, Instant::now());
+        let should_broadcast = self
+            .ribbon_throttle
+            .lock()
+            .register(dongle_id, Instant::now());
         if should_broadcast {
             self.broadcast_user_locations(dongle_id);
         }
@@ -2716,6 +2709,7 @@ impl Manager {
             }
             "fft_transport" => self.handle_fft_transport(client_id, cmd),
             "stereo_enabled" => self.handle_stereo_enabled(client_id, cmd),
+            "server_agc" => self.handle_server_agc(client_id, cmd),
             "freedv_rade" => self.handle_freedv_rade(client_id, cmd),
             "deemphasis" => self.handle_set_deemphasis(client_id, cmd),
             "admin_set_profile" => self.handle_admin_set_profile(client_id, cmd),
@@ -3274,6 +3268,20 @@ impl Manager {
         }
     }
 
+    fn handle_server_agc(&self, client_id: &str, cmd: &ClientCommand) {
+        let enabled = match cmd.enabled {
+            Some(v) => v,
+            None => return,
+        };
+        if let Some(cp) = self.client_pipelines.lock().get(client_id) {
+            let mut cp = cp.lock();
+            cp.server_agc_enabled = enabled;
+            if let Some(opus) = cp.opus_pipeline.as_mut() {
+                opus.set_agc_enabled(enabled);
+            }
+        }
+    }
+
     fn handle_codec_change(&self, client_id: &str, cmd: &ClientCommand) {
         if cmd.iq_codec.is_empty() {
             return;
@@ -3341,7 +3349,8 @@ impl Manager {
                     quality: new_codec.clone(),
                     complexity,
                 }) {
-                    Ok(p) => {
+                    Ok(mut p) => {
+                        p.set_agc_enabled(cp.server_agc_enabled);
                         cp.extractor.reset();
                         cp.opus_pipeline = Some(p);
                         cp.iq_codec = new_codec;
@@ -3539,8 +3548,7 @@ impl Manager {
 
         let (codec_byte, payload): (u8, Vec<u8>) = match compression.as_str() {
             "deflate-smooth" => {
-                let margin_codes =
-                    ((history_margin_db / range) * 255.0).round().max(0.0) as usize;
+                let margin_codes = ((history_margin_db / range) * 255.0).round().max(0.0) as usize;
                 for chunk in quantized.chunks_mut(history_bins) {
                     crate::codec::deflate::clamp_percentile(
                         chunk,
@@ -3569,8 +3577,7 @@ impl Manager {
                 }
             }
             "range" => {
-                let margin_codes =
-                    ((history_margin_db / range) * 255.0).round().max(0.0) as usize;
+                let margin_codes = ((history_margin_db / range) * 255.0).round().max(0.0) as usize;
                 for chunk in quantized.chunks_mut(history_bins) {
                     crate::codec::deflate::clamp_percentile(
                         chunk,
@@ -3865,7 +3872,9 @@ impl Manager {
                 ),
                 sample_rate: Some(sample_rate as i64),
                 fft_size: Some(profile.fft_size as i64),
-                iq_sample_rate: Some(output_rate_for_mode_bandwidth(&mode, default_bw as i32) as i64),
+                iq_sample_rate: Some(
+                    output_rate_for_mode_bandwidth(&mode, default_bw as i32) as i64
+                ),
                 mode: Some(mode.clone()),
                 tuning_step: Some(profile.tuning_step as i64),
                 ..Default::default()
@@ -4519,7 +4528,9 @@ mod tests {
         // the first update goes out immediately; the tune must stay pending.
         assert!(!throttle.register("d1", t0 + Duration::from_millis(10)));
         assert!(!throttle.register("d1", t0 + Duration::from_millis(20)));
-        assert!(throttle.take_due(t0 + Duration::from_millis(100)).is_empty());
+        assert!(throttle
+            .take_due(t0 + Duration::from_millis(100))
+            .is_empty());
         assert_eq!(
             throttle.take_due(t0 + RIBBON_THROTTLE),
             vec!["d1".to_string()]

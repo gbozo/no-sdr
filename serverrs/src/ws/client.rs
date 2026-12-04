@@ -172,6 +172,8 @@ pub struct ClientState {
     /// Server-side FreeDV RADE decode, using the selected IQ codec for output.
     pub freedv_rade: bool,
     pub stereo_enabled: bool,
+    /// Client-selected server-side AGC for the Opus/server-demod path.
+    pub server_agc_enabled: bool,
     pub fft_codec: String,
     pub iq_codec: String,
     /// FFT transport for this client. 0 = off (radio-only/no spectrum),
@@ -207,6 +209,7 @@ impl ClientState {
     fn new() -> Self {
         Self {
             stereo_enabled: true,
+            server_agc_enabled: true,
             decoder_scope_fps: 16,
             analysis_scope_fps: 16,
             ..Default::default()
@@ -294,9 +297,9 @@ impl Client {
     /// and eventually triggers the stale-client watchdog. Skipping a few FFT
     /// frames lets the queue drain and the newest frames still arrive.
     pub fn send(&self, msg: Vec<u8>) {
-        let droppable = msg.first().is_some_and(|t| {
-            matches!(t, 0x01 | 0x04 | 0x08 | 0x0B | 0x10)
-        });
+        let droppable = msg
+            .first()
+            .is_some_and(|t| matches!(t, 0x01 | 0x04 | 0x08 | 0x0B | 0x10));
         if droppable {
             // Keep only a small live backlog. At 24 fps this is ~0.5 s; old
             // frames are worthless for a live waterfall.
@@ -467,6 +470,10 @@ impl Client {
         self.state.lock().stereo_enabled
     }
 
+    pub fn server_agc_enabled(&self) -> bool {
+        self.state.lock().server_agc_enabled
+    }
+
     pub fn snapshot(&self) -> ClientState {
         self.state.lock().clone()
     }
@@ -610,6 +617,12 @@ impl Client {
                 }
                 None
             }
+            "server_agc" => {
+                if let Some(enabled) = cmd.enabled {
+                    st.server_agc_enabled = enabled;
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -636,6 +649,7 @@ pub struct ClientInfo {
     /// Server-side FreeDV RADE decode, using the selected IQ codec for output.
     pub freedv_rade: bool,
     pub stereo_enabled: bool,
+    pub server_agc_enabled: bool,
     pub connected_at: DateTime<Utc>,
     /// Full geolocation record (city/coordinates included) for the admin view.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -661,6 +675,7 @@ impl ClientInfo {
             audio_enabled: st.audio_enabled,
             freedv_rade: st.freedv_rade,
             stereo_enabled: st.stereo_enabled,
+            server_agc_enabled: st.server_agc_enabled,
             connected_at: c.connected_at,
             geo: st.geo,
         }
@@ -751,7 +766,9 @@ mod tests {
         assert!(!c.wants_origin_fft());
         c.set_fft_transport(0);
 
-        assert!(c.update_from_command(&cmd(r#"{"cmd":"subscribe","dongleId":"d1"}"#), &allowed).is_none());
+        assert!(c
+            .update_from_command(&cmd(r#"{"cmd":"subscribe","dongleId":"d1"}"#), &allowed)
+            .is_none());
         assert_eq!(c.subscribed_to(), "d1");
         c.update_from_command(&cmd(r#"{"cmd":"ribbon_hidden","hidden":true}"#), &allowed);
         assert!(c.hidden_from_ribbon());
@@ -765,9 +782,18 @@ mod tests {
         c.update_from_command(&cmd(r#"{"cmd":"tune","offset":50000}"#), &allowed);
         assert_eq!(c.tune_offset(), 50000);
 
-        c.update_from_command(&cmd(r#"{"cmd":"mode","mode":"usb","bandwidth":2400}"#), &allowed);
+        c.update_from_command(
+            &cmd(r#"{"cmd":"mode","mode":"usb","bandwidth":2400}"#),
+            &allowed,
+        );
         assert_eq!(c.mode(), "usb");
         assert_eq!(c.bandwidth(), 2400);
+
+        assert!(c.server_agc_enabled());
+        c.update_from_command(&cmd(r#"{"cmd":"server_agc","enabled":false}"#), &allowed);
+        assert!(!c.server_agc_enabled());
+        c.update_from_command(&cmd(r#"{"cmd":"server_agc","enabled":true}"#), &allowed);
+        assert!(c.server_agc_enabled());
 
         c.update_from_command(&cmd(r#"{"cmd":"bandwidth","hz":3000}"#), &allowed);
         assert_eq!(c.bandwidth(), 3000);

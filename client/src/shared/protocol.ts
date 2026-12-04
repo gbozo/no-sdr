@@ -115,6 +115,7 @@ export type ClientCommand =
   | { cmd: 'codec'; fftCodec?: FftCodecType; iqCodec?: IqCodecType }
   | { cmd: 'fft_transport'; mode: 'origin' | 'edge' | 'off' }
   | { cmd: 'stereo_enabled'; enabled: boolean }
+  | { cmd: 'server_agc'; enabled: boolean }
   | { cmd: 'freedv_rade'; enabled: boolean }
   | { cmd: 'deemphasis'; deemphasis: number }
   | { cmd: 'request_history' }

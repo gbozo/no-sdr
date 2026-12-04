@@ -1575,7 +1575,8 @@ class SsbDemodulator implements Demodulator {
 
     this.inputSampleRate = 12_000;
     this.lpFilter = new FirFilter(63, 2400 / this.inputSampleRate);
-    this.agc = new Agc(0.3, 0.005, 0.0001, 200);
+    // Slow leveler; the engine's HangAgc handles peak leveling.
+    this.agc = new Agc(0.5, 0.0005, 0.00005, 30);
     this.dcBlocker = new DcBlocker();
   }
 
@@ -1684,7 +1685,9 @@ class CwDemodulator implements Demodulator {
     // I/Q, linear phase and a Blackman-Harris stopband.
     this.ifI = new FirFilter(383, 900 / this.inputSampleRate);
     this.ifQ = new FirFilter(383, 900 / this.inputSampleRate);
-    this.agc = new Agc(0.3, 0.01, 0.0005, 300);
+    // Slow leveler; the engine's HangAgc handles peak leveling. A fast
+    // per-sample AGC here compressed CW elements and distorted loud signals.
+    this.agc = new Agc(0.5, 0.0005, 0.00005, 30);
     this.dcBlocker = new DcBlocker();
   }
 

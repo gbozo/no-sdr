@@ -307,6 +307,10 @@ impl Demodulator for CquamDemod {
         }
         self.apply_bandwidth(hz);
     }
+
+    fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc.set_enabled(enabled);
+    }
 }
 
 impl CquamDemod {
