@@ -1,0 +1,986 @@
+//! Per-channel runtime: downconversion filter, demodulator, RTP output and
+//! status bookkeeping.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use crate::audio::{encode_pcm, LinearResampler, OpusEncoder};
+use crate::config::Dictionary;
+use crate::decoders::{channel_audio, Decode, NativeDecoder};
+use crate::demod::{Demod, DemodStats};
+use crate::dsp::filter::{FilterOutput, InputFrame};
+use crate::dsp::noise::estimate_noise_density;
+use crate::modes::{ChannelConfig, WFM_OUTPUT_SAMPRATE};
+use crate::multicast::UdpSender;
+use crate::rtp::{Encoding, PayloadInfo, RtpSender, DEFAULT_PT_TABLE};
+use crate::status::{ChannelStatus, DemodType, FrontendStatus, SpectrumStatus, StatusType, Tlv};
+use crate::util::power2dB;
+use crate::{Error, Result};
+use crossbeam_channel::{Receiver, Sender};
+
+/// Commands accepted over the network or from the local control API.
+#[derive(Debug, Clone)]
+pub enum ChannelCommand {
+    SetFrequency(f64),
+    SetShift(f64),
+    SetFirstLo(f64),
+    SetSamprate(u32),
+    SetChannels(u8),
+    SetEncoding(Encoding),
+    SetDemod(DemodType),
+    SetFilter {
+        low: f32,
+        high: f32,
+        kaiser: Option<f32>,
+    },
+    SetSquelch {
+        open_db: Option<f32>,
+        close_db: Option<f32>,
+        tail: Option<i32>,
+        enable: Option<bool>,
+    },
+    SetGainDb(f32),
+    SetHeadroomDb(f32),
+    SetThresholdDb(f32),
+    SetHangtime(f32),
+    SetRecoveryDb(f32),
+    SetAgc(bool),
+    SetPll(bool),
+    SetPllSquare(bool),
+    SetPllBw(f32),
+    SetEnvelope(bool),
+    SetThresholdExtend(bool),
+    SetTone(f32),
+    SetDeemphTc(f32),
+    SetDeemphGainDb(f32),
+    SetTtl(u8),
+    SetLifetime(i64),
+    SetUpdate(i32),
+    SetOutputDest(SocketAddr),
+    SetOptions(u64),
+    ClearOptions(u64),
+    SetPreset(String),
+    SetOpus {
+        bitrate: Option<i32>,
+        bandwidth: Option<i32>,
+        application: Option<i32>,
+        fec: Option<i32>,
+        dtx: Option<bool>,
+    },
+    Restart,
+    Delete,
+    Poll(u64),
+}
+
+/// A decoded command packet.
+#[derive(Debug, Clone)]
+pub struct CommandPacket {
+    pub source: SocketAddr,
+    pub ssrc: u32,
+    pub tag: u64,
+    pub is_poll: bool,
+    pub commands: Vec<ChannelCommand>,
+}
+
+/// Parse a command payload (leading packet-type byte already stripped).
+pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
+    let mut ssrc = 0u32;
+    let mut tag = 0u64;
+    let mut cmds = Vec::new();
+    let mut poll_only = true;
+    for t in crate::status::TlvIter::new(data) {
+        let Some(ty) = StatusType::from_u8(t.ty) else {
+            continue;
+        };
+        match ty {
+            StatusType::OUTPUT_SSRC => ssrc = t.as_u32(),
+            StatusType::COMMAND_TAG => tag = t.as_u64(),
+            StatusType::PRESET => {
+                poll_only = false;
+                if let Some(s) = t.as_str() {
+                    cmds.push(ChannelCommand::SetPreset(s.to_string()));
+                }
+            }
+            StatusType::RADIO_FREQUENCY => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetFrequency(t.as_f64()));
+            }
+            StatusType::SHIFT_FREQUENCY => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetShift(t.as_f64()));
+            }
+            StatusType::FIRST_LO_FREQUENCY => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetFirstLo(t.as_f64()));
+            }
+            StatusType::OUTPUT_SAMPRATE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSamprate(t.as_u32()));
+            }
+            StatusType::OUTPUT_CHANNELS => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetChannels(t.as_u8().clamp(1, 2)));
+            }
+            StatusType::OUTPUT_ENCODING => {
+                poll_only = false;
+                if let Some(e) = Encoding::from_wire(t.as_i32()) {
+                    cmds.push(ChannelCommand::SetEncoding(e));
+                }
+            }
+            StatusType::DEMOD_TYPE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetDemod(DemodType::from_i32(t.as_i32())));
+            }
+            StatusType::LOW_EDGE | StatusType::HIGH_EDGE => {
+                poll_only = false;
+                // Handled as a pair below in apply; encode a single-side command.
+                let v = t.as_f32();
+                if ty == StatusType::LOW_EDGE {
+                    cmds.push(ChannelCommand::SetFilter {
+                        low: v,
+                        high: v,
+                        kaiser: None,
+                    });
+                } else {
+                    cmds.push(ChannelCommand::SetFilter {
+                        low: v,
+                        high: v,
+                        kaiser: None,
+                    });
+                }
+            }
+            StatusType::KAISER_BETA => {
+                poll_only = false;
+                let k = t.as_f32();
+                cmds.push(ChannelCommand::SetFilter {
+                    low: 0.0,
+                    high: 0.0,
+                    kaiser: Some(k),
+                });
+            }
+            StatusType::SQUELCH_OPEN => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSquelch {
+                    open_db: Some(t.as_f32()),
+                    close_db: None,
+                    tail: None,
+                    enable: None,
+                });
+            }
+            StatusType::SQUELCH_CLOSE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSquelch {
+                    open_db: None,
+                    close_db: Some(t.as_f32()),
+                    tail: None,
+                    enable: None,
+                });
+            }
+            StatusType::SNR_SQUELCH => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSquelch {
+                    open_db: None,
+                    close_db: None,
+                    tail: None,
+                    enable: Some(t.as_bool()),
+                });
+            }
+            StatusType::GAIN => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetGainDb(t.as_f32()));
+            }
+            StatusType::HEADROOM => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetHeadroomDb(t.as_f32()));
+            }
+            StatusType::AGC_THRESHOLD => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetThresholdDb(t.as_f32()));
+            }
+            StatusType::AGC_HANGTIME => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetHangtime(t.as_f32()));
+            }
+            StatusType::AGC_RECOVERY_RATE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetRecoveryDb(t.as_f32()));
+            }
+            StatusType::AGC_ENABLE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetAgc(t.as_bool()));
+            }
+            StatusType::PLL_ENABLE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetPll(t.as_bool()));
+            }
+            StatusType::PLL_SQUARE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetPllSquare(t.as_bool()));
+            }
+            StatusType::PLL_BW => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetPllBw(t.as_f32()));
+            }
+            StatusType::ENVELOPE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetEnvelope(t.as_bool()));
+            }
+            StatusType::THRESH_EXTEND => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetThresholdExtend(t.as_bool()));
+            }
+            StatusType::PL_TONE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetTone(t.as_f32()));
+            }
+            StatusType::DEEMPH_TC => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetDeemphTc(t.as_f32()));
+            }
+            StatusType::DEEMPH_GAIN => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetDeemphGainDb(t.as_f32()));
+            }
+            StatusType::OUTPUT_TTL => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetTtl(t.as_u8()));
+            }
+            StatusType::LIFETIME => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetLifetime(t.as_i64()));
+            }
+            StatusType::STATUS_INTERVAL => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetUpdate(t.as_i32()));
+            }
+            StatusType::OUTPUT_DATA_DEST_SOCKET => {
+                poll_only = false;
+                if let Some(sa) = t.as_socket() {
+                    cmds.push(ChannelCommand::SetOutputDest(sa));
+                }
+            }
+            StatusType::SETOPTS => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetOptions(t.as_u64()));
+            }
+            StatusType::CLEAROPTS => {
+                poll_only = false;
+                cmds.push(ChannelCommand::ClearOptions(t.as_u64()));
+            }
+            StatusType::OPUS_BIT_RATE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetOpus {
+                    bitrate: Some(t.as_i32()),
+                    bandwidth: None,
+                    application: None,
+                    fec: None,
+                    dtx: None,
+                });
+            }
+            StatusType::OPUS_BANDWIDTH => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetOpus {
+                    bitrate: None,
+                    bandwidth: Some(t.as_i32()),
+                    application: None,
+                    fec: None,
+                    dtx: None,
+                });
+            }
+            StatusType::OPUS_APPLICATION => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetOpus {
+                    bitrate: None,
+                    bandwidth: None,
+                    application: Some(t.as_i32()),
+                    fec: None,
+                    dtx: None,
+                });
+            }
+            StatusType::OPUS_FEC => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetOpus {
+                    bitrate: None,
+                    bandwidth: None,
+                    application: None,
+                    fec: Some(t.as_i32()),
+                    dtx: None,
+                });
+            }
+            StatusType::OPUS_DTX => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetOpus {
+                    bitrate: None,
+                    bandwidth: None,
+                    application: None,
+                    fec: None,
+                    dtx: Some(t.as_bool()),
+                });
+            }
+            _ => {}
+        }
+    }
+    CommandPacket {
+        source,
+        ssrc,
+        tag,
+        is_poll: poll_only,
+        commands: cmds,
+    }
+}
+
+/// Runtime state of one demodulator channel.
+pub struct ChannelRuntime {
+    pub cfg: ChannelConfig,
+    pub ssrc: u32,
+    pub filter: FilterOutput,
+    pub demod: Demod,
+    pub audio_rate: u32,
+    pub out: Option<UdpSender>,
+    pub status_out: Option<UdpSender>,
+    pub rtp: RtpSender,
+    pub payload_type: u8,
+    pub opus: Option<OpusEncoder>,
+    pub resampler: Option<LinearResampler>,
+    pub opus_rate: u32,
+    pub opus_channels: u8,
+    pub data_packet: Vec<u8>,
+    pub samples: u64,
+    pub packets: u64,
+    pub packets_in: u64,
+    pub errors: u64,
+    pub clocktime: i64,
+    pub tag: u64,
+    pub update: i32,
+    pub filter_rate: f64,
+    pub input_rate: f64,
+    pub last_shift: i32,
+    pub last_fine: f64,
+    pub last_n0: f32,
+    pub output_power: f32,
+    pub silence: bool,
+    pub started: bool,
+    pub lifetime: i64,
+    pub deleted: bool,
+    pub spectrum: SpectrumStatus,
+    pub bin_bytes: Vec<u8>,
+    pub decoder: Option<NativeDecoder>,
+    pub last_decodes: Vec<Decode>,
+    pub source_socket: Option<SocketAddr>,
+    pub frontend_description: String,
+}
+
+impl ChannelRuntime {
+    pub fn new(
+        cfg: ChannelConfig,
+        ssrc: u32,
+        input: &crate::dsp::FilterInput,
+        blocktime: f64,
+        frontend: &FrontendStatus,
+        iface: Option<&str>,
+    ) -> Result<Self> {
+        let filter_rate = cfg.samprate as f64;
+        let mut filter = FilterOutput::new(input, filter_rate, blocktime);
+        filter.set_filter(cfg.low, cfg.high, cfg.kaiser_beta);
+        let audio_rate = match cfg.demod {
+            DemodType::Wfm => WFM_OUTPUT_SAMPRATE,
+            _ => cfg.samprate,
+        };
+        let demod = Demod::new(&cfg, blocktime);
+        let mut payload_table = crate::rtp::PayloadMap::new();
+        let payload_type =
+            if let Some(pt) = payload_table.find_or_alloc(audio_rate, cfg.channels, cfg.encoding) {
+                pt
+            } else {
+                // Fall back to 16-bit mono at the audio rate.
+                122
+            };
+        let opus_rate = 48_000;
+        let opus_channels = 2u8;
+        let opus = if matches!(cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
+            Some(OpusEncoder::default_for(opus_rate, opus_channels)?)
+        } else {
+            None
+        };
+        let resampler =
+            if opus.is_some() && (audio_rate != opus_rate || cfg.channels != opus_channels) {
+                Some(LinearResampler::new(
+                    audio_rate,
+                    opus_rate,
+                    cfg.channels.max(1) as usize,
+                    opus_channels as usize,
+                ))
+            } else {
+                None
+            };
+        let dest = cfg.dest;
+        let mut out = None;
+        let mut status_out = None;
+        if let Some(d) = dest {
+            out = Some(UdpSender::new(d, cfg.ttl, true, iface)?);
+            let mut stat = d;
+            stat.set_port(crate::DEFAULT_STAT_PORT);
+            status_out = Some(UdpSender::new(stat, cfg.ttl, true, iface)?);
+        }
+        let rtp = RtpSender::new(ssrc, payload_type);
+        let _ = DEFAULT_PT_TABLE;
+        let lifetime = cfg.lifetime_blocks;
+        Ok(Self {
+            ssrc,
+            filter_rate,
+            input_rate: frontend.samprate,
+            filter,
+            demod,
+            audio_rate,
+            out,
+            status_out,
+            rtp,
+            payload_type,
+            opus,
+            resampler,
+            opus_rate,
+            opus_channels,
+            data_packet: Vec::new(),
+            samples: 0,
+            packets: 0,
+            packets_in: 0,
+            errors: 0,
+            clocktime: 0,
+            tag: 0,
+            update: cfg.update,
+            last_shift: i32::MIN,
+            last_fine: f64::NAN,
+            last_n0: f32::NAN,
+            output_power: f32::NAN,
+            silence: true,
+            started: false,
+            lifetime,
+            deleted: false,
+            spectrum: SpectrumStatus::default(),
+            bin_bytes: Vec::new(),
+            decoder: match &cfg.decoder {
+                Some(mode) if !crate::decoders::is_raw_mode(mode) => {
+                    Some(NativeDecoder::new(mode, audio_rate)?)
+                }
+                _ => None,
+            },
+            last_decodes: Vec::new(),
+            source_socket: None,
+            frontend_description: frontend.description.clone(),
+            cfg,
+        })
+    }
+
+    pub fn tune_to(&mut self, frontend_freq: f64, input: &crate::dsp::FilterInput) {
+        let offset = self.cfg.freq - frontend_freq;
+        if let Some((shift, fine)) =
+            FilterOutput::compute_tuning(input.points, self.filter_rate, offset)
+        {
+            if shift != self.last_shift || (fine - self.last_fine).abs() > 1e-9 {
+                self.filter.set_tuning(shift, fine);
+                self.last_shift = shift;
+                self.last_fine = fine;
+            }
+        }
+    }
+
+    pub fn process(
+        &mut self,
+        frame: &InputFrame,
+        frontend_freq: f64,
+        input: &crate::dsp::FilterInput,
+    ) -> Result<Option<Vec<f32>>> {
+        self.tune_to(frontend_freq, input);
+        let offset = self.cfg.freq - frontend_freq;
+        if FilterOutput::compute_tuning(input.points, self.filter_rate, offset).is_none() {
+            self.output_power = 0.0;
+            return Ok(None);
+        }
+        // Spectrum analysis reads the shared front-end FFT directly.
+        if let Demod::Spectrum(s) = &mut self.demod {
+            let shift = self.filter.shift;
+            s.process_input(frame, shift, self.input_rate);
+            self.spectrum.window = self.cfg.spectrum_window;
+            self.spectrum.rbw = s.rbw();
+            self.spectrum.bin_count = s.bins().len() as i32;
+            self.spectrum.crossover = self.cfg.spectrum_crossover;
+            self.spectrum.shape = self.cfg.spectrum_shape;
+            self.spectrum.fft_n = frame.points as i32;
+            self.spectrum.noise_bw = s.noise_bw();
+            self.spectrum.fft_avg = self.cfg.spectrum_avg;
+            self.spectrum.overlap = self.cfg.spectrum_overlap;
+            self.spectrum.base = s.base();
+            self.spectrum.step = s.step();
+            self.spectrum.bins = s.bins().to_vec();
+            self.bin_bytes = s.byte_bins().to_vec();
+            return Ok(None);
+        }
+        let mut baseband = Vec::new();
+        self.filter.process_into(frame, &mut baseband);
+        if baseband.is_empty() {
+            return Ok(None);
+        }
+        if !self.last_n0.is_finite() || self.last_n0 <= 0.0 {
+            self.last_n0 = estimate_noise_density(&frame.spectrum, self.input_rate, 1.0);
+        } else {
+            let n = estimate_noise_density(&frame.spectrum, self.filter_rate, 1.0);
+            let alpha = 1.0 - (-(0.02f32) / 0.2).exp();
+            self.last_n0 += alpha * (n - self.last_n0);
+        }
+        let block = self.demod.process(&baseband, self.last_n0);
+        if let Some(decoder) = &mut self.decoder {
+            let mono = channel_audio(&block.samples, block.channels);
+            for d in decoder.push(&mono) {
+                eprintln!(
+                    "{} {} {:7.1} Hz {:5.1} dB dt {:+.2} {}",
+                    self.cfg.name, d.mode, d.freq_hz, d.snr_db, d.dt_sec, d.text
+                );
+                self.last_decodes.push(d);
+            }
+            if self.last_decodes.len() > 64 {
+                let excess = self.last_decodes.len() - 64;
+                self.last_decodes.drain(..excess);
+            }
+        }
+        let stats = self.demod.stats();
+        self.output_power = stats.output_power;
+        self.spectrum = SpectrumStatus::default();
+        if let Demod::Spectrum(s) = &self.demod {
+            self.spectrum.window = self.cfg.spectrum_window;
+            self.spectrum.rbw = s.rbw();
+            self.spectrum.bin_count = s.bins().len() as i32;
+            self.spectrum.crossover = self.cfg.spectrum_crossover;
+            self.spectrum.shape = self.cfg.spectrum_shape;
+            self.spectrum.fft_n = s.fft_n() as i32;
+            self.spectrum.noise_bw = s.noise_bw();
+            self.spectrum.fft_avg = self.cfg.spectrum_avg;
+            self.spectrum.overlap = self.cfg.spectrum_overlap;
+            self.spectrum.base = s.base();
+            self.spectrum.step = s.step();
+            self.spectrum.bins = s.bins().to_vec();
+        } else {
+            let _ = stats;
+        }
+        if block.is_empty() {
+            return Ok(None);
+        }
+        self.samples += (block.samples.len() / block.channels as usize) as u64;
+        self.silence = block.silent;
+        Ok(Some(block.samples))
+    }
+
+    /// Encode and transmit one demodulated block.
+    pub fn send(&mut self, samples: &[f32], silent: bool) -> Result<()> {
+        let Some(out) = &self.out else {
+            return Ok(());
+        };
+        let channels = self.demod_channels();
+        let frames = samples.len() / channels.max(1) as usize;
+        if frames == 0 {
+            return Ok(());
+        }
+        let mut payload = Vec::new();
+        let mut timestamp_samples = frames as u32;
+        if self.opus.is_some() {
+            let mut pcm = if let Some(rs) = &mut self.resampler {
+                rs.process(samples)
+            } else {
+                samples.to_vec()
+            };
+            if pcm.is_empty() {
+                pcm = vec![0.0; self.opus_channels as usize * 960];
+            }
+            let mut opus = self.opus.take().expect("opus encoder");
+            opus.encode(&mut pcm, &mut payload)?;
+            self.opus = Some(opus);
+            timestamp_samples = (pcm.len() / self.opus_channels.max(1) as usize) as u32;
+        } else {
+            encode_pcm(samples, self.cfg.encoding, &mut payload);
+        }
+        self.rtp.packet(
+            &payload,
+            timestamp_samples,
+            silent && self.packets == 0,
+            &mut self.data_packet,
+        );
+        if let Err(e) = out.send(&self.data_packet) {
+            self.errors += 1;
+            return Err(Error::Io(e));
+        }
+        self.packets += 1;
+        Ok(())
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.cfg.encoding
+    }
+
+    pub fn demod_channels(&self) -> u8 {
+        match self.demod {
+            Demod::Wfm(_) => 2,
+            _ => self.cfg.channels.max(1),
+        }
+    }
+
+    pub fn stats(&self) -> DemodStats {
+        self.demod.stats()
+    }
+
+    pub fn status(&self, frontend: &FrontendStatus) -> ChannelStatus {
+        let stats = self.stats();
+        ChannelStatus {
+            ssrc: self.ssrc,
+            tag: self.tag,
+            packets_in: self.packets_in,
+            lifetime: self.lifetime,
+            clocktime: self.clocktime,
+            input_samples: self.samples,
+            tune_freq: self.cfg.freq,
+            second_lo: self.cfg.second_lo,
+            shift: self.cfg.shift,
+            sweep_rate: self.cfg.sweep_rate,
+            sweep_duration: self.cfg.sweep_duration,
+            sweep_period: self.cfg.sweep_period,
+            sweep_start: self.cfg.sweep_start,
+            demod_type: self.cfg.demod,
+            preset: self.cfg.name.clone(),
+            filter_low: self.cfg.low,
+            filter_high: self.cfg.high,
+            kaiser_beta: self.cfg.kaiser_beta,
+            output_samprate: if self.opus.is_some() {
+                self.opus_rate as i32
+            } else {
+                self.audio_rate as i32
+            },
+            output_channels: if self.opus.is_some() {
+                self.opus_channels as i32
+            } else {
+                self.demod_channels() as i32
+            },
+            output_encoding: self.cfg.encoding,
+            rtp_pt: self.payload_type,
+            output_ttl: self.cfg.ttl as i32,
+            output_dest: self.cfg.dest,
+            output_source: self.source_socket,
+            bb_power: stats.bb_power,
+            n0: self.last_n0,
+            foffset: stats.foffset,
+            pll_enable: self.cfg.pll,
+            pll_lock: stats.pll_lock,
+            pll_square: self.cfg.square,
+            pll_phase: stats.pll_phase,
+            pll_bw: self.cfg.pll_bw,
+            pll_wraps: stats.pll_rotations,
+            pll_snr: stats.pll_snr,
+            envelope: self.cfg.envelope,
+            agc: self.cfg.agc,
+            hangtime: self.cfg.hangtime,
+            threshold: self.cfg.threshold,
+            recovery_rate: self.cfg.recovery_rate,
+            gain: self.cfg.gain,
+            headroom: self.cfg.headroom,
+            independent_sideband: self.cfg.independent_sideband,
+            filter2: self.cfg.filter2,
+            filter2_blocksize: 0,
+            filter2_fir_length: 0,
+            filter2_kaiser_beta: self.cfg.kaiser_beta,
+            squelch_enable: self.cfg.snr_squelch,
+            squelch_open: self.cfg.squelch_open,
+            squelch_close: self.cfg.squelch_close,
+            fm_snr: stats.fm_snr,
+            peak_deviation: stats.peak_deviation,
+            pl_tone: self.cfg.tone_freq,
+            pl_deviation: stats.pl_deviation,
+            deemphasis_tc: self.cfg.deemph_tc_us * 1e-6,
+            deemphasis_gain: self.cfg.deemph_gain,
+            threshold_extend: self.cfg.threshold_extend,
+            output_level: self.output_power,
+            output_samples: self.samples,
+            rtp_timesnap: self.rtp.timestamp,
+            data_packets: self.packets,
+            metadata_packets: self.packets_in,
+            filter_drops: 0,
+            status_interval: self.update,
+            opus_bitrate: self.cfg.opus_bitrate,
+            opus_bandwidth: self.cfg.opus_bandwidth,
+            opus_application: self.cfg.opus_application,
+            opus_fec: self.cfg.opus_fec,
+            opus_dtx: self.cfg.opus_dtx,
+            spectrum: self.spectrum.clone(),
+            bin_bytes: self.bin_bytes.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Apply a command; returns true when the channel should be restarted.
+    pub fn apply(
+        &mut self,
+        cmd: ChannelCommand,
+        input: &crate::dsp::FilterInput,
+        blocktime: f64,
+    ) -> bool {
+        match cmd {
+            ChannelCommand::SetFrequency(f) => self.cfg.freq = f,
+            ChannelCommand::SetShift(f) => {
+                self.cfg.shift = f;
+            }
+            ChannelCommand::SetFirstLo(f) => {
+                self.cfg.freq = f;
+            }
+            ChannelCommand::SetSamprate(s) => {
+                self.cfg.samprate = crate::modes::round_samprate(s, blocktime, 5).max(1000);
+                self.filter_rate = self.cfg.samprate as f64;
+                self.audio_rate = if self.cfg.demod == DemodType::Wfm {
+                    WFM_OUTPUT_SAMPRATE
+                } else {
+                    self.cfg.samprate
+                };
+                return true;
+            }
+            ChannelCommand::SetChannels(c) => {
+                self.cfg.channels = c.clamp(1, 2);
+                return true;
+            }
+            ChannelCommand::SetEncoding(e) => {
+                self.cfg.encoding = e;
+                return true;
+            }
+            ChannelCommand::SetDemod(d) => {
+                if d != DemodType::Invalid && d != self.cfg.demod {
+                    self.cfg.demod = d;
+                    return true;
+                }
+            }
+            ChannelCommand::SetFilter { low, high, kaiser } => {
+                if let Some(k) = kaiser {
+                    self.cfg.kaiser_beta = k;
+                }
+                if low != 0.0 || high != 0.0 {
+                    if low != high {
+                        self.cfg.low = low;
+                        self.cfg.high = high;
+                    } else if low < 0.0 {
+                        self.cfg.low = low;
+                    } else if low > 0.0 {
+                        self.cfg.high = low;
+                    }
+                }
+                self.filter
+                    .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+            }
+            ChannelCommand::SetSquelch {
+                open_db,
+                close_db,
+                tail,
+                enable,
+            } => {
+                if let Some(x) = open_db {
+                    self.cfg.squelch_open = crate::util::dB2power(x);
+                }
+                if let Some(x) = close_db {
+                    self.cfg.squelch_close = crate::util::dB2power(x);
+                }
+                if let Some(x) = tail {
+                    self.cfg.squelch_tail = x;
+                }
+                if let Some(x) = enable {
+                    self.cfg.snr_squelch = x;
+                }
+                return true;
+            }
+            ChannelCommand::SetGainDb(x) => {
+                self.cfg.gain = crate::util::dB2voltage(x);
+                return true;
+            }
+            ChannelCommand::SetHeadroomDb(x) => {
+                self.cfg.headroom = crate::util::dB2voltage(-x.abs());
+                return true;
+            }
+            ChannelCommand::SetThresholdDb(x) => {
+                self.cfg.threshold = crate::util::dB2voltage(-x.abs());
+                return true;
+            }
+            ChannelCommand::SetHangtime(x) => self.cfg.hangtime = x.abs(),
+            ChannelCommand::SetRecoveryDb(x) => {
+                self.cfg.recovery_rate = crate::util::dB2voltage(x.abs());
+                return true;
+            }
+            ChannelCommand::SetAgc(v) => {
+                self.cfg.agc = v;
+                return true;
+            }
+            ChannelCommand::SetPll(v) => {
+                self.cfg.pll = v;
+                return true;
+            }
+            ChannelCommand::SetPllSquare(v) => {
+                self.cfg.square = v;
+                if v {
+                    self.cfg.pll = true;
+                }
+                return true;
+            }
+            ChannelCommand::SetPllBw(v) => {
+                self.cfg.pll_bw = v;
+                return true;
+            }
+            ChannelCommand::SetEnvelope(v) => {
+                self.cfg.envelope = v;
+                return true;
+            }
+            ChannelCommand::SetThresholdExtend(v) => {
+                self.cfg.threshold_extend = v;
+                return true;
+            }
+            ChannelCommand::SetTone(v) => {
+                self.cfg.tone_freq = v.abs();
+                return true;
+            }
+            ChannelCommand::SetDeemphTc(v) => {
+                self.cfg.deemph_tc_us = v.abs();
+                return true;
+            }
+            ChannelCommand::SetDeemphGainDb(v) => {
+                self.cfg.deemph_gain = crate::util::dB2voltage(v);
+                return true;
+            }
+            ChannelCommand::SetTtl(v) => {
+                self.cfg.ttl = v;
+                if let Some(out) = &mut self.out {
+                    let _ = out.set_ttl(v);
+                }
+            }
+            ChannelCommand::SetLifetime(v) => {
+                self.lifetime = v;
+                if v <= 0 {
+                    self.deleted = true;
+                }
+            }
+            ChannelCommand::SetUpdate(v) => self.update = v.abs(),
+            ChannelCommand::SetOutputDest(sa) => {
+                self.cfg.dest = Some(sa);
+                return true;
+            }
+            ChannelCommand::SetOptions(o) => self.cfg.options_bits(o),
+            ChannelCommand::ClearOptions(o) => self.cfg.options_bits_clear(o),
+            ChannelCommand::SetPreset(p) => {
+                self.cfg.name = p;
+            }
+            ChannelCommand::SetOpus {
+                bitrate,
+                bandwidth,
+                application,
+                fec,
+                dtx,
+            } => {
+                if let Some(x) = bitrate {
+                    self.cfg.opus_bitrate = x;
+                }
+                if let Some(x) = bandwidth {
+                    self.cfg.opus_bandwidth = x;
+                }
+                if let Some(x) = application {
+                    self.cfg.opus_application = x;
+                }
+                if let Some(x) = fec {
+                    self.cfg.opus_fec = x;
+                }
+                if let Some(x) = dtx {
+                    self.cfg.opus_dtx = x;
+                }
+                return true;
+            }
+            ChannelCommand::Restart => return true,
+            ChannelCommand::Delete => {}
+            ChannelCommand::Poll(_) => {}
+        }
+        let _ = input;
+        false
+    }
+
+    pub fn rebuild(
+        &mut self,
+        input: &crate::dsp::FilterInput,
+        blocktime: f64,
+        frontend: &FrontendStatus,
+        iface: Option<&str>,
+    ) -> Result<()> {
+        let fresh = ChannelRuntime::new(
+            self.cfg.clone(),
+            self.ssrc,
+            input,
+            blocktime,
+            frontend,
+            iface,
+        )?;
+        self.filter = fresh.filter;
+        self.input_rate = fresh.input_rate;
+        self.demod = fresh.demod;
+        self.decoder = fresh.decoder;
+        self.last_decodes = fresh.last_decodes;
+        self.audio_rate = fresh.audio_rate;
+        self.out = fresh.out;
+        self.status_out = fresh.status_out;
+        self.opus = fresh.opus;
+        self.resampler = fresh.resampler;
+        self.opus_rate = fresh.opus_rate;
+        self.opus_channels = fresh.opus_channels;
+        self.rtp = fresh.rtp;
+        self.payload_type = fresh.payload_type;
+        self.last_shift = i32::MIN;
+        self.last_fine = f64::NAN;
+        self.spectrum = SpectrumStatus::default();
+        Ok(())
+    }
+}
+
+/// Simple fan-out channel used by the manager if it ever moves to worker
+/// threads.  Kept here so the public API is ready for the threaded version.
+pub type FrameSender = Sender<Arc<InputFrame>>;
+pub type FrameReceiver = Receiver<Arc<InputFrame>>;
+
+/// Build a config for a dynamically created channel.
+pub fn dynamic_config(
+    dict: &Dictionary,
+    ssrc: u32,
+    template: &ChannelConfig,
+    blocktime: f64,
+) -> ChannelConfig {
+    let mut cfg = template.clone();
+    cfg.name = format!("dyn {ssrc:08x}");
+    // Apply any [global] data prefix convention used by the site.
+    let prefix = dict.get_string("global", "data", "");
+    if !prefix.is_empty() {
+        // A literal address is reused (SSRC distinguishes streams); a name is
+        // turned into a distinct multicast group per dynamic channel.
+        if let Ok(sa) = crate::multicast::parse_dest(prefix, crate::DEFAULT_RTP_PORT) {
+            cfg.data = Some(prefix.to_string());
+            cfg.dest = Some(sa);
+        } else {
+            cfg.data = Some(format!("{prefix}-{ssrc:08x}"));
+            cfg.dest = None;
+            cfg.resolve_dest(crate::DEFAULT_RTP_PORT);
+        }
+    }
+    if cfg.freq == 0.0 {
+        cfg.freq = dict
+            .get("global", "frequency")
+            .and_then(crate::config::parse_number)
+            .unwrap_or(0.0);
+    }
+    let _ = blocktime;
+    cfg
+}
+
+/// Build a human-readable summary of a channel's status.
+pub fn status_line(ch: &ChannelStatus) -> String {
+    format!(
+        "{:08x} {:>10.4} MHz {:8} {:>8.0} Hz {:>8} Hz {}",
+        ch.ssrc,
+        ch.tune_freq / 1e6,
+        ch.demod_type.name(),
+        ch.output_samprate as f64,
+        power2dB(ch.output_level).max(-200.0),
+        ch.output_encoding.name()
+    )
+}

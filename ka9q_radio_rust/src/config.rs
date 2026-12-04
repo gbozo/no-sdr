@@ -1,0 +1,516 @@
+//! INI configuration handling compatible with ka9q-radio's use of iniparser.
+//!
+//! The original program uses iniparser and combines `section:key` names.
+//! This module provides the same semantics: case-insensitive section and key
+//! lookup, `;`/`#` comments, quoted strings, and the numeric suffixes used by
+//! the shipped configuration files (`k`, `m`, `g`, plus frequency strings such
+//! as `14m074000`).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::{Error, Result};
+
+/// One section's key/value pairs, preserving insertion order.
+#[derive(Debug, Clone, Default)]
+pub struct Section {
+    pub name: String,
+    entries: Vec<(String, String)>,
+    index: HashMap<String, usize>,
+}
+
+impl Section {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        let lower = key.to_ascii_lowercase();
+        let value = value.into();
+        if let Some(&i) = self.index.get(&lower) {
+            self.entries[i].1 = value;
+        } else {
+            self.index.insert(lower, self.entries.len());
+            self.entries.push((key, value));
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let lower = key.to_ascii_lowercase();
+        self.index.get(&lower).map(|&i| self.entries[i].1.as_str())
+    }
+
+    pub fn get_int(&self, key: &str, default: i64) -> i64 {
+        self.get(key).and_then(|s| parse_i64(s)).unwrap_or(default)
+    }
+
+    pub fn get_unsigned(&self, key: &str, default: u64) -> u64 {
+        self.get_int(key, default as i64).unsigned_abs()
+    }
+
+    pub fn get_float(&self, key: &str, default: f32) -> f32 {
+        self.get(key)
+            .and_then(|s| parse_number(s))
+            .map(|v| v as f32)
+            .unwrap_or(default)
+    }
+
+    pub fn get_double(&self, key: &str, default: f64) -> f64 {
+        self.get(key)
+            .and_then(|s| parse_number(s))
+            .unwrap_or(default)
+    }
+
+    pub fn get_bool(&self, key: &str, default: bool) -> bool {
+        self.get(key).map(parse_bool).unwrap_or(default)
+    }
+
+    pub fn get_string<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.get(key).unwrap_or(default)
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.index.contains_key(&key.to_ascii_lowercase())
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(k, _)| k.as_str())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// A parsed INI file.  Sections are stored case-insensitively and in order.
+#[derive(Debug, Clone, Default)]
+pub struct Dictionary {
+    sections: Vec<Section>,
+    index: HashMap<String, usize>,
+    pub source: Option<PathBuf>,
+}
+
+impl Dictionary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut d = Self::new();
+        d.parse_into(text)?;
+        Ok(d)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path).map_err(|e| {
+            Error::config(format!("cannot read config file {}: {e}", path.display()))
+        })?;
+        let mut d = Self::parse(&text)?;
+        d.source = Some(path.to_path_buf());
+        Ok(d)
+    }
+
+    /// Load a file and every `*.conf` file in a sibling `.d` directory,
+    /// mirroring radiod's `radiod@name.conf.d/` convention.
+    pub fn load_with_dropins(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut d = Self::load(path)?;
+        let dropin = PathBuf::from(format!("{}.d", path.display()));
+        if dropin.is_dir() {
+            let mut files: Vec<_> = fs::read_dir(&dropin)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+                .collect();
+            files.sort();
+            for f in files {
+                let sub = Self::load(&f)?;
+                d.merge(sub);
+            }
+        }
+        Ok(d)
+    }
+
+    pub fn merge(&mut self, other: Dictionary) {
+        for sec in other.sections {
+            for (k, v) in sec.entries {
+                self.set(&sec.name, &k, &v);
+            }
+        }
+    }
+
+    pub fn parse_into(&mut self, text: &str) -> Result<()> {
+        let mut current = String::from("global");
+        self.ensure_section(&current);
+        let mut pending: Option<String> = None;
+
+        for (lineno, raw) in text.lines().enumerate() {
+            let mut line = strip_comment(raw);
+            if line.trim().is_empty() {
+                continue;
+            }
+            // Backslash continuation, as used by the shipped band lists.
+            if line.trim_end().ends_with('\\') {
+                let s = line.trim_end().trim_end_matches('\\').to_string();
+                pending = Some(match pending {
+                    Some(p) => format!("{p} {s}"),
+                    None => s,
+                });
+                continue;
+            }
+            if let Some(p) = pending.take() {
+                line = format!("{p} {line}");
+            }
+            let line = line.trim();
+            if line.starts_with('[') {
+                let end = line.find(']').ok_or_else(|| {
+                    Error::config(format!("line {}: unterminated section header", lineno + 1))
+                })?;
+                current = line[1..end].trim().to_string();
+                if current.is_empty() {
+                    return Err(Error::config(format!(
+                        "line {}: empty section name",
+                        lineno + 1
+                    )));
+                }
+                self.ensure_section(&current);
+                continue;
+            }
+            let eq = line
+                .find('=')
+                .ok_or_else(|| Error::config(format!("line {}: expected key=value", lineno + 1)))?;
+            let key = line[..eq].trim();
+            if key.is_empty() {
+                return Err(Error::config(format!("line {}: empty key", lineno + 1)));
+            }
+            let value = unquote(line[eq + 1..].trim());
+            self.set(&current, key, &value);
+        }
+        Ok(())
+    }
+
+    fn ensure_section(&mut self, name: &str) -> usize {
+        let lower = name.to_ascii_lowercase();
+        if let Some(&i) = self.index.get(&lower) {
+            return i;
+        }
+        self.index.insert(lower, self.sections.len());
+        self.sections.push(Section::new(name));
+        self.sections.len() - 1
+    }
+
+    pub fn section(&self, name: &str) -> Option<&Section> {
+        self.index
+            .get(&name.to_ascii_lowercase())
+            .map(|&i| &self.sections[i])
+    }
+
+    pub fn section_mut(&mut self, name: &str) -> Option<&mut Section> {
+        match self.index.get(&name.to_ascii_lowercase()) {
+            Some(&i) => Some(&mut self.sections[i]),
+            None => None,
+        }
+    }
+
+    pub fn sections(&self) -> impl Iterator<Item = &Section> {
+        self.sections.iter()
+    }
+
+    pub fn section_names(&self) -> impl Iterator<Item = &str> {
+        self.sections.iter().map(|s| s.name.as_str())
+    }
+
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        self.section(section).and_then(|s| s.get(key))
+    }
+
+    pub fn set(&mut self, section: &str, key: &str, value: &str) {
+        let i = self.ensure_section(section);
+        self.sections[i].insert(key, value);
+    }
+
+    pub fn get_int(&self, section: &str, key: &str, default: i64) -> i64 {
+        self.section(section)
+            .map(|s| s.get_int(key, default))
+            .unwrap_or(default)
+    }
+
+    pub fn get_unsigned(&self, section: &str, key: &str, default: u64) -> u64 {
+        self.section(section)
+            .map(|s| s.get_unsigned(key, default))
+            .unwrap_or(default)
+    }
+
+    pub fn get_float(&self, section: &str, key: &str, default: f32) -> f32 {
+        self.section(section)
+            .map(|s| s.get_float(key, default))
+            .unwrap_or(default)
+    }
+
+    pub fn get_double(&self, section: &str, key: &str, default: f64) -> f64 {
+        self.section(section)
+            .map(|s| s.get_double(key, default))
+            .unwrap_or(default)
+    }
+
+    pub fn get_bool(&self, section: &str, key: &str, default: bool) -> bool {
+        self.section(section)
+            .map(|s| s.get_bool(key, default))
+            .unwrap_or(default)
+    }
+
+    pub fn get_string<'a>(&'a self, section: &str, key: &str, default: &'a str) -> &'a str {
+        self.section(section)
+            .and_then(|s| s.get(key))
+            .unwrap_or(default)
+    }
+
+    /// First value found: preferred section then fallback section.
+    pub fn get2_string<'a>(
+        &'a self,
+        sec1: &str,
+        sec2: &str,
+        key: &str,
+        default: &'a str,
+    ) -> &'a str {
+        self.get(sec2, key)
+            .or_else(|| self.get(sec1, key))
+            .unwrap_or(default)
+    }
+
+    pub fn get2_int(&self, sec1: &str, sec2: &str, key: &str, default: i64) -> i64 {
+        self.get_int(sec2, key, self.get_int(sec1, key, default))
+    }
+
+    pub fn get2_bool(&self, sec1: &str, sec2: &str, key: &str, default: bool) -> bool {
+        self.get_bool(sec2, key, self.get_bool(sec1, key, default))
+    }
+
+    pub fn get2_float(&self, sec1: &str, sec2: &str, key: &str, default: f32) -> f32 {
+        self.get_float(sec2, key, self.get_float(sec1, key, default))
+    }
+
+    pub fn get2_double(&self, sec1: &str, sec2: &str, key: &str, default: f64) -> f64 {
+        self.get_double(sec2, key, self.get_double(sec1, key, default))
+    }
+
+    /// Warn (to stderr) about keys that are not in the supplied whitelist.
+    /// Returns the number of unknown keys.
+    pub fn validate_section(&self, section: &str, valid: &[&str]) -> usize {
+        let Some(sec) = self.section(section) else {
+            return 0;
+        };
+        let mut bad = 0;
+        for key in sec.keys() {
+            let lower = key.to_ascii_lowercase();
+            if !valid.iter().any(|v| v.eq_ignore_ascii_case(&lower)) {
+                bad += 1;
+                let hint = nearest(&lower, valid);
+                match hint {
+                    Some(h) => {
+                        eprintln!("Unknown config entry [{section}] {key}; did you mean {h}?")
+                    }
+                    None => eprintln!("Unknown config entry [{section}] {key}"),
+                }
+            }
+        }
+        bad
+    }
+}
+
+fn strip_comment(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_quote = false;
+    let mut quote = ' ';
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quote {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if in_quote {
+            if ch == quote {
+                in_quote = false;
+            }
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                in_quote = true;
+                quote = ch;
+                out.push(ch);
+            }
+            ';' | '#' => break,
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 {
+        let b = s.as_bytes();
+        if (b[0] == b'"' && b[s.len() - 1] == b'"') || (b[0] == b'\'' && b[s.len() - 1] == b'\'') {
+            return s[1..s.len() - 1].to_string();
+        }
+    }
+    s.to_string()
+}
+
+/// Parse a boolean the way iniparser does (`y/yes/true/on/1`, `n/no/false/off/0`).
+pub fn parse_bool(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "true" | "t" | "on" | "1" | "enable" | "enabled"
+    )
+}
+
+/// Parse an integer with optional `k`/`m`/`g` SI suffix.
+pub fn parse_i64(s: &str) -> Option<i64> {
+    parse_number(s).map(|v| v.round() as i64)
+}
+
+/// Parse a number with an SI or frequency-style suffix.
+///
+/// Accepted forms:
+/// * ordinary decimal / scientific (`1.5e3`, `-2.4`)
+/// * SI multipliers (`912k`, `2.4m`, `1g`)
+/// * frequency notation without a decimal point (`14m074000` = 14.074 MHz,
+///   `144m488500` = 144.4885 MHz)
+pub fn parse_number(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    // SI / frequency multiplier, possibly used as an embedded decimal point
+    // ("14m074000" = 14.074 MHz).
+    if let Some(pos) = lower.find(['k', 'm', 'g']) {
+        let mult = match lower.as_bytes()[pos] {
+            b'k' => 1e3,
+            b'm' => 1e6,
+            b'g' => 1e9,
+            _ => unreachable!(),
+        };
+        let mut num = lower[..pos].to_string();
+        let frac = &lower[pos + 1..];
+        if !frac.is_empty() {
+            if !frac.starts_with('.') && !num.is_empty() {
+                num.push('.');
+            }
+            num.push_str(frac);
+        }
+        return num.parse::<f64>().ok().map(|v| v * mult);
+    }
+    s.parse::<f64>().ok()
+}
+
+fn nearest<'a>(input: &str, choices: &'a [&str]) -> Option<&'a str> {
+    let mut best: Option<(&str, usize)> = None;
+    for &c in choices {
+        if c.eq_ignore_ascii_case(input) {
+            return Some(c);
+        }
+        let d = levenshtein(input, &c.to_ascii_lowercase());
+        if best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((c, d));
+        }
+    }
+    match best {
+        Some((c, d)) if d <= 2 => Some(c),
+        _ => None,
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == *cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+impl fmt::Display for Dictionary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for sec in &self.sections {
+            writeln!(f, "[{}]", sec.name)?;
+            for (k, v) in sec.iter() {
+                writeln!(f, "{k} = {v}")?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
+    }
+}
+
+/// Split a whitespace-separated list of frequencies, e.g. `freq = 1m840 3m573`.
+pub fn parse_freq_list(s: &str) -> Vec<f64> {
+    s.split_whitespace().filter_map(parse_number).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ini() {
+        let d = Dictionary::parse(
+            r#"
+            [global]
+            hardware = "sig_gen"
+            samprate = 2.4m ; comment
+            [band]
+            freq = 14m074000
+            low = -5000
+            enable = yes
+            "#,
+        )
+        .unwrap();
+        assert_eq!(d.get_string("global", "hardware", ""), "sig_gen");
+        assert_eq!(d.get_double("global", "samprate", 0.0), 2.4e6);
+        assert_eq!(d.get_double("band", "freq", 0.0), 14_074_000.0);
+        assert_eq!(d.get_int("band", "low", 0), -5000);
+        assert!(d.get_bool("band", "enable", false));
+    }
+
+    #[test]
+    fn frequency_shorthand() {
+        assert_eq!(parse_number("144m488500"), Some(144_488_500.0));
+        assert_eq!(parse_number("1m840"), Some(1_840_000.0));
+        assert_eq!(parse_number("29m7"), Some(29_700_000.0));
+        assert_eq!(parse_number("912k"), Some(912_000.0));
+    }
+
+    #[test]
+    fn comments_and_quotes() {
+        let d = Dictionary::parse("[a]\nkey = \"x;y\" # z\n").unwrap();
+        assert_eq!(d.get_string("a", "key", ""), "x;y");
+    }
+}

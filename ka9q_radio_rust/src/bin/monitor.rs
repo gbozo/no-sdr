@@ -1,0 +1,275 @@
+//! `monitor` — receive and record an audio RTP stream.
+//!
+//! The C version plays audio through PortAudio.  This port records to a WAV
+//! file, writes raw PCM to stdout, or pipes raw PCM into a player process
+//! (`--exec 'aplay -f S16_LE -r 24000 -c 1'`), which keeps the build free of
+//! audio-backend dependencies.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{exit, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ka9q_radio::audio::WavWriter;
+use ka9q_radio::config::Dictionary;
+use ka9q_radio::netaudio::AudioStream;
+use ka9q_radio::util::f32_to_i16_sat;
+
+enum Sink {
+    Wav(WavWriter),
+    RawStdout,
+    RawFile(File),
+    Pipe(std::process::Child),
+}
+
+impl Sink {
+    fn write(&mut self, samples: &[f32]) -> io::Result<()> {
+        match self {
+            Sink::Wav(w) => w.write_f32(samples),
+            Sink::RawStdout => {
+                let mut out = io::stdout().lock();
+                for &s in samples {
+                    out.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())?;
+                }
+                out.flush()
+            }
+            Sink::RawFile(f) => {
+                for &s in samples {
+                    f.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())?;
+                }
+                Ok(())
+            }
+            Sink::Pipe(child) => {
+                if let Some(stdin) = &mut child.stdin {
+                    for &s in samples {
+                        stdin.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())?;
+                    }
+                    stdin.flush()
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Sink::Wav(w) => w.finish(),
+            Sink::RawStdout => io::stdout().flush(),
+            Sink::RawFile(_) => Ok(()),
+            Sink::Pipe(mut c) => {
+                drop(c.stdin.take());
+                let _ = c.wait();
+                Ok(())
+            }
+        }
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "monitor {}\n\
+         usage: monitor [options] [config.conf]\n\
+         \n\
+           -s, --status NAME      radiod status group\n\
+           -d, --data GROUP       audio multicast group (or config section with data=)\n\
+           -c, --channel NAME     config section to read data= from\n\
+           --iface IFACE          network interface\n\
+           --rate HZ              fallback sample rate\n\
+           --channels N           fallback channel count\n\
+           -o, --output FILE      WAV output file (default monitor-SSRC.wav)\n\
+           --stdout               write raw S16LE to stdout\n\
+           --exec CMD             pipe raw S16LE to a player process\n\
+           --duration SEC         stop after this many seconds\n\
+           --packets N            stop after N packets\n\
+           --status               also print status beacons\n",
+        ka9q_radio::VERSION
+    );
+}
+
+fn main() {
+    let mut status = None;
+    let mut data = None;
+    let mut section = None;
+    let mut iface = None;
+    let mut rate = 24_000u32;
+    let mut channels = 1u8;
+    let mut output: Option<PathBuf> = None;
+    let mut stdout = false;
+    let mut exec = None;
+    let mut duration = None;
+    let mut max_packets: Option<u64> = None;
+    let mut config: Option<PathBuf> = None;
+    let mut show_status = false;
+
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        let need = |it: &mut std::iter::Skip<std::env::Args>| {
+            it.next().unwrap_or_else(|| {
+                eprintln!("{a}: missing argument");
+                exit(2)
+            })
+        };
+        match a.as_str() {
+            "-h" | "--help" => {
+                usage();
+                exit(0);
+            }
+            "-V" | "--version" => {
+                println!("monitor {}", ka9q_radio::VERSION);
+                exit(0);
+            }
+            "-s" | "--status" => status = Some(need(&mut it)),
+            "-d" | "--data" => data = Some(need(&mut it)),
+            "-c" | "--channel" => section = Some(need(&mut it)),
+            "--iface" => iface = Some(need(&mut it)),
+            "--rate" => rate = need(&mut it).parse().unwrap_or(rate),
+            "--channels" => channels = need(&mut it).parse().unwrap_or(channels),
+            "-o" | "--output" => output = Some(PathBuf::from(need(&mut it))),
+            "--stdout" => stdout = true,
+            "--exec" => exec = Some(need(&mut it)),
+            "--duration" => duration = Some(need(&mut it).parse::<f64>().unwrap_or(0.0)),
+            "--packets" => max_packets = need(&mut it).parse().ok(),
+            "--status" => show_status = true,
+            _ if a.starts_with('-') => {
+                eprintln!("unknown option {a}");
+                usage();
+                exit(2);
+            }
+            _ => config = Some(PathBuf::from(a)),
+        }
+    }
+
+    if let Some(path) = &config {
+        if let Ok(d) = Dictionary::load(path) {
+            if status.is_none() {
+                status = Some(d.get_string("global", "status", "radiod.local").to_string());
+            }
+            if data.is_none() {
+                let sec = section.clone().unwrap_or_else(|| "default".into());
+                if let Some(v) = d.get(&sec, "data") {
+                    data = Some(v.to_string());
+                } else if let Some(v) = d.get("global", "data") {
+                    data = Some(v.to_string());
+                }
+            }
+        }
+    }
+    let _ = status;
+    let Some(data_spec) = data else {
+        eprintln!("monitor: no data group; use -d GROUP or -c SECTION with config");
+        exit(2);
+    };
+    let dest: SocketAddr =
+        match ka9q_radio::multicast::parse_dest(&data_spec, ka9q_radio::DEFAULT_RTP_PORT) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("monitor: {e}");
+                exit(1);
+            }
+        };
+    let mut stream = match AudioStream::join(dest, iface.as_deref(), rate, channels) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("monitor: {e}");
+            exit(1);
+        }
+    };
+
+    let mut sink = match (&output, stdout, &exec) {
+        (_, true, _) => Sink::RawStdout,
+        (_, _, Some(cmd)) => {
+            let mut parts = cmd.split_whitespace();
+            let prog = parts.next().unwrap_or("aplay");
+            match Command::new(prog).args(parts).stdin(Stdio::piped()).spawn() {
+                Ok(c) => Sink::Pipe(c),
+                Err(e) => {
+                    eprintln!("monitor: cannot start {cmd}: {e}");
+                    exit(1);
+                }
+            }
+        }
+        (Some(path), _, _) => match WavWriter::create(path, channels as u16, rate) {
+            Ok(w) => Sink::Wav(w),
+            Err(e) => {
+                eprintln!("monitor: {}: {e}", path.display());
+                exit(1);
+            }
+        },
+        (None, _, _) => {
+            let name = format!("monitor-{:.0}.wav", std::process::id());
+            match WavWriter::create(&name, channels as u16, rate) {
+                Ok(w) => {
+                    eprintln!("monitor: recording to {name}");
+                    Sink::Wav(w)
+                }
+                Err(e) => {
+                    eprintln!("monitor: {name}: {e}");
+                    exit(1);
+                }
+            }
+        }
+    };
+
+    let start = Instant::now();
+    let mut packets = 0u64;
+    let mut bytes = 0u64;
+    let mut last_report = Instant::now();
+    loop {
+        if let Some(d) = duration {
+            if d > 0.0 && start.elapsed().as_secs_f64() >= d {
+                break;
+            }
+        }
+        match stream.recv() {
+            Ok(Some(pkt)) => {
+                packets += 1;
+                bytes += pkt.payload_len as u64;
+                if sink.write(&pkt.samples).is_err() {
+                    break;
+                }
+                if show_status && packets % 50 == 0 {
+                    eprintln!(
+                        "monitor: ssrc {:08x} pt {} {} Hz {} ch {} samples",
+                        pkt.ssrc,
+                        pkt.payload_type,
+                        pkt.rate,
+                        pkt.channels,
+                        pkt.samples.len()
+                    );
+                }
+                if let Some(max) = max_packets {
+                    if packets >= max {
+                        break;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("monitor: {e}");
+                break;
+            }
+        }
+        if last_report.elapsed() >= Duration::from_secs(5) {
+            last_report = Instant::now();
+            if packets > 0 {
+                eprintln!(
+                    "monitor: {} packets, {} bytes, {:.1} kb/s, ssrc {:08x}",
+                    packets,
+                    bytes,
+                    bytes as f64 * 8.0 / start.elapsed().as_secs_f64().max(0.001) / 1000.0,
+                    stream.ssrc
+                );
+            }
+        }
+    }
+    let _ = sink.finish();
+    eprintln!(
+        "monitor: {} packets, {} bytes, {:.1} s",
+        packets,
+        bytes,
+        start.elapsed().as_secs_f64()
+    );
+}

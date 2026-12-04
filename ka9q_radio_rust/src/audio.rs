@@ -1,0 +1,670 @@
+//! Audio formatting, PCM/Opus conversion and WAV I/O.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::rtp::{alaw_to_float, float_to_alaw, float_to_mulaw, mulaw_to_float, Encoding};
+use crate::util::f32_to_i16_sat;
+use crate::{Error, Result};
+use byteorder_stub::{le_f32, le_i16};
+
+/// Little-endian helpers kept local so the crate does not need a byteorder
+/// dependency.
+mod byteorder_stub {
+    #[inline]
+    pub fn le_i16(x: i16) -> [u8; 2] {
+        x.to_le_bytes()
+    }
+    #[inline]
+    pub fn le_f32(x: f32) -> [u8; 4] {
+        x.to_le_bytes()
+    }
+}
+
+/// Encode interleaved f32 samples in `[-1, 1]` to the requested wire format.
+pub fn encode_pcm(samples: &[f32], encoding: Encoding, out: &mut Vec<u8>) {
+    out.clear();
+    match encoding {
+        Encoding::S16Le => {
+            out.reserve(samples.len() * 2);
+            for &s in samples {
+                out.extend_from_slice(&le_i16(f32_to_i16_sat(s * 32768.0)));
+            }
+        }
+        Encoding::S16Be => {
+            out.reserve(samples.len() * 2);
+            for &s in samples {
+                out.extend_from_slice(&f32_to_i16_sat(s * 32768.0).to_be_bytes());
+            }
+        }
+        Encoding::F32Le => {
+            out.reserve(samples.len() * 4);
+            for &s in samples {
+                out.extend_from_slice(&le_f32(s));
+            }
+        }
+        Encoding::F32Be => {
+            out.reserve(samples.len() * 4);
+            for &s in samples {
+                out.extend_from_slice(&s.to_be_bytes());
+            }
+        }
+        Encoding::MuLaw => {
+            out.reserve(samples.len());
+            for &s in samples {
+                out.push(float_to_mulaw(s));
+            }
+        }
+        Encoding::ALaw => {
+            out.reserve(samples.len());
+            for &s in samples {
+                out.push(float_to_alaw(s));
+            }
+        }
+        Encoding::F16Le | Encoding::F16Be => {
+            out.reserve(samples.len() * 2);
+            for &s in samples {
+                let h = f32_to_f16(s).to_bits();
+                if encoding == Encoding::F16Le {
+                    out.extend_from_slice(&h.to_le_bytes());
+                } else {
+                    out.extend_from_slice(&h.to_be_bytes());
+                }
+            }
+        }
+        Encoding::Opus | Encoding::OpusVoip | Encoding::Ax25 | Encoding::NoEncoding => {
+            // These are handled by the caller (Opus encoder or raw framing).
+        }
+        Encoding::Unused => {}
+    }
+}
+
+/// Decode a PCM payload to interleaved f32 samples.
+pub fn decode_pcm(payload: &[u8], encoding: Encoding, out: &mut Vec<f32>) {
+    out.clear();
+    match encoding {
+        Encoding::S16Le => {
+            out.reserve(payload.len() / 2);
+            for c in payload.chunks_exact(2) {
+                out.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+            }
+        }
+        Encoding::S16Be => {
+            out.reserve(payload.len() / 2);
+            for c in payload.chunks_exact(2) {
+                out.push(i16::from_be_bytes([c[0], c[1]]) as f32 / 32768.0);
+            }
+        }
+        Encoding::F32Le => {
+            out.reserve(payload.len() / 4);
+            for c in payload.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        }
+        Encoding::F32Be => {
+            out.reserve(payload.len() / 4);
+            for c in payload.chunks_exact(4) {
+                out.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        }
+        Encoding::MuLaw => {
+            out.extend(payload.iter().map(|&b| mulaw_to_float(b)));
+        }
+        Encoding::ALaw => {
+            out.extend(payload.iter().map(|&b| alaw_to_float(b)));
+        }
+        Encoding::F16Le => {
+            for c in payload.chunks_exact(2) {
+                out.push(f16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+            }
+        }
+        Encoding::F16Be => {
+            for c in payload.chunks_exact(2) {
+                out.push(f16_to_f32(u16::from_be_bytes([c[0], c[1]])));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Convert f32 to IEEE half precision.
+pub fn f32_to_f16(x: f32) -> Half {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mut exp = ((bits >> 23) & 0xff) as i32;
+    let mut mant = bits & 0x7f_ffff;
+    if exp == 255 {
+        return Half(sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 });
+    }
+    exp = exp - 127 + 15;
+    if exp >= 31 {
+        return Half(sign | 0x7c00);
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return Half(sign);
+        }
+        mant |= 0x80_0000;
+        let shift = 14 - exp;
+        return Half(sign | (mant >> shift) as u16);
+    }
+    Half(sign | (exp as u16) << 10 | (mant >> 13) as u16)
+}
+
+/// Convert IEEE half precision to f32.
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let mant = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e = -1i32;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (((127 - 15 + e + 1) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | (((exp as i32 - 15 + 127) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Wrapper so callers can compare/convert half floats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Half(pub u16);
+impl Half {
+    pub fn to_bits(self) -> u16 {
+        self.0
+    }
+}
+
+/// A minimal WAV header parser/writer (PCM 16-bit or IEEE float 32-bit).
+#[derive(Debug, Clone)]
+pub struct WavInfo {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits: u16,
+    pub is_float: bool,
+    pub data_offset: u64,
+    pub data_len: u64,
+}
+
+impl WavInfo {
+    pub fn read<R: Read + Seek>(r: &mut R) -> io::Result<Self> {
+        let mut riff = [0u8; 12];
+        r.read_exact(&mut riff)?;
+        if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a WAV file"));
+        }
+        let mut channels = 0u16;
+        let mut sample_rate = 0u32;
+        let mut bits = 0u16;
+        let mut is_float = false;
+        let mut data_offset = 0u64;
+        let mut data_len = 0u64;
+        loop {
+            let mut hdr = [0u8; 8];
+            if r.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let id = &hdr[0..4];
+            let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
+            let pos = r.stream_position()?;
+            match id {
+                b"fmt " => {
+                    let mut fmt = vec![0u8; len.min(64) as usize];
+                    r.read_exact(&mut fmt)?;
+                    if fmt.len() >= 16 {
+                        let format = u16::from_le_bytes([fmt[0], fmt[1]]);
+                        channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                        sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                        bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+                        is_float = format == 3 || (format == 0xfffe && bits == 32);
+                    }
+                }
+                b"data" => {
+                    data_offset = pos;
+                    data_len = len;
+                    break;
+                }
+                _ => {
+                    r.seek(SeekFrom::Current(len as i64))?;
+                }
+            }
+        }
+        Ok(Self {
+            channels,
+            sample_rate,
+            bits,
+            is_float,
+            data_offset,
+            data_len,
+        })
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        let bytes_per = (self.bits as u64 / 8) * self.channels as u64;
+        if bytes_per == 0 {
+            0
+        } else {
+            self.data_len / bytes_per
+        }
+    }
+
+    /// Read all samples as interleaved f32.
+    pub fn read_samples<R: Read + Seek>(&self, r: &mut R) -> io::Result<Vec<f32>> {
+        r.seek(SeekFrom::Start(self.data_offset))?;
+        let mut raw = vec![0u8; self.data_len as usize];
+        r.read_exact(&mut raw)?;
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        if self.bits == 16 {
+            for c in raw.chunks_exact(2) {
+                out.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+            }
+        } else if self.bits == 32 {
+            if self.is_float {
+                for c in raw.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            } else {
+                for c in raw.chunks_exact(4) {
+                    out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2147483648.0);
+                }
+            }
+        } else if self.bits == 8 {
+            for &b in &raw {
+                out.push((b as f32 - 128.0) / 128.0);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Write a 16-bit PCM WAV file.
+pub fn write_wav_16(
+    path: impl AsRef<Path>,
+    channels: u16,
+    sample_rate: u32,
+    samples: &[i16],
+) -> io::Result<()> {
+    let mut f = File::create(path)?;
+    let data_len = (samples.len() * 2) as u32;
+    let byte_rate = sample_rate * channels as u32 * 2;
+    let block_align = channels * 2;
+    f.write_all(b"RIFF")?;
+    f.write_all(&(36 + data_len).to_le_bytes())?;
+    f.write_all(b"WAVEfmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&1u16.to_le_bytes())?;
+    f.write_all(&channels.to_le_bytes())?;
+    f.write_all(&sample_rate.to_le_bytes())?;
+    f.write_all(&byte_rate.to_le_bytes())?;
+    f.write_all(&block_align.to_le_bytes())?;
+    f.write_all(&16u16.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data_len.to_le_bytes())?;
+    for s in samples {
+        f.write_all(&s.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// Streaming 16-bit WAV writer.
+pub struct WavWriter {
+    file: File,
+    data_bytes: u64,
+}
+
+impl WavWriter {
+    pub fn create(path: impl AsRef<Path>, channels: u16, sample_rate: u32) -> io::Result<Self> {
+        let mut f = File::create(path)?;
+        f.write_all(b"RIFF")?;
+        f.write_all(&0u32.to_le_bytes())?;
+        f.write_all(b"WAVEfmt ")?;
+        f.write_all(&16u32.to_le_bytes())?;
+        f.write_all(&1u16.to_le_bytes())?;
+        f.write_all(&channels.to_le_bytes())?;
+        f.write_all(&sample_rate.to_le_bytes())?;
+        f.write_all(&(sample_rate * channels as u32 * 2).to_le_bytes())?;
+        f.write_all(&(channels * 2).to_le_bytes())?;
+        f.write_all(&16u16.to_le_bytes())?;
+        f.write_all(b"data")?;
+        f.write_all(&0u32.to_le_bytes())?;
+        Ok(Self {
+            file: f,
+            data_bytes: 0,
+        })
+    }
+
+    pub fn write_i16(&mut self, samples: &[i16]) -> io::Result<()> {
+        for s in samples {
+            self.file.write_all(&s.to_le_bytes())?;
+        }
+        self.data_bytes += (samples.len() * 2) as u64;
+        Ok(())
+    }
+
+    pub fn write_f32(&mut self, samples: &[f32]) -> io::Result<()> {
+        let mut tmp = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            tmp.extend_from_slice(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
+        }
+        self.file.write_all(&tmp)?;
+        self.data_bytes += tmp.len() as u64;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        let size = 36 + self.data_bytes as u32;
+        self.file.seek(SeekFrom::Start(4))?;
+        self.file.write_all(&size.to_le_bytes())?;
+        self.file.seek(SeekFrom::Start(40))?;
+        self.file
+            .write_all(&(self.data_bytes as u32).to_le_bytes())?;
+        self.file.flush()
+    }
+}
+
+/// Streaming linear resampler with channel conversion (mono↔stereo).
+#[derive(Debug, Clone)]
+pub struct LinearResampler {
+    in_rate: u32,
+    out_rate: u32,
+    in_ch: usize,
+    out_ch: usize,
+    pos: f64,
+    last: Vec<f32>,
+}
+
+impl LinearResampler {
+    pub fn new(in_rate: u32, out_rate: u32, in_ch: usize, out_ch: usize) -> Self {
+        Self {
+            in_rate,
+            out_rate,
+            in_ch: in_ch.max(1),
+            out_ch: out_ch.max(1),
+            pos: 0.0,
+            last: vec![0.0; in_ch.max(1)],
+        }
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        let in_frames = input.len() / self.in_ch;
+        if in_frames == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(
+            ((in_frames as f64 * self.out_rate as f64 / self.in_rate as f64) as usize + 2)
+                * self.out_ch,
+        );
+        while self.pos < in_frames as f64 {
+            let i0 = self.pos.floor() as usize;
+            let frac = (self.pos - i0 as f64) as f32;
+            let i0 = i0.min(in_frames - 1);
+            let i1 = (i0 + 1).min(in_frames - 1);
+            let sample = |ch: usize| -> f32 {
+                let a = input[i0 * self.in_ch + ch.min(self.in_ch - 1)];
+                let b = input[i1 * self.in_ch + ch.min(self.in_ch - 1)];
+                a + (b - a) * frac
+            };
+            if self.out_ch == 1 {
+                let mut v = 0.0;
+                for c in 0..self.in_ch {
+                    v += sample(c);
+                }
+                out.push(v / self.in_ch as f32);
+            } else if self.in_ch == 1 {
+                let v = sample(0);
+                for _ in 0..self.out_ch {
+                    out.push(v);
+                }
+            } else {
+                for c in 0..self.out_ch {
+                    out.push(sample(c));
+                }
+            }
+            self.pos += self.in_rate as f64 / self.out_rate as f64;
+        }
+        self.pos -= in_frames as f64;
+        for c in 0..self.in_ch {
+            self.last[c] = input[(in_frames - 1) * self.in_ch + c];
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opus
+// ---------------------------------------------------------------------------
+
+/// Thin wrapper around libopus with the ka9q-radio defaults.
+#[cfg(feature = "opus")]
+pub struct OpusEncoder {
+    inner: opus::Encoder,
+    pub channels: u8,
+    pub sample_rate: u32,
+}
+
+#[cfg(feature = "opus")]
+impl OpusEncoder {
+    pub fn new(
+        sample_rate: u32,
+        channels: u8,
+        application: opus::Application,
+        bitrate: i32,
+        bandwidth: opus::Bandwidth,
+        signal: opus::Signal,
+        fec: bool,
+        dtx: bool,
+    ) -> Result<Self> {
+        let ch = if channels >= 2 {
+            opus::Channels::Stereo
+        } else {
+            opus::Channels::Mono
+        };
+        let mut inner = opus::Encoder::new(sample_rate, ch, application)
+            .map_err(|e| Error::other(format!("opus encoder: {e}")))?;
+        if bitrate > 0 {
+            inner
+                .set_bitrate(opus::Bitrate::Bits(bitrate))
+                .map_err(|e| Error::other(format!("opus bitrate: {e}")))?;
+        }
+        inner
+            .set_bandwidth(bandwidth)
+            .map_err(|e| Error::other(format!("opus bandwidth: {e}")))?;
+        inner
+            .set_signal(signal)
+            .map_err(|e| Error::other(format!("opus signal: {e}")))?;
+        inner
+            .set_inband_fec(fec)
+            .map_err(|e| Error::other(format!("opus fec: {e}")))?;
+        inner
+            .set_dtx(dtx)
+            .map_err(|e| Error::other(format!("opus dtx: {e}")))?;
+        Ok(Self {
+            inner,
+            channels: if channels >= 2 { 2 } else { 1 },
+            sample_rate,
+        })
+    }
+
+    pub fn default_for(sample_rate: u32, channels: u8) -> Result<Self> {
+        Self::new(
+            sample_rate,
+            channels,
+            opus::Application::Audio,
+            0,
+            opus::Bandwidth::Fullband,
+            opus::Signal::Auto,
+            false,
+            false,
+        )
+    }
+
+    pub fn encode(&mut self, samples: &[f32], out: &mut Vec<u8>) -> Result<()> {
+        out.resize(4000, 0);
+        let n = self
+            .inner
+            .encode_float(samples, out)
+            .map_err(|e| Error::other(format!("opus encode: {e}")))?;
+        out.truncate(n);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "opus")]
+pub struct OpusDecoder {
+    inner: opus::Decoder,
+    pub channels: u8,
+    pub sample_rate: u32,
+}
+
+#[cfg(feature = "opus")]
+impl OpusDecoder {
+    pub fn new(sample_rate: u32, channels: u8) -> Result<Self> {
+        let ch = if channels >= 2 {
+            opus::Channels::Stereo
+        } else {
+            opus::Channels::Mono
+        };
+        let inner = opus::Decoder::new(sample_rate, ch)
+            .map_err(|e| Error::other(format!("opus decoder: {e}")))?;
+        Ok(Self {
+            inner,
+            channels: if channels >= 2 { 2 } else { 1 },
+            sample_rate,
+        })
+    }
+
+    /// Decode into `out`, returning the number of interleaved samples.
+    pub fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>, fec: bool) -> Result<usize> {
+        let max = 5760 * self.channels as usize;
+        out.resize(max, 0.0);
+        let n = self
+            .inner
+            .decode_float(packet, out, fec)
+            .map_err(|e| Error::other(format!("opus decode: {e}")))?;
+        out.truncate(n);
+        Ok(n)
+    }
+}
+
+/// Translate `encoding` to the Opus application used by the C code.
+#[cfg(feature = "opus")]
+pub fn opus_application_from_config(name: &str) -> Option<opus::Application> {
+    match name.to_ascii_lowercase().as_str() {
+        "voip" | "voice" => Some(opus::Application::Voip),
+        "audio" => Some(opus::Application::Audio),
+        "lowdelay" | "low-delay" => Some(opus::Application::LowDelay),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "opus"))]
+/// Placeholder so callers compile without libopus.
+pub struct OpusEncoder;
+#[cfg(not(feature = "opus"))]
+impl OpusEncoder {
+    pub fn default_for(_sample_rate: u32, _channels: u8) -> Result<Self> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+    pub fn encode(&mut self, _samples: &[f32], _out: &mut Vec<u8>) -> Result<()> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+}
+#[cfg(not(feature = "opus"))]
+pub struct OpusDecoder {
+    pub channels: u8,
+    pub sample_rate: u32,
+}
+#[cfg(not(feature = "opus"))]
+impl OpusDecoder {
+    pub fn new(_sample_rate: u32, _channels: u8) -> Result<Self> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+    pub fn decode(&mut self, _packet: &[u8], _out: &mut Vec<f32>, _fec: bool) -> Result<usize> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+}
+
+// Opus constants are exposed even without the feature so configuration parsing
+// can validate them.
+pub mod opus_consts {
+    pub const BANDWIDTH_NARROWBAND: i32 = 1101;
+    pub const BANDWIDTH_MEDIUMBAND: i32 = 1102;
+    pub const BANDWIDTH_WIDEBAND: i32 = 1103;
+    pub const BANDWIDTH_SUPERWIDEBAND: i32 = 1104;
+    pub const BANDWIDTH_FULLBAND: i32 = 1105;
+    pub const APPLICATION_VOIP: i32 = 2048;
+    pub const APPLICATION_AUDIO: i32 = 2049;
+    pub const APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051;
+    pub const SIGNAL_AUTO: i32 = 1101;
+    pub const SIGNAL_VOICE: i32 = 1102;
+    pub const SIGNAL_MUSIC: i32 = 1103;
+}
+
+/// Peak normalize a stereo/mono block to `target` peak amplitude.
+pub fn normalize_peak<'a>(block: &'a mut [f32], target: f32) -> f32 {
+    let peak = block.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    if peak > 0.0 {
+        let gain = target / peak;
+        for x in block.iter_mut() {
+            *x *= gain;
+        }
+        gain
+    } else {
+        1.0
+    }
+}
+
+/// Mix stereo interleaved to mono.
+pub fn stereo_to_mono(input: &[f32]) -> Vec<f32> {
+    input.chunks_exact(2).map(|c| 0.5 * (c[0] + c[1])).collect()
+}
+
+/// Convert mono samples to interleaved stereo.
+pub fn mono_to_stereo(input: &[f32]) -> Vec<f32> {
+    input.iter().flat_map(|&x| [x, x]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm_roundtrip() {
+        let samples = [0.0f32, 0.25, -0.5, 0.99];
+        for enc in [
+            Encoding::S16Le,
+            Encoding::S16Be,
+            Encoding::F32Le,
+            Encoding::F32Be,
+        ] {
+            let mut bytes = Vec::new();
+            encode_pcm(&samples, enc, &mut bytes);
+            let mut out = Vec::new();
+            decode_pcm(&bytes, enc, &mut out);
+            for (a, b) in samples.iter().zip(&out) {
+                assert!((a - b).abs() < 1e-3, "{enc:?}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn f16_roundtrip() {
+        for x in [0.0f32, 1.0, -2.0, 0.333] {
+            let h = f32_to_f16(x);
+            let y = f16_to_f32(h.to_bits());
+            assert!((x - y).abs() < 1e-2, "{x} -> {y}");
+        }
+    }
+}
