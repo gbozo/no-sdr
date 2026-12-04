@@ -218,7 +218,7 @@ impl Dcf77Channel {
         }
         if self.decoder.is_none() {
             self.decoder = Some(EnvelopeDecoder::new(
-                self.extractor.output_sample_rate() as f64,
+                self.extractor.output_sample_rate() as f64
             ));
         }
 

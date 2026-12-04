@@ -97,12 +97,7 @@ impl EdgeService {
             reconnect_max_ms: edge.reconnect.max_ms,
         };
 
-        tokio::spawn(publisher::run(
-            config,
-            frames_rx,
-            stop_rx,
-            metrics.clone(),
-        ));
+        tokio::spawn(publisher::run(config, frames_rx, stop_rx, metrics.clone()));
 
         self.publishers.lock().insert(
             dongle.to_string(),

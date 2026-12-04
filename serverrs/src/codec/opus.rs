@@ -108,8 +108,7 @@ mod imp {
                 let space = frame_samples - self.pcm_pos;
                 let avail = pcm.len() - pos;
                 let n = space.min(avail);
-                self.pcm_buf[self.pcm_pos..self.pcm_pos + n]
-                    .copy_from_slice(&pcm[pos..pos + n]);
+                self.pcm_buf[self.pcm_pos..self.pcm_pos + n].copy_from_slice(&pcm[pos..pos + n]);
                 self.pcm_pos += n;
                 pos += n;
                 if self.pcm_pos >= frame_samples {

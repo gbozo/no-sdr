@@ -329,14 +329,16 @@ mod tests {
         assert_eq!(event["lon"], 2.943);
         assert_eq!(event["acars"]["flight"], "QR048K");
         assert_eq!(event["acars"]["msgNo"], "S81A");
-        assert_eq!(event["acars"]["body"], "FUEL 12.3T LAT N 47.176/LON E 2.943");
+        assert_eq!(
+            event["acars"]["body"],
+            "FUEL 12.3T LAT N 47.176/LON E 2.943"
+        );
         assert_eq!(event["acars"]["fields"]["fuel"], "12.3T");
         assert_eq!(event["acars"]["fields"]["type"], "B77W");
         assert_eq!(event["acars"]["fields"]["origin"], "EGLL");
         assert_eq!(event["acars"]["fields"]["destination"], "KJFK");
     }
 }
-
 
 /// Phase-difference carrier estimate over one complex chunk.
 ///
@@ -390,8 +392,7 @@ mod afc_tests {
     fn centred_am_carrier_reads_zero_offset() {
         let samples: Vec<Complex32> = (0..500)
             .map(|i| {
-                let m = 0.6
-                    + 0.4 * (TAU * 1200.0 * i as f64 / 25_000.0).sin();
+                let m = 0.6 + 0.4 * (TAU * 1200.0 * i as f64 / 25_000.0).sin();
                 Complex32::new(m as f32, 0.0)
             })
             .collect();

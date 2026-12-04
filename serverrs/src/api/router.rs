@@ -11,7 +11,6 @@ use axum::{Json, Router};
 use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
 
-
 use crate::ws::UpgradeQuery;
 
 use super::admin;
@@ -26,7 +25,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system-info", get(admin::system_info))
         .route("/clients", get(admin::clients))
         .route("/devices", get(admin::local_devices))
-        .route("/dongles", get(admin::admin_dongles).post(admin::create_dongle))
+        .route(
+            "/dongles",
+            get(admin::admin_dongles).post(admin::create_dongle),
+        )
         .route(
             "/dongles/{id}",
             put(admin::update_dongle).delete(admin::delete_dongle),
@@ -40,10 +42,16 @@ pub fn build_router(state: AppState) -> Router {
             put(admin::update_profile).delete(admin::delete_profile),
         )
         .route("/dongles/{id}/profiles-order", put(admin::reorder_profiles))
-        .route("/bookmarks", get(admin::admin_bookmarks).post(admin::create_bookmark))
+        .route(
+            "/bookmarks",
+            get(admin::admin_bookmarks).post(admin::create_bookmark),
+        )
         .route("/bookmarks/regions", get(admin::bookmark_regions))
         .route("/decoder-catalog", get(admin::decoder_catalog_status))
-        .route("/decoder-catalog/refresh", post(admin::refresh_decoder_catalog))
+        .route(
+            "/decoder-catalog/refresh",
+            post(admin::refresh_decoder_catalog),
+        )
         .route(
             "/bookmarks/{id}",
             put(admin::update_bookmark).delete(admin::delete_bookmark),
@@ -106,7 +114,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/bookmarks", get(public_bookmarks))
         .route("/bandplan", get(bandplan))
         .route("/gaiaweather", get(gaiaweather))
-        .route("/decoder/catalog", get(super::decoder_catalog::catalog_json))
+        .route(
+            "/decoder/catalog",
+            get(super::decoder_catalog::catalog_json),
+        )
         .route("/map/checkpoint", get(super::map::checkpoint))
         .route("/map/aviation", get(super::aviation::aviation))
         .route("/identify", get(identify).post(identify))
@@ -197,10 +208,7 @@ async fn public_dongles(State(state): State<AppState>) -> Response {
     admin::json_response(StatusCode::OK, json!(out), None)
 }
 
-async fn public_profiles(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn public_profiles(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let cfg = state.cfg.read();
     let Some(d) = cfg.dongles.iter().find(|d| d.id == id) else {
         return admin::json_response(
@@ -336,8 +344,8 @@ async fn bandplan(
 
 async fn identify_status(State(state): State<AppState>) -> Response {
     let cfg = state.cfg.read();
-    let available = !cfg.server.audd_api_key.is_empty()
-        || !cfg.server.acrcloud_access_key.is_empty();
+    let available =
+        !cfg.server.audd_api_key.is_empty() || !cfg.server.acrcloud_access_key.is_empty();
     admin::json_response(StatusCode::OK, json!({"available": available}), None)
 }
 
@@ -370,13 +378,7 @@ async fn identify(State(state): State<AppState>, mut multipart: Multipart) -> Re
 
     let (_conn_id, pcm_snapshot) = match state.identify.consume(&token) {
         Ok(v) => v,
-        Err(e) => {
-            return admin::json_response(
-                StatusCode::UNAUTHORIZED,
-                json!({"error": e}),
-                None,
-            )
-        }
+        Err(e) => return admin::json_response(StatusCode::UNAUTHORIZED, json!({"error": e}), None),
     };
 
     let wav = match uploaded {
@@ -443,12 +445,14 @@ pub fn new_identify_service() -> Arc<IdentifyService> {
     Arc::new(IdentifyService::new())
 }
 
-
 async fn spa_handler(State(state): State<AppState>, uri: Uri) -> Response {
     let rel = uri.path().trim_start_matches('/');
-    let safe = std::path::Path::new(rel)
-        .components()
-        .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
+    let safe = std::path::Path::new(rel).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    });
     let candidate = state.static_dir.join(rel);
     let path = if safe && candidate.is_file() {
         candidate
@@ -462,12 +466,7 @@ async fn serve_file(path: &std::path::Path) -> Response {
     match tokio::fs::read(path).await {
         Ok(bytes) => {
             let mime = mime_for(path);
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, mime)],
-                bytes,
-            )
-                .into_response()
+            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
         }
         Err(_) => (
             StatusCode::NOT_FOUND,

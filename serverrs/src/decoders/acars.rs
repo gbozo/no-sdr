@@ -274,9 +274,8 @@ fn parse_position(text: &str) -> Option<(f64, f64)> {
 /// `[NS]ddddd[EW]dddddd`, three decimal places, no separators.
 fn parse_compact_position(text: &str) -> Option<(f64, f64)> {
     let bytes = text.as_bytes();
-    let digits = |slice: &[u8]| -> Option<f64> {
-        std::str::from_utf8(slice).ok()?.parse::<f64>().ok()
-    };
+    let digits =
+        |slice: &[u8]| -> Option<f64> { std::str::from_utf8(slice).ok()?.parse::<f64>().ok() };
     let mut i = 0;
     while i + 13 <= bytes.len() {
         let ns = bytes[i];
@@ -447,11 +446,7 @@ fn decode_label(label: &str, body: &str, f: &mut AcarsFields) {
             set_field(&mut f.destination, b, 0);
             set_field(&mut f.eta, b, 5);
         }
-        "17"
-            if body.starts_with("ETA ")
-                && b.get(8) == Some(&b',')
-                && b.get(13) == Some(&b',') =>
-        {
+        "17" if body.starts_with("ETA ") && b.get(8) == Some(&b',') && b.get(13) == Some(&b',') => {
             set_field(&mut f.eta, b, 4);
             set_field(&mut f.origin, b, 9);
             set_field(&mut f.destination, b, 14);
@@ -460,10 +455,9 @@ fn decode_label(label: &str, body: &str, f: &mut AcarsFields) {
             set_field(&mut f.origin, b, 7);
             set_field(&mut f.destination, b, 12);
         }
-        "33"
-            if b.first() == Some(&b',')
-                && b.get(20) == Some(&b',')
-                && b.get(25) == Some(&b',') =>
+        "33" if b.first() == Some(&b',')
+            && b.get(20) == Some(&b',')
+            && b.get(25) == Some(&b',') =>
         {
             set_field(&mut f.origin, b, 21);
             set_field(&mut f.destination, b, 26);
@@ -486,11 +480,7 @@ fn decode_label(label: &str, body: &str, f: &mut AcarsFields) {
     }
 }
 
-fn parse_report(
-    label: &str,
-    block_id: &str,
-    text: &str,
-) -> (String, String, String, AcarsFields) {
+fn parse_report(label: &str, block_id: &str, text: &str) -> (String, String, String, AcarsFields) {
     let (message_no, flight_id, body) = split_downlink(block_id, text);
     let mut fields = AcarsFields::default();
     decode_label(label, &body, &mut fields);
@@ -501,13 +491,28 @@ fn parse_report(
     if fields.fuel.is_none() {
         fields.fuel = tagged_value(
             &body,
-            &["FUEL ON BOARD", "BLOCK FUEL", "TRIP FUEL", "FOB", "FOD", "FUEL"],
+            &[
+                "FUEL ON BOARD",
+                "BLOCK FUEL",
+                "TRIP FUEL",
+                "FOB",
+                "FOD",
+                "FUEL",
+            ],
         );
     }
     if fields.aircraft_type.is_none() {
         fields.aircraft_type = tagged_value(
             &body,
-            &["AIRCRAFT TYPE", "ACFT TYPE", "TYPE", "ACFT", "A/C", "EQPT", "EQUIP"],
+            &[
+                "AIRCRAFT TYPE",
+                "ACFT TYPE",
+                "TYPE",
+                "ACFT",
+                "A/C",
+                "EQPT",
+                "EQUIP",
+            ],
         );
     }
     if fields.altitude.is_none() {
@@ -744,10 +749,24 @@ impl AcarsRx {
 
                 let (vo, dphi) = if self.symbols & 1 == 1 {
                     let vo = v.im as f64;
-                    (vo, if vo >= 0.0 { -(v.re as f64) } else { v.re as f64 })
+                    (
+                        vo,
+                        if vo >= 0.0 {
+                            -(v.re as f64)
+                        } else {
+                            v.re as f64
+                        },
+                    )
                 } else {
                     let vo = v.re as f64;
-                    (vo, if vo >= 0.0 { v.im as f64 } else { -(v.im as f64) })
+                    (
+                        vo,
+                        if vo >= 0.0 {
+                            v.im as f64
+                        } else {
+                            -(v.im as f64)
+                        },
+                    )
                 };
                 let bit = if self.symbols & 2 != 0 { -vo } else { vo };
                 self.push_bit(bit > 0.0, out);
@@ -1103,7 +1122,6 @@ mod tests {
         assert_eq!(got.fields.latitude, Some(47.176));
         assert_eq!(got.fields.longitude, Some(2.943));
     }
-
 
     /// A burst of MSK audio built from the same bits the encoder writes:
     /// 2400 baud, 1200 Hz for a zero and 2400 Hz for a one, each bit starting

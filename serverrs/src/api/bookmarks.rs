@@ -258,7 +258,12 @@ fn count_file(path: &Path) -> (usize, usize) {
     let Ok(raw) = serde_json::from_slice::<Vec<FileBookmarkRaw>>(&data) else {
         return (0, 0);
     };
-    (1, raw.iter().filter(|r| !r.name.is_empty() && r.frequency > 0).count())
+    (
+        1,
+        raw.iter()
+            .filter(|r| !r.name.is_empty() && r.frequency > 0)
+            .count(),
+    )
 }
 
 /// Counts JSON files and bookmarks recursively below `dir`.
@@ -290,12 +295,7 @@ fn group_id(root: &Path, path: &Path) -> String {
     }
 }
 
-fn walk(
-    root: &Path,
-    dir: &Path,
-    regions: Option<&[String]>,
-    out: &mut Vec<PublicBookmark>,
-) {
+fn walk(root: &Path, dir: &Path, regions: Option<&[String]>, out: &mut Vec<PublicBookmark>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -402,10 +402,7 @@ mod tests {
         let all = load_file_bookmarks(root.to_str().unwrap(), None);
         assert_eq!(all.len(), 3);
 
-        let only_region = load_file_bookmarks(
-            root.to_str().unwrap(),
-            Some(&["r1".to_string()]),
-        );
+        let only_region = load_file_bookmarks(root.to_str().unwrap(), Some(&["r1".to_string()]));
         assert_eq!(only_region.len(), 1);
         assert_eq!(only_region[0].name, "Region");
 
@@ -466,9 +463,9 @@ mod tests {
         // Every decoder surfaced by the client, plus common upstream aliases.
         for mode in [
             "adsb", "acars", "vdl2", "hfdl", "ais", "aprs", "navtex", "ism", "packet", "ft8",
-            "ft4", "ft2", "fst4", "q65", "jt65", "jt9", "wefax", "sstv", "hell", "olivia",
-            "thor", "fsq", "psk31", "rtty", "msk144", "fsk441", "wspr", "pi4", "js8", "dcf77",
-            "als162", "fax", "sitorb", "rtty450", "mode-s",
+            "ft4", "ft2", "fst4", "q65", "jt65", "jt9", "wefax", "sstv", "hell", "olivia", "thor",
+            "fsq", "psk31", "rtty", "msk144", "fsk441", "wspr", "pi4", "js8", "dcf77", "als162",
+            "fax", "sitorb", "rtty450", "mode-s",
         ] {
             let b = Bookmark {
                 id: "x".into(),

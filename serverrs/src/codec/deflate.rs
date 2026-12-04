@@ -131,7 +131,8 @@ pub fn clamp_percentile(frame: &mut [u8], percentile: usize, margin_codes: usize
     for &b in frame.iter() {
         hist[b as usize] += 1;
     }
-    let floor = (hist_percentile(&hist, frame.len(), percentile) as usize + margin_codes).min(255) as u8;
+    let floor =
+        (hist_percentile(&hist, frame.len(), percentile) as usize + margin_codes).min(255) as u8;
     for b in frame.iter_mut() {
         if *b < floor {
             *b = floor;
@@ -181,8 +182,7 @@ impl FftDeflateEncoder {
             self.noise_floor_ema = idx as f64;
             self.noise_floor_set = true;
         } else {
-            self.noise_floor_ema +=
-                NOISE_FLOOR_EMA_ALPHA * (idx as f64 - self.noise_floor_ema);
+            self.noise_floor_ema += NOISE_FLOOR_EMA_ALPHA * (idx as f64 - self.noise_floor_ema);
         }
         let idx = (self.noise_floor_ema + 0.5) as i32;
         idx.clamp(0, 255) as u8
@@ -346,7 +346,9 @@ mod tests {
         let mut floor_enc = FftDeflateEncoder::new(64);
         let mut smooth_enc = FftDeflateEncoder::new(64);
         let floor = floor_enc.encode_payload_floor(&fft, -120.0, -10.0).unwrap();
-        let smooth = smooth_enc.encode_payload_smooth(&fft, -120.0, -10.0).unwrap();
+        let smooth = smooth_enc
+            .encode_payload_smooth(&fft, -120.0, -10.0)
+            .unwrap();
 
         let decode = |payload: &[u8]| {
             let mut dec = DeflateDecoder::new(&payload[8..]);

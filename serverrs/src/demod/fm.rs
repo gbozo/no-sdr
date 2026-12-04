@@ -211,12 +211,7 @@ impl SimpleFir {
         }
         self.batch.extend_from_slice(input);
 
-        fir_batch(
-            &mut out[..input.len()],
-            &self.batch,
-            &self.taps_rev,
-            n,
-        );
+        fir_batch(&mut out[..input.len()], &self.batch, &self.taps_rev, n);
 
         let mut pos = self.pos;
         for &x in input {
@@ -532,8 +527,7 @@ impl Demodulator for FmMonoDemod {
     fn set_deemphasis(&mut self, us: f64) {
         self.deemph_tau = (us * 1e-6).clamp(10e-6, 200e-6);
         if self.sample_rate > 0.0 {
-            self.deemph_alpha =
-                (1.0 - (-1.0 / (self.sample_rate * self.deemph_tau)).exp()) as f32;
+            self.deemph_alpha = (1.0 - (-1.0 / (self.sample_rate * self.deemph_tau)).exp()) as f32;
         }
     }
 }
@@ -817,7 +811,11 @@ impl Demodulator for FmStereoDemod {
             if pilot_detected {
                 target_blend = ((snr - 0.002) / 0.01).clamp(0.0, 1.0);
             }
-            let blend_alpha = if target_blend > blend_factor { 0.015 } else { 0.003 };
+            let blend_alpha = if target_blend > blend_factor {
+                0.015
+            } else {
+                0.003
+            };
             blend_factor += blend_alpha * (target_blend - blend_factor);
             blends[i] = blend_factor;
 
@@ -952,8 +950,7 @@ impl Demodulator for FmStereoDemod {
     fn set_deemphasis(&mut self, us: f64) {
         self.deemph_tau = (us * 1e-6).clamp(10e-6, 200e-6);
         if self.sample_rate > 0.0 {
-            self.deemph_alpha =
-                (1.0 - (-1.0 / (self.sample_rate * self.deemph_tau)).exp()) as f32;
+            self.deemph_alpha = (1.0 - (-1.0 / (self.sample_rate * self.deemph_tau)).exp()) as f32;
         }
     }
 }
@@ -982,7 +979,10 @@ mod tests {
         ];
         for (y, x, want) in cases {
             let got = fast_atan2(y, x);
-            assert!((got - want).abs() < 1e-3, "atan2({y},{x}) = {got} want {want}");
+            assert!(
+                (got - want).abs() < 1e-3,
+                "atan2({y},{x}) = {got} want {want}"
+            );
         }
         assert_eq!(fast_atan2(0.0, 0.0), 0.0);
     }

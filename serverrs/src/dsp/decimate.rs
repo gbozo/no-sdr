@@ -437,7 +437,11 @@ mod tests {
     }
 
     fn rms(v: &[Complex32]) -> f64 {
-        (v.iter().map(|c| (c.re * c.re + c.im * c.im) as f64).sum::<f64>() / v.len() as f64).sqrt()
+        (v.iter()
+            .map(|c| (c.re * c.re + c.im * c.im) as f64)
+            .sum::<f64>()
+            / v.len() as f64)
+            .sqrt()
     }
 
     #[test]

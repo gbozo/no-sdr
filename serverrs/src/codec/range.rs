@@ -98,7 +98,12 @@ struct RangeDecoder<'a> {
 
 impl<'a> RangeDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
-        let mut d = Self { code: 0, range: 0xFFFF_FFFF, data, pos: 0 };
+        let mut d = Self {
+            code: 0,
+            range: 0xFFFF_FFFF,
+            data,
+            pos: 0,
+        };
         for _ in 0..5 {
             d.code = (d.code << 8) | d.byte() as u32;
         }
@@ -368,7 +373,9 @@ mod tests {
         let n = 4096;
         let fft = sample_frame(n);
         let mut enc = FftRangeEncoder::new(n);
-        let msg = enc.encode_message(MSG_FFT_RANGE, &fft, -130.0, 0.0).unwrap();
+        let msg = enc
+            .encode_message(MSG_FFT_RANGE, &fft, -130.0, 0.0)
+            .unwrap();
         assert_eq!(msg[0], MSG_FFT_RANGE);
         let bins = u32::from_le_bytes([msg[5], msg[6], msg[7], msg[8]]) as usize;
         assert_eq!(bins, n);

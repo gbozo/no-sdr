@@ -6,9 +6,9 @@ pub mod aviation;
 pub mod bandplan;
 pub mod bookmarks;
 pub mod decoder_catalog;
-pub mod gaiaweather;
 #[cfg(feature = "decoders")]
 pub mod decoders;
+pub mod gaiaweather;
 pub mod identify;
 pub mod map;
 pub mod recognizer;

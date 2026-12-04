@@ -47,5 +47,8 @@ fn main() {
     let hpayload = serverrs::codec::range::encode_history(&history, hbins);
     std::fs::write("/tmp/opencode/rh_frame.bin", &hpayload).unwrap();
     std::fs::write("/tmp/opencode/rh_codes.bin", &history).unwrap();
-    println!("history payload={} frames={hframes} bins={hbins}", hpayload.len());
+    println!(
+        "history payload={} frames={hframes} bins={hbins}",
+        hpayload.len()
+    );
 }

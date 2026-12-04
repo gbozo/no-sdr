@@ -67,7 +67,9 @@ impl AircraftIndex {
     }
 
     pub fn type_name(&self, type_code: &str) -> Option<&str> {
-        self.types.get(&type_code.to_ascii_uppercase()).map(String::as_str)
+        self.types
+            .get(&type_code.to_ascii_uppercase())
+            .map(String::as_str)
     }
 
     /// Airlines put their ICAO code in the first three characters of the
@@ -105,10 +107,7 @@ impl AircraftDb {
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
         let (index, fetched_at) = load(&data_dir).unwrap_or_default();
         if !index.is_empty() {
-            info!(
-                aircraft = index.len(),
-                "aircraft metadata loaded"
-            );
+            info!(aircraft = index.len(), "aircraft metadata loaded");
         }
         Arc::new(Self {
             data_dir,
@@ -149,7 +148,10 @@ impl AircraftDb {
             Ok(()) => *self.last_error.write() = String::new(),
             Err(error) => {
                 *self.last_error.write() = error.clone();
-                warn!(error, "aircraft metadata refresh failed - keeping current data");
+                warn!(
+                    error,
+                    "aircraft metadata refresh failed - keeping current data"
+                );
             }
         }
     }
@@ -244,11 +246,7 @@ impl<'de> serde::de::Visitor<'de> for AircraftVisitor {
     }
 }
 
-fn parse_index(
-    aircrafts: &[u8],
-    types: &[u8],
-    operators: &[u8],
-) -> Result<AircraftIndex, String> {
+fn parse_index(aircrafts: &[u8], types: &[u8], operators: &[u8]) -> Result<AircraftIndex, String> {
     let mut deserializer = serde_json::Deserializer::from_slice(aircrafts);
     let aircraft = deserializer
         .deserialize_map(AircraftVisitor)
@@ -292,7 +290,8 @@ fn parse_index(
 }
 
 fn load(dir: &Path) -> Option<(AircraftIndex, i64)> {
-    let version: CachedVersion = serde_json::from_slice(&std::fs::read(dir.join(VERSION_FILE)).ok()?).ok()?;
+    let version: CachedVersion =
+        serde_json::from_slice(&std::fs::read(dir.join(VERSION_FILE)).ok()?).ok()?;
     let aircrafts = std::fs::read(dir.join(AIRCRAFTS_FILE)).ok()?;
     let types = std::fs::read(dir.join(TYPES_FILE)).ok()?;
     let operators = std::fs::read(dir.join(OPERATORS_FILE)).ok()?;
@@ -326,7 +325,8 @@ mod tests {
             "3C65D2": ["D-AINR", "A20N", "00"],
             "ADCE29": ["N989SF", "C172", "00"]
         }"#;
-        let types = br#"{"A20N": ["AIRBUS A-320neo", "L2J", "L"], "C172": ["CESSNA 172", "L1P", "L"]}"#;
+        let types =
+            br#"{"A20N": ["AIRBUS A-320neo", "L2J", "L"], "C172": ["CESSNA 172", "L1P", "L"]}"#;
         let operators = br#"{"DLH": ["Lufthansa", "Germany", "LUFTHANSA"]}"#;
         let index = parse_index(aircrafts, types, operators).expect("index");
 
@@ -335,7 +335,9 @@ mod tests {
         assert_eq!(&*meta.type_code, "A20N");
         assert_eq!(index.type_name("A20N"), Some("AIRBUS A-320neo"));
         assert_eq!(
-            index.operator_for_callsign("DLH586").map(|o| o.name.as_str()),
+            index
+                .operator_for_callsign("DLH586")
+                .map(|o| o.name.as_str()),
             Some("Lufthansa")
         );
         assert!(index.operator_for_callsign("N989SF").is_none());

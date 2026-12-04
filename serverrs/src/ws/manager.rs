@@ -18,15 +18,13 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::client::{
-    AllowedCodecs, Client, ClientInfo, DEFAULT_WRITE_CH_SIZE,
-};
+use super::client::{AllowedCodecs, Client, ClientInfo, DEFAULT_WRITE_CH_SIZE};
 use super::protocol::{
     pack_codec_status_message, pack_meta_message, parse_client_command, ClientCommand, ServerMeta,
 };
+use super::ratelimit::RateLimiter;
 #[cfg(feature = "geoip")]
 use crate::geoip::GeoIpService;
-use super::ratelimit::RateLimiter;
 
 /// Server version advertised in the welcome message.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -138,12 +136,7 @@ impl WsManager {
         if !hdr.is_empty() {
             if let Some(val) = headers.get(&hdr).and_then(|v| v.to_str().ok()) {
                 if !val.is_empty() {
-                    let resolved = val
-                        .split(',')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
+                    let resolved = val.split(',').next().unwrap_or("").trim().to_string();
                     return (resolved, val.to_string());
                 }
             }
@@ -284,7 +277,10 @@ impl WsManager {
         for c in &clients {
             c.close();
         }
-        tracing::info!(clients_closed = clients.len(), "websocket manager shut down");
+        tracing::info!(
+            clients_closed = clients.len(),
+            "websocket manager shut down"
+        );
     }
 
     fn add_client(&self, c: Arc<Client>) {
@@ -655,25 +651,11 @@ mod tests {
     fn conn_index_counts_existing() {
         let mgr = WsManager::new();
         assert_eq!(mgr.next_conn_index("p"), 1);
-        let mut c = Client::new(
-            "a".into(),
-            "p".into(),
-            1,
-            String::new(),
-            String::new(),
-            8,
-        );
+        let mut c = Client::new("a".into(), "p".into(), 1, String::new(), String::new(), 8);
         // conn_index is immutable; rebuild with index 3.
         c.conn_index = 1;
         mgr.add_client(Arc::new(c));
-        let mut c2 = Client::new(
-            "b".into(),
-            "p".into(),
-            3,
-            String::new(),
-            String::new(),
-            8,
-        );
+        let mut c2 = Client::new("b".into(), "p".into(), 3, String::new(), String::new(), 8);
         c2.conn_index = 3;
         mgr.add_client(Arc::new(c2));
         assert_eq!(mgr.next_conn_index("p"), 4);

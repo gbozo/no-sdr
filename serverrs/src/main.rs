@@ -9,9 +9,7 @@ use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
 
-use serverrs::api::{
-    build_router, AdminAuth, AppState, BandPlanService, IdentifyService,
-};
+use serverrs::api::{build_router, AdminAuth, AppState, BandPlanService, IdentifyService};
 use serverrs::codec::OPUS_AVAILABLE;
 use serverrs::config::{self, Config, ConfigVersion};
 use serverrs::dongle::Manager;
@@ -109,7 +107,9 @@ async fn async_main() -> Result<()> {
         cfg.server
             .allowed_iq_codecs
             .retain(|c| c != "opus" && c != "opus-hq" && c != "opus-lo");
-        tracing::warn!("opus not compiled in - opus/opus-hq/opus-lo removed from allowed IQ codecs");
+        tracing::warn!(
+            "opus not compiled in - opus/opus-hq/opus-lo removed from allowed IQ codecs"
+        );
     }
 
     serverrs::codec::deflate::set_deflate_level(cfg.server.fft_deflate_level);
@@ -277,9 +277,7 @@ fn init_logging(config_level: &str) {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| config_level.to_string());
-    let filter = EnvFilter::new(format!(
-        "serverrs={level},info"
-    ));
+    let filter = EnvFilter::new(format!("serverrs={level},info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)

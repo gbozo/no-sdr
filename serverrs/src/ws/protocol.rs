@@ -290,14 +290,29 @@ fn pack_scope(
 /// Send codec fallback info as a META message with `type = "codec_status"`.
 pub fn pack_codec_status_message(status: &CodecStatus) -> Vec<u8> {
     let mut map = serde_json::Map::new();
-    map.insert("type".to_string(), serde_json::Value::String("codec_status".into()));
+    map.insert(
+        "type".to_string(),
+        serde_json::Value::String("codec_status".into()),
+    );
     if !status.fft_codec.is_empty() {
-        map.insert("fftCodec".into(), serde_json::Value::String(status.fft_codec.clone()));
-        map.insert("fftMsg".into(), serde_json::Value::String(status.fft_msg.clone()));
+        map.insert(
+            "fftCodec".into(),
+            serde_json::Value::String(status.fft_codec.clone()),
+        );
+        map.insert(
+            "fftMsg".into(),
+            serde_json::Value::String(status.fft_msg.clone()),
+        );
     }
     if !status.iq_codec.is_empty() {
-        map.insert("iqCodec".into(), serde_json::Value::String(status.iq_codec.clone()));
-        map.insert("iqMsg".into(), serde_json::Value::String(status.iq_msg.clone()));
+        map.insert(
+            "iqCodec".into(),
+            serde_json::Value::String(status.iq_codec.clone()),
+        );
+        map.insert(
+            "iqMsg".into(),
+            serde_json::Value::String(status.iq_msg.clone()),
+        );
     }
     let json = serde_json::to_vec(&serde_json::Value::Object(map)).unwrap_or_default();
     let mut buf = Vec::with_capacity(1 + json.len());
@@ -437,8 +452,8 @@ pub fn pack_signal_level_message(level_db: f32) -> Vec<u8> {
 
 /// Parse a JSON text command from the client.
 pub fn parse_client_command(data: &[u8]) -> anyhow::Result<ClientCommand> {
-    let cmd: ClientCommand = serde_json::from_slice(data)
-        .map_err(|e| anyhow::anyhow!("invalid client command: {e}"))?;
+    let cmd: ClientCommand =
+        serde_json::from_slice(data).map_err(|e| anyhow::anyhow!("invalid client command: {e}"))?;
     if cmd.cmd.is_empty() {
         anyhow::bail!("missing 'cmd' field");
     }
@@ -483,10 +498,7 @@ mod tests {
         assert_eq!(msg[0], MSG_FFT_DEFLATE);
         assert_eq!(i16::from_le_bytes([msg[1], msg[2]]), -100);
         assert_eq!(i16::from_le_bytes([msg[3], msg[4]]), -10);
-        assert_eq!(
-            u32::from_le_bytes([msg[5], msg[6], msg[7], msg[8]]),
-            4096
-        );
+        assert_eq!(u32::from_le_bytes([msg[5], msg[6], msg[7], msg[8]]), 4096);
         assert_eq!(&msg[9..], &[0x78, 0x9C, 1, 2, 3]);
     }
 
@@ -566,25 +578,22 @@ mod tests {
         let cmd = parse_client_command(br#"{"cmd":"mode","mode":"USB"}"#).unwrap();
         assert_eq!(cmd.mode, "USB");
 
-        let cmd =
-            parse_client_command(br#"{"cmd":"codec","fftCodec":"adpcm","iqCodec":"opus"}"#).unwrap();
+        let cmd = parse_client_command(br#"{"cmd":"codec","fftCodec":"adpcm","iqCodec":"opus"}"#)
+            .unwrap();
         assert_eq!(cmd.fft_codec, "adpcm");
         assert_eq!(cmd.iq_codec, "opus");
 
         let cmd = parse_client_command(br#"{"cmd":"audio_enabled","enabled":true}"#).unwrap();
         assert_eq!(cmd.enabled, Some(true));
 
-        let cmd = parse_client_command(
-            br#"{"cmd":"set_pre_filter_nb_threshold","threshold":12.5}"#,
-        )
-        .unwrap();
+        let cmd =
+            parse_client_command(br#"{"cmd":"set_pre_filter_nb_threshold","threshold":12.5}"#)
+                .unwrap();
         assert_eq!(cmd.threshold, Some(12.5));
         assert_eq!(cmd.level, 0.0);
 
-        let cmd = parse_client_command(
-            br#"{"cmd":"set_pre_filter_nb_threshold","level":8.0}"#,
-        )
-        .unwrap();
+        let cmd =
+            parse_client_command(br#"{"cmd":"set_pre_filter_nb_threshold","level":8.0}"#).unwrap();
         assert_eq!(cmd.level, 8.0);
         assert_eq!(cmd.threshold, None);
 

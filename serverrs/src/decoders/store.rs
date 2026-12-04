@@ -106,7 +106,9 @@ fn parse_trajectory(payload: &Value) -> (Vec<TrajectoryPoint>, Option<String>) {
     let mut points = Vec::new();
     if let Some(rows) = payload.get("trajectory").and_then(Value::as_array) {
         for row in rows {
-            let Some(values) = row.as_array() else { continue };
+            let Some(values) = row.as_array() else {
+                continue;
+            };
             let (Some(lat), Some(lon)) = (
                 values.first().and_then(Value::as_f64),
                 values.get(1).and_then(Value::as_f64),
@@ -157,16 +159,14 @@ fn trajectory_point_off_line(
     if base < 1e-9 {
         return false;
     }
-    let projection =
-        ((ax - bx) * (cx - bx) + (latest.lat - previous.lat) * (next.lat - previous.lat))
-            / (base * base);
+    let projection = ((ax - bx) * (cx - bx)
+        + (latest.lat - previous.lat) * (next.lat - previous.lat))
+        / (base * base);
     if projection <= 1.0 {
         return false;
     }
     let perpendicular =
-        ((ax - bx) * (next.lat - previous.lat)
-            - (latest.lat - previous.lat) * (cx - bx))
-            .abs()
+        ((ax - bx) * (next.lat - previous.lat) - (latest.lat - previous.lat) * (cx - bx)).abs()
             / base;
     perpendicular <= base * TRAJECTORY_LINE_TOLERANCE
 }
@@ -202,9 +202,8 @@ fn merge_trajectory(
         if points.len() >= 2 {
             let previous = &points[points.len() - 2];
             let latest = &points[points.len() - 1];
-            let altitude_change = (next.altitude_ft.unwrap_or(0)
-                - latest.altitude_ft.unwrap_or(0))
-            .abs();
+            let altitude_change =
+                (next.altitude_ft.unwrap_or(0) - latest.altitude_ft.unwrap_or(0)).abs();
             if altitude_change <= TRAJECTORY_ALTITUDE_TOLERANCE_FT
                 && trajectory_point_off_line(previous, latest, &next)
             {
@@ -497,10 +496,7 @@ impl DecoderStore {
              FROM decoder_entities",
         ) {
             if let Ok(rows) = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                ))
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             }) {
                 entity_groups.extend(rows.flatten());
             }
@@ -661,7 +657,11 @@ impl DecoderStore {
             .ok()
             .flatten();
         let (mut payload, first_seen) = existing
-            .and_then(|(text, first)| serde_json::from_str::<Value>(&text).ok().map(|v| (v, first)))
+            .and_then(|(text, first)| {
+                serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .map(|v| (v, first))
+            })
             .unwrap_or_else(|| (json!({}), now));
         if !payload.is_object() {
             payload = json!({});
@@ -683,7 +683,9 @@ impl DecoderStore {
         // Keep fields across blocks: one message may carry the route, another
         // the fuel figure, and the aircraft bubble should show both.
         if let Some(fields) = acars.get("fields").and_then(Value::as_object) {
-            let entry = object.entry("fields".to_string()).or_insert_with(|| json!({}));
+            let entry = object
+                .entry("fields".to_string())
+                .or_insert_with(|| json!({}));
             if let Some(map) = entry.as_object_mut() {
                 for (name, value) in fields {
                     map.insert(name.clone(), value.clone());
@@ -814,9 +816,7 @@ impl DecoderStore {
                     Value::Array(
                         trajectory
                             .iter()
-                            .map(|point| {
-                                json!([point.lat, point.lon, point.altitude_ft])
-                            })
+                            .map(|point| json!([point.lat, point.lon, point.altitude_ft]))
                             .collect(),
                     ),
                 );
@@ -1002,9 +1002,7 @@ fn message_filter(query: &HistoryQuery) -> (String, Vec<SqlValue>) {
         if visibility.global_retention_days > 0 {
             sql.push_str(" AND received_ms >= ?");
             params.push(SqlValue::Integer(
-                now - visibility
-                    .global_retention_days
-                    .saturating_mul(86_400_000),
+                now - visibility.global_retention_days.saturating_mul(86_400_000),
             ));
         }
         sql.push(')');
@@ -1254,13 +1252,7 @@ mod tests {
         assert_eq!(store.stats()["messages"], 0);
     }
 
-    fn insert_at(
-        store: &DecoderStore,
-        decoder_id: &str,
-        mode: &str,
-        text: &str,
-        received_ms: i64,
-    ) {
+    fn insert_at(store: &DecoderStore, decoder_id: &str, mode: &str, text: &str, received_ms: i64) {
         let conn = store.conn.as_ref().unwrap().lock();
         conn.execute(
             "INSERT INTO decoder_messages
@@ -1332,10 +1324,7 @@ mod tests {
         insert_at(&store, "removed", "ft8", "removed recent", recent);
 
         let visibility = HistoryVisibility {
-            decoders: vec![
-                ("decoder-a".to_string(), 30),
-                ("decoder-b".to_string(), 1),
-            ],
+            decoders: vec![("decoder-a".to_string(), 30), ("decoder-b".to_string(), 1)],
             global_retention_days: 5,
         };
         let (rows, total) = store.history(&HistoryQuery {
@@ -1345,10 +1334,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(total, 4);
-        let texts: Vec<&str> = rows
-            .iter()
-            .filter_map(|row| row["text"].as_str())
-            .collect();
+        let texts: Vec<&str> = rows.iter().filter_map(|row| row["text"].as_str()).collect();
         assert!(texts.contains(&"A old"));
         assert!(texts.contains(&"A recent"));
         assert!(texts.contains(&"B recent"));
@@ -1409,7 +1395,10 @@ mod tests {
         })];
         store.upsert_aircraft_at("adsb-local", "d1", &first, t0);
         let rows = store.entities("aircraft", 10);
-        assert_eq!(rows[0]["payload"]["trajectory"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            rows[0]["payload"]["trajectory"].as_array().unwrap().len(),
+            2
+        );
         assert!(rows[0]["payload"].get("track").is_none());
 
         let second = vec![json!({

@@ -283,10 +283,7 @@ impl TextChannel {
             });
             if let Some(confidence) = self.rx.confidence() {
                 if let Some(object) = value.as_object_mut() {
-                    object.insert(
-                        "stats".into(),
-                        json!({ "confidence": confidence }),
-                    );
+                    object.insert("stats".into(), json!({ "confidence": confidence }));
                 }
             }
             self.pending.push(value);

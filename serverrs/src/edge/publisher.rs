@@ -139,7 +139,9 @@ async fn connect_once(
         .send(Message::text(hello_text))
         .await
         .context("edge: send hello")?;
-    metrics.bytes_sent.fetch_add(hello_len as u64, Ordering::Relaxed);
+    metrics
+        .bytes_sent
+        .fetch_add(hello_len as u64, Ordering::Relaxed);
 
     // If a frame was produced while the socket was connecting, send the newest
     // one immediately instead of waiting for the next FFT tick.
@@ -150,7 +152,9 @@ async fn connect_once(
             .await
             .context("edge: send initial frame")?;
         metrics.frames_sent.fetch_add(1, Ordering::Relaxed);
-        metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
+        metrics
+            .bytes_sent
+            .fetch_add(frame.len() as u64, Ordering::Relaxed);
         metrics.last_frame_at.store(now_ms(), Ordering::Relaxed);
     }
 

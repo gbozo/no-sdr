@@ -2,9 +2,9 @@
 //!
 //! Wire-compatible with the existing SolidJS client.
 
-pub mod api;
 #[cfg(feature = "analytics")]
 pub mod analytics;
+pub mod api;
 pub mod codec;
 pub mod config;
 #[cfg(feature = "decoders")]

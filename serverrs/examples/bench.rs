@@ -73,9 +73,7 @@ fn make_int16_iq(rng: &mut Rng, samples: usize) -> Vec<i16> {
 
 fn make_complex(i: &[i16]) -> Vec<num_complex::Complex32> {
     i.chunks_exact(2)
-        .map(|p| {
-            num_complex::Complex32::new(p[0] as f32 / 32768.0, p[1] as f32 / 32768.0)
-        })
+        .map(|p| num_complex::Complex32::new(p[0] as f32 / 32768.0, p[1] as f32 / 32768.0))
         .collect()
 }
 
@@ -344,12 +342,7 @@ fn main() {
     let elapsed = best_of(iters, || {
         black_box(fm_mono.process(black_box(&iq48)));
     });
-    report(
-        "fm_mono (20 ms @ 48k)",
-        iters,
-        elapsed,
-        48_000.0 / 960.0,
-    );
+    report("fm_mono (20 ms @ 48k)", iters, elapsed, 48_000.0 / 960.0);
 
     let iq240 = make_complex(&make_int16_iq(&mut rng, 4800));
     let mut fm_stereo = FmStereoDemod::new(75e-6);
@@ -397,7 +390,10 @@ fn main() {
         })
         .collect();
     let phases: Vec<f64> = (0..4800)
-        .map(|i| (i as f64 * 2.0 * std::f64::consts::PI * 19_000.0 / 240_000.0) % (2.0 * std::f64::consts::PI))
+        .map(|i| {
+            (i as f64 * 2.0 * std::f64::consts::PI * 19_000.0 / 240_000.0)
+                % (2.0 * std::f64::consts::PI)
+        })
         .collect();
     let iters = 4000;
     let elapsed = best_of(iters, || {
@@ -412,7 +408,9 @@ fn main() {
 
     // --- Codecs ------------------------------------------------------------
     let frame = make_fft_frame(&mut rng, 8192);
-    let pcm: Vec<i16> = (0..8192).map(|i| ((i as f32 * 0.03).sin() * 12_000.0) as i16).collect();
+    let pcm: Vec<i16> = (0..8192)
+        .map(|i| ((i as f32 * 0.03).sin() * 12_000.0) as i16)
+        .collect();
     let iters = 5000;
     let elapsed = best_of(iters, || {
         black_box(encode_fft_adpcm(black_box(&frame), -130.0, 0.0));
@@ -426,7 +424,11 @@ fn main() {
 
     let mut deflate = FftDeflateEncoder::new(8192);
     let elapsed = best_of(iters, || {
-        black_box(deflate.encode_message(0x0B, black_box(&frame), -130.0, 0.0).unwrap());
+        black_box(
+            deflate
+                .encode_message(0x0B, black_box(&frame), -130.0, 0.0)
+                .unwrap(),
+        );
     });
     report("fft deflate encode (8192 bins)", iters, elapsed, 8.0);
 

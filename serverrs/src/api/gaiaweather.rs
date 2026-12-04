@@ -11,15 +11,14 @@ use std::time::Duration;
 
 use chrono::{Datelike, Timelike, Utc};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
 const POLL_SECS: u64 = 300;
 const SOLAR_FLUX_URL: &str = "https://services.swpc.noaa.gov/json/f107_cm_flux.json";
-const K_INDEX_URL: &str =
-    "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
+const K_INDEX_URL: &str = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
 const SOLAR_WIND_URL: &str = "https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json";
 const SCALES_URL: &str = "https://services.swpc.noaa.gov/products/noaa-scales.json";
 
@@ -260,21 +259,19 @@ impl GaiaWeatherService {
             forecast.s_prob = day.s.prob.clone().unwrap_or_default();
 
             forecast.geomagnetic_storm = if forecast.g_scale != "" && forecast.g_scale != "0" {
-                format!("G{} - {}", forecast.g_scale, capitalize_first(&forecast.g_text))
+                format!(
+                    "G{} - {}",
+                    forecast.g_scale,
+                    capitalize_first(&forecast.g_text)
+                )
             } else {
                 "None expected".to_string()
             };
 
             forecast.radio_blackout = if forecast.r_minor_prob != "" {
-                let mut text = format!(
-                    "{}% chance of R1+ events",
-                    forecast.r_minor_prob
-                );
+                let mut text = format!("{}% chance of R1+ events", forecast.r_minor_prob);
                 if forecast.r_major_prob != "" && forecast.r_major_prob != "0" {
-                    text.push_str(&format!(
-                        ", {}% chance of R3+",
-                        forecast.r_major_prob
-                    ));
+                    text.push_str(&format!(", {}% chance of R3+", forecast.r_major_prob));
                 }
                 text
             } else {
@@ -405,9 +402,7 @@ fn build_forecast_summary(forecast: &ForecastData) -> String {
             forecast.geomagnetic_storm
         ));
     }
-    if !forecast.radio_blackout.is_empty()
-        && forecast.radio_blackout != "None expected"
-    {
+    if !forecast.radio_blackout.is_empty() && forecast.radio_blackout != "None expected" {
         summary.push_str(&format!(
             "Radio blackouts possible ({}). ",
             forecast.radio_blackout
@@ -440,8 +435,8 @@ fn geomagnetic_latitude(lat: f64, lon: f64) -> f64 {
     let lon_r = lon.to_radians();
     let pole_lat_r = GEOMAG_POLE_LAT.to_radians();
     let pole_lon_r = GEOMAG_POLE_LON.to_radians();
-    let sin_geomag =
-        lat_r.sin() * pole_lat_r.sin() + lat_r.cos() * pole_lat_r.cos() * (lon_r - pole_lon_r).cos();
+    let sin_geomag = lat_r.sin() * pole_lat_r.sin()
+        + lat_r.cos() * pole_lat_r.cos() * (lon_r - pole_lon_r).cos();
     clamp_float(sin_geomag, -1.0, 1.0).asin().to_degrees()
 }
 
@@ -647,11 +642,9 @@ fn is_daylight(lat: f64, lon: f64) -> Option<bool> {
     }
     let now = Utc::now();
     let day = now.ordinal() as f64;
-    let hour = now.hour() as f64
-        + now.minute() as f64 / 60.0
-        + now.second() as f64 / 3600.0;
-    let declination = 23.44_f64.to_radians()
-        * (2.0 * std::f64::consts::PI * (284.0 + day) / 365.0).sin();
+    let hour = now.hour() as f64 + now.minute() as f64 / 60.0 + now.second() as f64 / 3600.0;
+    let declination =
+        23.44_f64.to_radians() * (2.0 * std::f64::consts::PI * (284.0 + day) / 365.0).sin();
     let hour_angle = (hour + lon / 15.0 - 12.0) * 15.0;
     let lat_r = lat.to_radians();
     let altitude = (lat_r.sin() * declination.sin()

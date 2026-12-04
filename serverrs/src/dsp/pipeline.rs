@@ -35,9 +35,9 @@ impl Pipeline {
                     block.name()
                 );
             }
-            block
-                .init(rate)
-                .with_context(|| format!("pipeline: failed to init block {i} ({})", block.name()))?;
+            block.init(rate).with_context(|| {
+                format!("pipeline: failed to init block {i} ({})", block.name())
+            })?;
             rate = out_rate;
         }
 
@@ -89,9 +89,12 @@ mod tests {
     #[test]
     fn rejects_empty_and_bad_rates() {
         assert!(Pipeline::new(48_000.0, Vec::new()).is_err());
-        assert!(Pipeline::new(0.0, vec![Box::new(super::super::filter::ButterworthBlock::new(
-            1000.0
-        ))])
+        assert!(Pipeline::new(
+            0.0,
+            vec![Box::new(super::super::filter::ButterworthBlock::new(
+                1000.0
+            ))]
+        )
         .is_err());
     }
 

@@ -669,7 +669,11 @@ impl GroupParser {
                     let hour = (((c & 1) << 4) | (d >> 12)) as u8;
                     let minute = ((d >> 6) & 0x3f) as u8;
                     let half_hours = (d & 0x1f) as i8;
-                    let offset = if d & 0x20 != 0 { -half_hours } else { half_hours };
+                    let offset = if d & 0x20 != 0 {
+                        -half_hours
+                    } else {
+                        half_hours
+                    };
                     if hour <= 23 && minute <= 59 && (15_079..=88_127).contains(&mjd) {
                         if let Some((year, month, day)) = mjd_to_date(mjd) {
                             data.clock = Some(RdsClock {
@@ -705,14 +709,11 @@ impl GroupParser {
                 // Type 14A: Enhanced Other Networks.
                 if !version_b && block_d != -1 {
                     let on_pi = block_d as u16;
-                    let entry = self
-                        .eon_map
-                        .entry(on_pi)
-                        .or_insert_with(|| EonEntry {
-                            pi: on_pi,
-                            ps: "        ".to_string(),
-                            af: Vec::new(),
-                        });
+                    let entry = self.eon_map.entry(on_pi).or_insert_with(|| EonEntry {
+                        pi: on_pi,
+                        ps: "        ".to_string(),
+                        af: Vec::new(),
+                    });
                     let variant = (block_b & 0x0F) as usize;
                     if variant <= 3 && block_c != -1 {
                         // PS name: 2 chars per variant.
@@ -1035,7 +1036,11 @@ mod tests {
     #[test]
     fn burst_correction_recovers_one_and_two_bit_errors() {
         // Syndrome is linear, so a burst's syndrome is independent of the block.
-        let blocks = [0x0123_4567u32 & 0x03FF_FFFF, 0x02AB_CDEF & 0x03FF_FFFF, 0x0000_0001];
+        let blocks = [
+            0x0123_4567u32 & 0x03FF_FFFF,
+            0x02AB_CDEF & 0x03FF_FFFF,
+            0x0000_0001,
+        ];
         for block in blocks {
             for pos in 0..26 {
                 let err = 1u32 << pos;

@@ -42,9 +42,7 @@ pub struct RecognizerConfig {
 /// Encodes mono/stereo float32 @48 kHz as a 22.05 kHz mono 16-bit WAV.
 pub fn encode_wav(pcm: &[f32], channels: usize, sample_rate: u32) -> Vec<u8> {
     let mono: Vec<f32> = if channels == 2 {
-        pcm.chunks_exact(2)
-            .map(|c| (c[0] + c[1]) * 0.5)
-            .collect()
+        pcm.chunks_exact(2).map(|c| (c[0] + c[1]) * 0.5).collect()
     } else {
         pcm.to_vec()
     };
@@ -136,9 +134,7 @@ pub async fn recognize_wav(
     wav: &[u8],
 ) -> anyhow::Result<Option<RecognizeResult>> {
     if cfg.audd_api_key.is_empty() && cfg.acrcloud_host.is_empty() {
-        anyhow::bail!(
-            "no recognition API configured (set auddApiKey or acrcloud* in config.yaml)"
-        );
+        anyhow::bail!("no recognition API configured (set auddApiKey or acrcloud* in config.yaml)");
     }
 
     let mut last_err: Option<String> = None;
@@ -420,7 +416,11 @@ async fn recognize_acrcloud(
         None => return Ok(None),
     };
 
-    let artist = s.artists.first().map(|a| a.name.clone()).unwrap_or_default();
+    let artist = s
+        .artists
+        .first()
+        .map(|a| a.name.clone())
+        .unwrap_or_default();
     let mut res = RecognizeResult {
         title: s.title.clone(),
         artist: artist.clone(),

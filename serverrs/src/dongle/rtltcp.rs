@@ -66,10 +66,7 @@ impl RtlTcpSource {
         };
 
         if info.magic != *b"RTL0" {
-            bail!(
-                "rtl_tcp invalid magic: {:?} (expected RTL0)",
-                info.magic
-            );
+            bail!("rtl_tcp invalid magic: {:?} (expected RTL0)", info.magic);
         }
 
         // `tuner_gains` in the RTL0 header is the NUMBER of steps in the

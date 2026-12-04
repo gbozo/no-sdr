@@ -49,7 +49,11 @@ enum Pack {
     /// Nonuniform 8-bit ladder: code 0 is a dead zone, the next `low_codes`
     /// codes span a narrow band above the noise floor (fine weak-signal
     /// resolution), and the remaining codes span up to the frame peak.
-    Piecewise { dead: f32, split_db: f32, low_codes: u8 },
+    Piecewise {
+        dead: f32,
+        split_db: f32,
+        low_codes: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,56 +70,385 @@ struct Variant {
 impl Variant {
     const ALL: &'static [Variant] = &[
         // --- baselines -----------------------------------------------------
-        Variant { name: "u8-fixed", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::None, pack: Pack::Bytes, level: None, blank: None },
-        Variant { name: "d6-fixed", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: None },
-        Variant { name: "d9-fixed", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(9), blank: None },
-        Variant { name: "d6-fixed-wide", range: RangePolicy::Fixed(-140.0, 10.0), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: None },
+        Variant {
+            name: "u8-fixed",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::None,
+            pack: Pack::Bytes,
+            level: None,
+            blank: None,
+        },
+        Variant {
+            name: "d6-fixed",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d9-fixed",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(9),
+            blank: None,
+        },
+        Variant {
+            name: "d6-fixed-wide",
+            range: RangePolicy::Fixed(-140.0, 10.0),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: None,
+        },
         // --- noise blanking (fixed ladder, like current deflate-floor) -----
-        Variant { name: "d6-fixed-blank5", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 0.0)) },
-        Variant { name: "d9-fixed-blank5", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(9), blank: Some((5, 0.0)) },
-        Variant { name: "d6-fixed-blank5+z3", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 3.0)) },
-        Variant { name: "d6-fixed-blank5+z6", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 6.0)) },
-        Variant { name: "d6-fixed-blank10+z3", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((10, 3.0)) },
+        Variant {
+            name: "d6-fixed-blank5",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 0.0)),
+        },
+        Variant {
+            name: "d9-fixed-blank5",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(9),
+            blank: Some((5, 0.0)),
+        },
+        Variant {
+            name: "d6-fixed-blank5+z3",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 3.0)),
+        },
+        Variant {
+            name: "d6-fixed-blank5+z6",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 6.0)),
+        },
+        Variant {
+            name: "d6-fixed-blank10+z3",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((10, 3.0)),
+        },
         // --- adaptive dB range (lo = floor, hi = frame max) ----------------
-        Variant { name: "d6-adaptmax", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: None },
-        Variant { name: "d6-floor5max", range: RangePolicy::AdaptLo(0.05), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: None },
-        Variant { name: "d6-adaptmax-blank5", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 0.0)) },
-        Variant { name: "d6-adaptmax-blank5+z3", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 3.0)) },
+        Variant {
+            name: "d6-adaptmax",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-floor5max",
+            range: RangePolicy::AdaptLo(0.05),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-adaptmax-blank5",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 0.0)),
+        },
+        Variant {
+            name: "d6-adaptmax-blank5+z3",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 3.0)),
+        },
         // --- prediction ----------------------------------------------------
-        Variant { name: "d6-fixed+temporal", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Temporal, pack: Pack::Bytes, level: Some(6), blank: None },
-        Variant { name: "d6-adaptmax+temporal", range: RangePolicy::AdaptLo(0.005), pred: Pred::Temporal, pack: Pack::Bytes, level: Some(6), blank: None },
-        Variant { name: "d6-adaptmax+2d", range: RangePolicy::AdaptLo(0.005), pred: Pred::TemporalSpatial, pack: Pack::Bytes, level: Some(6), blank: None },
-        Variant { name: "d6-fixed-blank5+z3+temporal", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Temporal, pack: Pack::Bytes, level: Some(6), blank: Some((5, 3.0)) },
+        Variant {
+            name: "d6-fixed+temporal",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Temporal,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-adaptmax+temporal",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Temporal,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-adaptmax+2d",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::TemporalSpatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-fixed-blank5+z3+temporal",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Temporal,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 3.0)),
+        },
         // --- bit depth -----------------------------------------------------
-        Variant { name: "d6-adaptmax-6bit", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Bits(6), level: Some(6), blank: None },
-        Variant { name: "d6-adaptmax+2d-6bit", range: RangePolicy::AdaptLo(0.005), pred: Pred::TemporalSpatial, pack: Pack::Bits(6), level: Some(6), blank: None },
-        Variant { name: "d6-adaptmax-5bit", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Bits(5), level: Some(6), blank: None },
-        Variant { name: "d6-fixed-blank5+z3-6bit", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bits(6), level: Some(6), blank: Some((5, 3.0)) },
+        Variant {
+            name: "d6-adaptmax-6bit",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Bits(6),
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-adaptmax+2d-6bit",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::TemporalSpatial,
+            pack: Pack::Bits(6),
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-adaptmax-5bit",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Bits(5),
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "d6-fixed-blank5+z3-6bit",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bits(6),
+            level: Some(6),
+            blank: Some((5, 3.0)),
+        },
         // --- piecewise ladder: dead zone + fine weak band + coarse peaks --
-        Variant { name: "pw-d3-s20-l96", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Piecewise { dead: 3.0, split_db: 20.0, low_codes: 96 }, level: Some(6), blank: None },
-        Variant { name: "pw-d3-s15-l96", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Piecewise { dead: 3.0, split_db: 15.0, low_codes: 96 }, level: Some(6), blank: None },
-        Variant { name: "pw-d3-s25-l96", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Piecewise { dead: 3.0, split_db: 25.0, low_codes: 96 }, level: Some(6), blank: None },
-        Variant { name: "pw-d3-s20-l64", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Piecewise { dead: 3.0, split_db: 20.0, low_codes: 64 }, level: Some(6), blank: None },
-        Variant { name: "pw-d3-s20-l128", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Piecewise { dead: 3.0, split_db: 20.0, low_codes: 128 }, level: Some(6), blank: None },
-        Variant { name: "pw-d5-s25-l96", range: RangePolicy::AdaptLo(0.005), pred: Pred::Spatial, pack: Pack::Piecewise { dead: 5.0, split_db: 25.0, low_codes: 96 }, level: Some(6), blank: None },
-        Variant { name: "pw-d3-s20-l96+temporal", range: RangePolicy::AdaptLo(0.005), pred: Pred::Temporal, pack: Pack::Piecewise { dead: 3.0, split_db: 20.0, low_codes: 96 }, level: Some(6), blank: None },
+        Variant {
+            name: "pw-d3-s20-l96",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Piecewise {
+                dead: 3.0,
+                split_db: 20.0,
+                low_codes: 96,
+            },
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "pw-d3-s15-l96",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Piecewise {
+                dead: 3.0,
+                split_db: 15.0,
+                low_codes: 96,
+            },
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "pw-d3-s25-l96",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Piecewise {
+                dead: 3.0,
+                split_db: 25.0,
+                low_codes: 96,
+            },
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "pw-d3-s20-l64",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Piecewise {
+                dead: 3.0,
+                split_db: 20.0,
+                low_codes: 64,
+            },
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "pw-d3-s20-l128",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Piecewise {
+                dead: 3.0,
+                split_db: 20.0,
+                low_codes: 128,
+            },
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "pw-d5-s25-l96",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Spatial,
+            pack: Pack::Piecewise {
+                dead: 5.0,
+                split_db: 25.0,
+                low_codes: 96,
+            },
+            level: Some(6),
+            blank: None,
+        },
+        Variant {
+            name: "pw-d3-s20-l96+temporal",
+            range: RangePolicy::AdaptLo(0.005),
+            pred: Pred::Temporal,
+            pack: Pack::Piecewise {
+                dead: 3.0,
+                split_db: 20.0,
+                low_codes: 96,
+            },
+            level: Some(6),
+            blank: None,
+        },
         // --- dead-zone knee + wide ladder + fast levels --------------------
-        Variant { name: "d6-fixed-blank5+z4", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 4.0)) },
-        Variant { name: "d6-fixed-blank5+z5", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 5.0)) },
-        Variant { name: "d6-wide-blank5+z3", range: RangePolicy::Fixed(-140.0, 10.0), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 3.0)) },
-        Variant { name: "d6-wide-blank5+z4", range: RangePolicy::Fixed(-140.0, 10.0), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((5, 4.0)) },
-        Variant { name: "d6-fixed-blank10+z6", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(6), blank: Some((10, 6.0)) },
-        Variant { name: "d2-fixed-blank5+z3", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(2), blank: Some((5, 3.0)) },
-        Variant { name: "d3-fixed-blank5+z3", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((5, 3.0)) },
+        Variant {
+            name: "d6-fixed-blank5+z4",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 4.0)),
+        },
+        Variant {
+            name: "d6-fixed-blank5+z5",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 5.0)),
+        },
+        Variant {
+            name: "d6-wide-blank5+z3",
+            range: RangePolicy::Fixed(-140.0, 10.0),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 3.0)),
+        },
+        Variant {
+            name: "d6-wide-blank5+z4",
+            range: RangePolicy::Fixed(-140.0, 10.0),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((5, 4.0)),
+        },
+        Variant {
+            name: "d6-fixed-blank10+z6",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(6),
+            blank: Some((10, 6.0)),
+        },
+        Variant {
+            name: "d2-fixed-blank5+z3",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(2),
+            blank: Some((5, 3.0)),
+        },
+        Variant {
+            name: "d3-fixed-blank5+z3",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((5, 3.0)),
+        },
         // --- median-relative noise blanking --------------------------------
-        Variant { name: "d3-blank25", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((25, 0.0)) },
-        Variant { name: "d3-blank25+z3", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((25, 3.0)) },
-        Variant { name: "d3-blank50", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((50, 0.0)) },
-        Variant { name: "d3-blank50+z2", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((50, 2.0)) },
-        Variant { name: "d3-blank50+z4", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((50, 4.0)) },
-        Variant { name: "d3-blank50+z6", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((50, 6.0)) },
-        Variant { name: "d3-blank75", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((75, 0.0)) },
-        Variant { name: "d3-blank75+z3", range: RangePolicy::Fixed(MIN_DB, MAX_DB), pred: Pred::Spatial, pack: Pack::Bytes, level: Some(3), blank: Some((75, 3.0)) },
+        Variant {
+            name: "d3-blank25",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((25, 0.0)),
+        },
+        Variant {
+            name: "d3-blank25+z3",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((25, 3.0)),
+        },
+        Variant {
+            name: "d3-blank50",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((50, 0.0)),
+        },
+        Variant {
+            name: "d3-blank50+z2",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((50, 2.0)),
+        },
+        Variant {
+            name: "d3-blank50+z4",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((50, 4.0)),
+        },
+        Variant {
+            name: "d3-blank50+z6",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((50, 6.0)),
+        },
+        Variant {
+            name: "d3-blank75",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((75, 0.0)),
+        },
+        Variant {
+            name: "d3-blank75+z3",
+            range: RangePolicy::Fixed(MIN_DB, MAX_DB),
+            pred: Pred::Spatial,
+            pack: Pack::Bytes,
+            level: Some(3),
+            blank: Some((75, 3.0)),
+        },
     ];
 }
 
@@ -169,7 +502,13 @@ struct RangeState {
 
 impl RangeState {
     fn new() -> Self {
-        Self { lo: MIN_DB, hi: MAX_DB, init: false, blank_ema: 0.0, blank_set: false }
+        Self {
+            lo: MIN_DB,
+            hi: MAX_DB,
+            init: false,
+            blank_ema: 0.0,
+            blank_set: false,
+        }
     }
 
     fn update(&mut self, stats: &FrameStats, policy: RangePolicy) -> (i16, i16) {
@@ -191,8 +530,16 @@ impl RangeState {
             self.hi = raw_hi;
             self.init = true;
         } else {
-            self.lo = if raw_lo <= self.lo { raw_lo } else { (self.lo + 1.0).min(raw_lo) };
-            self.hi = if raw_hi >= self.hi { raw_hi } else { (self.hi - 1.0).max(raw_hi) };
+            self.lo = if raw_lo <= self.lo {
+                raw_lo
+            } else {
+                (self.lo + 1.0).min(raw_lo)
+            };
+            self.hi = if raw_hi >= self.hi {
+                raw_hi
+            } else {
+                (self.hi - 1.0).max(raw_hi)
+            };
         }
         if self.hi - self.lo < 24.0 {
             self.hi = self.lo + 24.0;
@@ -391,7 +738,11 @@ fn encode_frame(
     let (lo, hi) = (lo_i as f32, hi_i as f32);
     let levels = levels_of(v);
     let pw = match v.pack {
-        Pack::Piecewise { dead, split_db, low_codes } => Some((dead, split_db, low_codes)),
+        Pack::Piecewise {
+            dead,
+            split_db,
+            low_codes,
+        } => Some((dead, split_db, low_codes)),
         _ => None,
     };
     // Rounded immediately: the decoder only sees the i16 in the header.
@@ -491,7 +842,15 @@ fn encode_frame(
         wire.push(low_codes);
     }
     wire.extend_from_slice(&payload);
-    Ok(Encoded { wire, levels, lo, hi, packed_len, zeros, abs_sum })
+    Ok(Encoded {
+        wire,
+        levels,
+        lo,
+        hi,
+        packed_len,
+        zeros,
+        abs_sum,
+    })
 }
 
 fn decode_frame(v: &Variant, wire: &[u8], prev: Option<&[f32]>, levels: u32) -> Result<Vec<f32>> {
@@ -796,7 +1155,10 @@ fn run_basis(
 
     for (fi, frame) in frames.iter().enumerate() {
         if frame.len() % block != 0 {
-            bail!("frame length {} not divisible by block {block}", frame.len());
+            bail!(
+                "frame length {} not divisible by block {block}",
+                frame.len()
+            );
         }
         let st = &stats[fi];
 
@@ -971,7 +1333,10 @@ fn run_haar(
     let mut m = Metrics::default();
     for (fi, frame) in frames.iter().enumerate() {
         if frame.len() % block != 0 {
-            bail!("frame length {} not divisible by block {block}", frame.len());
+            bail!(
+                "frame length {} not divisible by block {block}",
+                frame.len()
+            );
         }
         let st = &stats[fi];
 
@@ -1071,7 +1436,13 @@ struct RangeEncoder {
 
 impl RangeEncoder {
     fn new(capacity: usize) -> Self {
-        Self { low: 0, range: 0xFFFF_FFFF, cache: 0, cache_size: 1, out: Vec::with_capacity(capacity) }
+        Self {
+            low: 0,
+            range: 0xFFFF_FFFF,
+            cache: 0,
+            cache_size: 1,
+            out: Vec::with_capacity(capacity),
+        }
     }
 
     fn shift_low(&mut self) {
@@ -1136,7 +1507,12 @@ struct RangeDecoder<'a> {
 
 impl<'a> RangeDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
-        let mut d = Self { code: 0, range: 0xFFFF_FFFF, data, pos: 0 };
+        let mut d = Self {
+            code: 0,
+            range: 0xFFFF_FFFF,
+            data,
+            pos: 0,
+        };
         for _ in 0..5 {
             d.code = (d.code << 8) | d.byte() as u32;
         }
@@ -1144,7 +1520,11 @@ impl<'a> RangeDecoder<'a> {
     }
 
     fn byte(&mut self) -> u8 {
-        let b = if self.pos < self.data.len() { self.data[self.pos] } else { 0 };
+        let b = if self.pos < self.data.len() {
+            self.data[self.pos]
+        } else {
+            0
+        };
         self.pos += 1;
         b
     }
@@ -1476,7 +1856,11 @@ fn run_rc_run(
             }
         }
         if d2 != d {
-            let pos = d.iter().zip(d2.iter()).position(|(a, b)| a != b).unwrap_or(0);
+            let pos = d
+                .iter()
+                .zip(d2.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
             bail!(
                 "run-coder round-trip mismatch at {pos}: enc {} dec {}",
                 d[pos],
@@ -1532,7 +1916,11 @@ struct ByteModel {
 
 impl ByteModel {
     fn new() -> Self {
-        let mut m = Self { counts: [0u16; 256], fen: [0u32; 257], total: 0 };
+        let mut m = Self {
+            counts: [0u16; 256],
+            fen: [0u32; 257],
+            total: 0,
+        };
         for s in 1..256 {
             m.counts[s] = 1;
             m.total += 1;
@@ -1770,7 +2158,11 @@ fn frame_mode(frame: &[u8]) -> u8 {
     best as u8
 }
 
-fn decimate_history_frames(frames: &[Vec<f32>], history_bins: usize, margin_db: f32) -> Vec<Vec<u8>> {
+fn decimate_history_frames(
+    frames: &[Vec<f32>],
+    history_bins: usize,
+    margin_db: f32,
+) -> Vec<Vec<u8>> {
     let ratio = frames[0].len() / history_bins;
     let margin_codes = ((margin_db / (MAX_DB - MIN_DB)) * 255.0).round().max(0.0) as usize;
     let mut out = Vec::with_capacity(frames.len());
@@ -1890,7 +2282,11 @@ fn percentile_err(hist: &[u64; 41], overflow: u64, total: u64, p: f64) -> f32 {
             return (i as f32 + 1.0) * 0.25;
         }
     }
-    if overflow > 0 { 10.0 } else { 0.0 }
+    if overflow > 0 {
+        10.0
+    } else {
+        0.0
+    }
 }
 
 fn group_average(frames: &[Vec<f32>], group: usize, bins: usize) -> Vec<Vec<f32>> {
@@ -1935,11 +2331,16 @@ fn print_transform_row(block: usize, levels: usize, step: f32, m: &Metrics) {
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn main() -> Result<()> {
-    let path = std::env::args().nth(1).context("usage: fft_codec_bench <capture.sigmf-data>")?;
+    let path = std::env::args()
+        .nth(1)
+        .context("usage: fft_codec_bench <capture.sigmf-data>")?;
     let fft_size = env_usize("BENCH_FFT", 32768);
     let fps = env_usize("BENCH_FPS", 12).max(1);
     let seconds = env_usize("BENCH_SECONDS", 0);
@@ -1954,8 +2355,16 @@ fn main() -> Result<()> {
     println!("# FFT encoder benchmark");
     println!();
     println!("- capture: `{}`", path);
-    println!("- IQ: {:.1} MB, {:.2} s @ {} MSPS", iq.len() as f64 / 1e6, capture_secs, SAMPLE_RATE as f64 / 1e6);
-    println!("- FFT: {fft_size} bins, profile {fps} fps, natural {:.2} fps", SAMPLE_RATE as f64 / fft_size as f64);
+    println!(
+        "- IQ: {:.1} MB, {:.2} s @ {} MSPS",
+        iq.len() as f64 / 1e6,
+        capture_secs,
+        SAMPLE_RATE as f64 / 1e6
+    );
+    println!(
+        "- FFT: {fft_size} bins, profile {fps} fps, natural {:.2} fps",
+        SAMPLE_RATE as f64 / fft_size as f64
+    );
 
     let cfg = FftProcessorConfig {
         fft_size,
@@ -1979,7 +2388,10 @@ fn main() -> Result<()> {
     let stats: Vec<FrameStats> = frames.iter().map(|f| FrameStats::from_frame(f)).collect();
     println!(
         "- frames: {} raw windows, grouped x{} -> {} benchmark frames; FFT replay {:.0} ms",
-        raw_frames.len(), group, frames.len(), fft_ms
+        raw_frames.len(),
+        group,
+        frames.len(),
+        fft_ms
     );
     println!();
 
@@ -2021,13 +2433,18 @@ fn main() -> Result<()> {
             let enc_us = m.enc_us as f64 / nf;
             let cpu = enc_us * fps as f64 / 1e6 * 100.0;
             let zero = m.zeros as f64 / m.bins as f64 * 100.0;
-            println!("| {level} | {:.0} | {:.2}:1 | {:.1} | {:.1} | {:.0} |", bpf, ratio, enc_us, cpu, zero);
+            println!(
+                "| {level} | {:.0} | {:.2}:1 | {:.1} | {:.1} | {:.0} |",
+                bpf, ratio, enc_us, cpu, zero
+            );
         }
         println!();
     }
 
     println!("| variant | B/f | pack B/f | ratio | KB/s @{fps} | zero% | |d| | enc us/f | dec us/f | CPU% | RMSE | p99 | max | clip | weak d | med d | strong d |");
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!(
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    );
 
     for v in Variant::ALL {
         let m = run_variant(v, &frames, &stats)?;
@@ -2047,7 +2464,11 @@ fn main() -> Result<()> {
         let rmse = (m.sum_sq / m.bins as f64).sqrt();
         let p99 = percentile_err(&m.err_hist, m.err_overflow, m.bins, 0.99);
         let bucket = |b: &PeakBucket| {
-            if b.count == 0 { "-".to_string() } else { format!("{:.2}", b.sum_err / b.count as f64) }
+            if b.count == 0 {
+                "-".to_string()
+            } else {
+                format!("{:.2}", b.sum_err / b.count as f64)
+            }
         };
         println!(
             "| {} | {:.0} | {:.0} | {:.2}:1 | {:.0} | {:.0} | {:.2} | {:.1} | {:.1} | {:.1} | {:.3} | {:.2} | {:.2} | {} | {} | {} | {} |",
@@ -2074,7 +2495,11 @@ fn main() -> Result<()> {
                 let rmse = (m.sum_sq / m.bins as f64).sqrt();
                 let p99 = percentile_err(&m.err_hist, m.err_overflow, m.bins, 0.99);
                 let bucket = |b: &PeakBucket| {
-                    if b.count == 0 { "-".to_string() } else { format!("{:.2}", b.sum_err / b.count as f64) }
+                    if b.count == 0 {
+                        "-".to_string()
+                    } else {
+                        format!("{:.2}", b.sum_err / b.count as f64)
+                    }
                 };
                 println!(
                     "| {block} | {step:.0} | {:.0} | {:.0} | {:.2}:1 | {:.1} | {:.1} | {:.3} | {:.2} | {:.2} | {} | {} | {} |",
@@ -2106,7 +2531,11 @@ fn main() -> Result<()> {
                 let rmse = (m.sum_sq / m.bins as f64).sqrt();
                 let p99 = percentile_err(&m.err_hist, m.err_overflow, m.bins, 0.99);
                 let bucket = |b: &PeakBucket| {
-                    if b.count == 0 { "-".to_string() } else { format!("{:.2}", b.sum_err / b.count as f64) }
+                    if b.count == 0 {
+                        "-".to_string()
+                    } else {
+                        format!("{:.2}", b.sum_err / b.count as f64)
+                    }
                 };
                 println!(
                     "| {block} | {step:.0} | {:.0} | {:.0} | {:.2}:1 | {:.1} | {:.1} | {:.3} | {:.2} | {:.2} | {} | {} | {} |",
@@ -2137,7 +2566,11 @@ fn main() -> Result<()> {
                 let rmse = (m.sum_sq / m.bins as f64).sqrt();
                 let p99 = percentile_err(&m.err_hist, m.err_overflow, m.bins, 0.99);
                 let bucket = |b: &PeakBucket| {
-                    if b.count == 0 { "-".to_string() } else { format!("{:.2}", b.sum_err / b.count as f64) }
+                    if b.count == 0 {
+                        "-".to_string()
+                    } else {
+                        format!("{:.2}", b.sum_err / b.count as f64)
+                    }
                 };
                 println!(
                     "| {block} | {step:.0} | {:.0} | {:.0} | {:.2}:1 | {:.1} | {:.1} | {:.3} | {:.2} | {:.2} | {} | {} | {} |",
@@ -2150,7 +2583,9 @@ fn main() -> Result<()> {
 
     if std::env::var("BENCH_HAAR").is_ok() {
         println!();
-        println!("### Multilevel block Haar (u8 codes, orthonormal, i16 coefficients, deflate level 2)");
+        println!(
+            "### Multilevel block Haar (u8 codes, orthonormal, i16 coefficients, deflate level 2)"
+        );
         println!();
         println!("| block | levels | step | B/f | pack B/f | ratio | enc us/f | dec us/f | RMSE | p99 | max | weak | med | strong |");
         println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
@@ -2179,7 +2614,9 @@ fn main() -> Result<()> {
             }
         }
         println!();
-        println!("Reference: delta + p50+2 dB clamp (no transform) is 7589 B/f, 4.32:1, weak 0.13.");
+        println!(
+            "Reference: delta + p50+2 dB clamp (no transform) is 7589 B/f, 4.32:1, weak 0.13."
+        );
     }
 
     if std::env::var("BENCH_RC").is_ok() {
@@ -2199,7 +2636,11 @@ fn main() -> Result<()> {
                 let rmse = (m.sum_sq / m.bins as f64).sqrt();
                 let p99 = percentile_err(&m.err_hist, m.err_overflow, m.bins, 0.99);
                 let bucket = |b: &PeakBucket| {
-                    if b.count == 0 { "-".to_string() } else { format!("{:.2}", b.sum_err / b.count as f64) }
+                    if b.count == 0 {
+                        "-".to_string()
+                    } else {
+                        format!("{:.2}", b.sum_err / b.count as f64)
+                    }
                 };
                 println!(
                     "| {} | {} | {} | {:.0} | {:.2}:1 | {:.1} | {:.1} | {:.3} | {:.2} | {} | {} | {} |",
@@ -2234,7 +2675,15 @@ fn main() -> Result<()> {
             } else {
                 MarginMode::Fixed(margin)
             };
-            let m = run_rc_run(&frames, &stats, Some((50, 0.0)), ctx_bits, mag_classes, regions, mode)?;
+            let m = run_rc_run(
+                &frames,
+                &stats,
+                Some((50, 0.0)),
+                ctx_bits,
+                mag_classes,
+                regions,
+                mode,
+            )?;
             let nf = m.frames as f64;
             let bpf = m.wire_bytes as f64 / nf;
             let ratio = m.bins as f64 / m.wire_bytes as f64;
@@ -2243,7 +2692,11 @@ fn main() -> Result<()> {
             let rmse = (m.sum_sq / m.bins as f64).sqrt();
             let p99 = percentile_err(&m.err_hist, m.err_overflow, m.bins, 0.99);
             let bucket = |b: &PeakBucket| {
-                if b.count == 0 { "-".to_string() } else { format!("{:.2}", b.sum_err / b.count as f64) }
+                if b.count == 0 {
+                    "-".to_string()
+                } else {
+                    format!("{:.2}", b.sum_err / b.count as f64)
+                }
             };
             let label = if margin < 0.0 {
                 "auto".to_string()
@@ -2288,7 +2741,10 @@ fn main() -> Result<()> {
         let hist = decimate_history_frames(&frames, hbins, 5.0);
         let raw = hbins * hist.len();
         println!();
-        println!("### History range coder: temporal context (margin 5 dB, {hbins} bins x {} frames)", hist.len());
+        println!(
+            "### History range coder: temporal context (margin 5 dB, {hbins} bins x {} frames)",
+            hist.len()
+        );
         println!();
         println!("| model | bytes | B/frame | ratio | enc ms |");
         println!("|---|---:|---:|---:|---:|");

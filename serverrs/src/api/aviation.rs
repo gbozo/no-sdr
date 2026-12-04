@@ -127,7 +127,10 @@ impl AviationService {
             Ok(()) => *self.last_error.write() = String::new(),
             Err(error) => {
                 *self.last_error.write() = error.clone();
-                warn!(error, "aviation reference data refresh failed - keeping current data");
+                warn!(
+                    error,
+                    "aviation reference data refresh failed - keeping current data"
+                );
             }
         }
     }
@@ -209,9 +212,7 @@ fn parse_csv(airports: &[u8], navaids: &[u8]) -> Result<(Vec<Airport>, Vec<Navai
 }
 
 fn parse_airports(bytes: &[u8]) -> Result<Vec<Airport>, String> {
-    let mut reader = csv::ReaderBuilder::new()
-        .flexible(true)
-        .from_reader(bytes);
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(bytes);
     let headers = reader
         .headers()
         .map_err(|e| format!("airport headers: {e}"))?
@@ -254,7 +255,10 @@ fn parse_airports(bytes: &[u8]) -> Result<Vec<Airport>, String> {
             lat,
             lon,
             elevation_ft: elevation.and_then(|i| integer(&record, i)),
-            municipality: municipality.map(|i| field(&record, i)).unwrap_or("").to_string(),
+            municipality: municipality
+                .map(|i| field(&record, i))
+                .unwrap_or("")
+                .to_string(),
             iso_country: country.map(|i| field(&record, i)).unwrap_or("").to_string(),
             iata: iata.map(|i| field(&record, i)).unwrap_or("").to_string(),
             icao: icao.map(|i| field(&record, i)).unwrap_or("").to_string(),
@@ -268,9 +272,7 @@ fn parse_airports(bytes: &[u8]) -> Result<Vec<Airport>, String> {
 }
 
 fn parse_navaids(bytes: &[u8]) -> Result<Vec<Navaid>, String> {
-    let mut reader = csv::ReaderBuilder::new()
-        .flexible(true)
-        .from_reader(bytes);
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(bytes);
     let headers = reader
         .headers()
         .map_err(|e| format!("navaid headers: {e}"))?
@@ -307,13 +309,18 @@ fn parse_navaids(bytes: &[u8]) -> Result<Vec<Navaid>, String> {
             ident: ident.to_string(),
             name: field(&record, name).to_string(),
             kind: field(&record, kind).to_string(),
-            frequency_khz: frequency.and_then(|i| integer(&record, i)).and_then(|v| u32::try_from(v).ok()),
+            frequency_khz: frequency
+                .and_then(|i| integer(&record, i))
+                .and_then(|v| u32::try_from(v).ok()),
             lat,
             lon,
             elevation_ft: elevation.and_then(|i| integer(&record, i)),
             iso_country: country.map(|i| field(&record, i)).unwrap_or("").to_string(),
             usage: usage.map(|i| field(&record, i)).unwrap_or("").to_string(),
-            associated_airport: associated.map(|i| field(&record, i)).unwrap_or("").to_string(),
+            associated_airport: associated
+                .map(|i| field(&record, i))
+                .unwrap_or("")
+                .to_string(),
         });
     }
     Ok(result)
@@ -324,7 +331,10 @@ fn field(record: &csv::StringRecord, index: usize) -> &str {
 }
 
 fn number(record: &csv::StringRecord, index: usize) -> Option<f64> {
-    field(record, index).parse::<f64>().ok().filter(|v| v.is_finite())
+    field(record, index)
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 fn integer(record: &csv::StringRecord, index: usize) -> Option<i32> {
@@ -355,14 +365,9 @@ pub async fn aviation(
     State(state): State<AppState>,
     Query(query): Query<AviationQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if ![
-        query.min_lat,
-        query.max_lat,
-        query.min_lon,
-        query.max_lon,
-    ]
-    .iter()
-    .all(|v| v.is_finite())
+    if ![query.min_lat, query.max_lat, query.min_lon, query.max_lon]
+        .iter()
+        .all(|v| v.is_finite())
         || query.min_lat >= query.max_lat
         || query.zoom > 22
     {
@@ -464,13 +469,7 @@ fn in_bbox(query: &AviationQuery, lat: f64, lon: f64) -> bool {
     }
 }
 
-fn within_range_km(
-    center_lat: f64,
-    center_lon: f64,
-    lat: f64,
-    lon: f64,
-    range_km: i32,
-) -> bool {
+fn within_range_km(center_lat: f64, center_lon: f64, lat: f64, lon: f64, range_km: i32) -> bool {
     if range_km <= 0 || (center_lat == 0.0 && center_lon == 0.0) {
         return true;
     }

@@ -46,9 +46,18 @@ impl BandPlanService {
             String::new(),
             parse_embedded(include_str!("../../bands/bands.json")),
         );
-        plans.insert("r1".to_string(), parse_embedded(include_str!("../../bands/bands-r1.json")));
-        plans.insert("r2".to_string(), parse_embedded(include_str!("../../bands/bands-r2.json")));
-        plans.insert("r3".to_string(), parse_embedded(include_str!("../../bands/bands-r3.json")));
+        plans.insert(
+            "r1".to_string(),
+            parse_embedded(include_str!("../../bands/bands-r1.json")),
+        );
+        plans.insert(
+            "r2".to_string(),
+            parse_embedded(include_str!("../../bands/bands-r2.json")),
+        );
+        plans.insert(
+            "r3".to_string(),
+            parse_embedded(include_str!("../../bands/bands-r3.json")),
+        );
 
         Arc::new(Self {
             plans: RwLock::new(plans),
@@ -102,7 +111,12 @@ impl BandPlanService {
     }
 
     async fn fetch(&self, url: &str) -> anyhow::Result<Vec<BandEntry>> {
-        let resp = self.client.get(url).timeout(std::time::Duration::from_secs(15)).send().await?;
+        let resp = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await?;
         let bytes = resp.bytes().await?;
         if bytes.len() > 1 << 20 {
             anyhow::bail!("bandplan response too large");
@@ -111,10 +125,7 @@ impl BandPlanService {
     }
 
     /// `GET /api/bandplan?region=r1|r2|r3`
-    pub fn handler(
-        self: Arc<Self>,
-        Query(q): Query<BandPlanQuery>,
-    ) -> Json<Value> {
+    pub fn handler(self: Arc<Self>, Query(q): Query<BandPlanQuery>) -> Json<Value> {
         let region = q.region.unwrap_or_default();
         let plans = self.plans.read();
         let entries = plans
@@ -151,7 +162,11 @@ fn parse_bands(bytes: &[u8]) -> anyhow::Result<Vec<BandEntry>> {
         .filter_map(|v| {
             let obj = v.as_object()?;
             Some(BandEntry {
-                name: obj.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                name: obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 lower_bound: obj.get("lower_bound").and_then(|v| v.as_i64()).unwrap_or(0),
                 upper_bound: obj.get("upper_bound").and_then(|v| v.as_i64()).unwrap_or(0),
                 frequencies: obj

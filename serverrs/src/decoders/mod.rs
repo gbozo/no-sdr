@@ -31,7 +31,6 @@ use crate::ws::{pack_decoder_message, WsManager};
 
 mod acars;
 mod acars_channel;
-mod cw;
 #[cfg(feature = "adsb")]
 mod adsb;
 #[cfg(any(
@@ -46,8 +45,13 @@ mod adsb;
 mod afsk;
 #[cfg(feature = "ais")]
 mod ais;
+#[cfg(feature = "time")]
+mod als162;
 #[cfg(feature = "aprs")]
 mod aprs;
+mod cw;
+#[cfg(feature = "time")]
+mod dcf77;
 #[cfg(feature = "meteor")]
 pub(crate) mod fsk441_rx;
 mod ft2;
@@ -63,12 +67,12 @@ mod hell_ref_font;
 mod hell_rx;
 #[cfg(feature = "hfdl")]
 mod hfdl;
+#[cfg(feature = "ism")]
+mod ism;
 #[cfg(feature = "js8")]
 mod js8;
 #[cfg(feature = "js8")]
 mod js8_channel;
-#[cfg(feature = "ism")]
-mod ism;
 #[cfg(feature = "meteor")]
 mod meteor;
 #[cfg(feature = "navtex")]
@@ -79,20 +83,16 @@ mod navtex_sitor;
 mod packet;
 #[cfg(feature = "pi4")]
 mod pi4;
+pub(crate) mod scope;
 #[cfg(feature = "sstv")]
 mod sstv;
 #[cfg(feature = "sstv")]
 mod sstv_rx;
 #[cfg(feature = "sstv")]
 mod sstv_slant;
-pub(crate) mod scope;
 pub mod store;
 #[cfg(feature = "text")]
 mod text;
-#[cfg(feature = "time")]
-mod als162;
-#[cfg(feature = "time")]
-mod dcf77;
 #[cfg(feature = "time")]
 mod timecode;
 #[cfg(feature = "vdl2")]
@@ -168,12 +168,7 @@ pub(crate) struct WindowSpec {
 }
 
 impl WindowSpec {
-    pub(crate) fn to_json(
-        &self,
-        id: &str,
-        mode: &str,
-        suggest_tune_hz: Option<f64>,
-    ) -> Value {
+    pub(crate) fn to_json(&self, id: &str, mode: &str, suggest_tune_hz: Option<f64>) -> Value {
         let handled: Vec<Value> = self
             .handled
             .iter()
@@ -208,14 +203,18 @@ impl WindowSpec {
         if is_acars(mode) {
             // The ACARS channel captures this much around the dial for the
             // AFC; show it so the operator knows fine-tuning is unnecessary.
-            value["captureBandwidthHz"] =
-                json!(acars_channel::ACARS_CAPTURE_BANDWIDTH_HZ as f64);
+            value["captureBandwidthHz"] = json!(acars_channel::ACARS_CAPTURE_BANDWIDTH_HZ as f64);
         }
         value
     }
 }
 
-fn usb_window(dial_hz: f64, bandwidth_hz: f64, expected_audio_hz: f64, period_s: f64) -> WindowSpec {
+fn usb_window(
+    dial_hz: f64,
+    bandwidth_hz: f64,
+    expected_audio_hz: f64,
+    period_s: f64,
+) -> WindowSpec {
     let window = RangeSpec::new(dial_hz, dial_hz + bandwidth_hz);
     WindowSpec {
         dial_hz,
@@ -247,7 +246,11 @@ fn centered_window(
         dial_hz,
         handled: vec![(
             window.clone(),
-            format!("{:.1} kHz {}", bandwidth_hz / 1000.0, kind.to_ascii_uppercase()),
+            format!(
+                "{:.1} kHz {}",
+                bandwidth_hz / 1000.0,
+                kind.to_ascii_uppercase()
+            ),
         )],
         display: window.expanded((bandwidth_hz * 0.35).max(1_000.0)),
         window,
@@ -291,8 +294,14 @@ fn fixed_window(
         plan.clone()
     } else {
         RangeSpec::new(
-            handled.iter().map(|(r, _)| r.start_hz).fold(f64::INFINITY, f64::min),
-            handled.iter().map(|(r, _)| r.end_hz).fold(f64::NEG_INFINITY, f64::max),
+            handled
+                .iter()
+                .map(|(r, _)| r.start_hz)
+                .fold(f64::INFINITY, f64::min),
+            handled
+                .iter()
+                .map(|(r, _)| r.end_hz)
+                .fold(f64::NEG_INFINITY, f64::max),
         )
     };
     WindowSpec {
@@ -420,13 +429,7 @@ pub(crate) fn window_spec(
     if is_cw(mode) {
         // CW tunes to the carrier itself: the decoder measures the envelope of
         // an 800 Hz channel centred on the dial. There is no audio offset.
-        let mut spec = centered_window(
-            dial_hz,
-            cw::CW_IF_BANDWIDTH_HZ as f64,
-            "cw",
-            0.0,
-            period_s,
-        );
+        let mut spec = centered_window(dial_hz, cw::CW_IF_BANDWIDTH_HZ as f64, "cw", 0.0, period_s);
         spec.scope = false;
         return spec;
     }
@@ -565,7 +568,8 @@ fn maidenhead(token: &str) -> Option<String> {
 
 /// Approximate on-air width of one decoded signal, used to size the marker in
 /// the decoder scope. These are display widths, not decoder bandwidths.
-pub(crate) fn signal_bw_hz(mode: &str) -> f64 {    match mode.trim().to_ascii_lowercase().as_str() {
+pub(crate) fn signal_bw_hz(mode: &str) -> f64 {
+    match mode.trim().to_ascii_lowercase().as_str() {
         "ft8" => 50.0,
         "ft4" => 83.0,
         "ft2" => 167.0,
@@ -1285,8 +1289,7 @@ impl MfskChannel {
         resampled.clear();
         self.resampler.process(&audio, &mut resampled);
         if !resampled.is_empty() {
-            let power: f32 = resampled.iter().map(|s| s * s).sum::<f32>()
-                / resampled.len() as f32;
+            let power: f32 = resampled.iter().map(|s| s * s).sum::<f32>() / resampled.len() as f32;
             let level = 10.0 * (power + 1e-12).log10();
             self.level = if self.level <= -119.0 {
                 level
@@ -1927,15 +1930,12 @@ fn append_audio(channel: &mut MfskChannel, audio: &[f32], now: i64) {
             // Decoding happens on the slot worker, never on the dongle read
             // loop. A deep FT8 pass must not stall FFT/audio for every client.
             let samples = slot_audio.len();
-            let send_result = channel
-                .decode_tx
-                .send(DecodeJob {
-                    audio: slot_audio,
-                    slot: channel.last_slot,
-                    period_s: ((channel.slot_len as f64 / AUDIO_RATE as f64).round() as i64).max(1),
-                });
-            if send_result.is_err()
-            {
+            let send_result = channel.decode_tx.send(DecodeJob {
+                audio: slot_audio,
+                slot: channel.last_slot,
+                period_s: ((channel.slot_len as f64 / AUDIO_RATE as f64).round() as i64).max(1),
+            });
+            if send_result.is_err() {
                 warn!(decoder = %channel.cfg.id, "decoder slot worker stopped");
             } else {
                 debug!(
@@ -2049,7 +2049,11 @@ pub(crate) fn persist_result(
                 dongle_id,
                 mode,
                 &text,
-                decode.get("freqKhz").and_then(|v| v.as_f64()).unwrap_or(0.0) * 1000.0,
+                decode
+                    .get("freqKhz")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    * 1000.0,
                 0.0,
                 decode.get("snrDb").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 0.0,
@@ -2064,10 +2068,7 @@ pub(crate) fn persist_result(
     if let Some(devices) = data.get("devices").and_then(|v| v.as_array()) {
         for device in devices {
             let id = device.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-            let last_at = device
-                .get("lastAt")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
+            let last_at = device.get("lastAt").and_then(|v| v.as_i64()).unwrap_or(0);
             let count = device.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
             if !seen.first_seen(decoder_id, format!("ism|{id}|{last_at}|{count}")) {
                 continue;
@@ -2099,10 +2100,7 @@ pub(crate) fn persist_result(
                 dongle_id,
                 mode,
                 &text,
-                device
-                    .get("freqHz")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
+                device.get("freqHz").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 0.0,
                 device.get("snrDb").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 0.0,

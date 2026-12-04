@@ -913,8 +913,8 @@ pub fn validate(cfg: &Config) -> Result<()> {
 
     if cfg.edge.enabled {
         let url = cfg.edge.url.trim();
-        let local_ws = url.starts_with("ws://")
-            && (url.contains("127.0.0.1") || url.contains("localhost"));
+        let local_ws =
+            url.starts_with("ws://") && (url.contains("127.0.0.1") || url.contains("localhost"));
         if !url.starts_with("wss://") && !local_ws {
             bail!("config: edge.url must use wss:// (ws:// is allowed only for localhost)");
         }
@@ -951,8 +951,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
                 cfg.edge.history.mode
             );
         }
-        if !is_power_of_two(cfg.edge.history.bins)
-            || !(256..=8192).contains(&cfg.edge.history.bins)
+        if !is_power_of_two(cfg.edge.history.bins) || !(256..=8192).contains(&cfg.edge.history.bins)
         {
             bail!(
                 "config: edge.history.bins must be a power of two in [256, 8192], got {}",
@@ -1180,19 +1179,22 @@ mod tests {
         assert_eq!(cfg.server.decoder_catalog_refresh_hours, 24);
         assert!(cfg.server.decoder_bookmarks_enabled);
 
-        let cfg = parse("server:\n  decoderCatalogRefreshHours: 0\n  decoderBookmarksEnabled: false\n");
+        let cfg =
+            parse("server:\n  decoderCatalogRefreshHours: 0\n  decoderBookmarksEnabled: false\n");
         assert_eq!(cfg.server.decoder_catalog_refresh_hours, 24);
         assert!(!cfg.server.decoder_bookmarks_enabled);
     }
 
     #[test]
     fn bookmark_regions_and_bandplan_region_parse() {
-        let cfg = parse(
-            "server:\n  bookmarkRegions: [r1, se, global]\n  bandplanRegion: R2\n",
-        );
+        let cfg = parse("server:\n  bookmarkRegions: [r1, se, global]\n  bandplanRegion: R2\n");
         assert_eq!(
             cfg.server.bookmark_regions,
-            Some(vec!["r1".to_string(), "se".to_string(), "global".to_string()])
+            Some(vec![
+                "r1".to_string(),
+                "se".to_string(),
+                "global".to_string()
+            ])
         );
         assert_eq!(cfg.server.bandplan_region, "r2");
 

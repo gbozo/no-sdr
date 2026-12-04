@@ -89,16 +89,13 @@ impl IdentifyService {
 
         // Rule 2: rate limit.
         let rate_error = {
-            let cs = inner
-                .clients
-                .entry(persistent_id.to_string())
-                .or_default();
+            let cs = inner.clients.entry(persistent_id.to_string()).or_default();
             let cutoff = now.checked_sub(RATE_WINDOW).unwrap_or(now);
             cs.issued_at.retain(|t| *t > cutoff);
             if cs.issued_at.len() >= RATE_MAX {
                 let oldest = cs.issued_at[0];
-                let mut retry_in = RATE_WINDOW.as_secs() as i64
-                    - now.duration_since(oldest).as_secs() as i64;
+                let mut retry_in =
+                    RATE_WINDOW.as_secs() as i64 - now.duration_since(oldest).as_secs() as i64;
                 if retry_in < 1 {
                     retry_in = 1;
                 }
@@ -116,10 +113,7 @@ impl IdentifyService {
 
         let token = Uuid::new_v4().to_string();
         {
-            let cs = inner
-                .clients
-                .entry(persistent_id.to_string())
-                .or_default();
+            let cs = inner.clients.entry(persistent_id.to_string()).or_default();
             cs.pending_token = token.clone();
             cs.issued_at.push(now);
         }

@@ -380,13 +380,16 @@ fn filter_summary(mut summary: Value, state: &AppState) -> Value {
             // this decoder's own visible window so the summary agrees with the
             // history endpoint even between maintenance purges.
             let cutoff = now.saturating_sub(days.saturating_mul(86_400_000));
-            let (rows, total) = state.decoder_store.history(&crate::decoders::store::HistoryQuery {
-                decoder_id: Some(decoder_id),
-                since_ms: Some(cutoff),
-                limit: 1,
-                now_ms: now,
-                ..Default::default()
-            });
+            let (rows, total) =
+                state
+                    .decoder_store
+                    .history(&crate::decoders::store::HistoryQuery {
+                        decoder_id: Some(decoder_id),
+                        since_ms: Some(cutoff),
+                        limit: 1,
+                        now_ms: now,
+                        ..Default::default()
+                    });
             if total <= 0 {
                 continue;
             }
@@ -470,15 +473,8 @@ fn filter_summary(mut summary: Value, state: &AppState) -> Value {
     summary
 }
 
-fn entity_visible(
-    entry: &Value,
-    configured: &HashMap<&str, i64>,
-    global: i64,
-    now: i64,
-) -> bool {
-    let decoder_id = entry["payload"]["decoderId"]
-        .as_str()
-        .unwrap_or_default();
+fn entity_visible(entry: &Value, configured: &HashMap<&str, i64>, global: i64, now: i64) -> bool {
+    let decoder_id = entry["payload"]["decoderId"].as_str().unwrap_or_default();
     let days = if decoder_id.starts_with("client-") {
         global
     } else {

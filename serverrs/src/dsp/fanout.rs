@@ -97,7 +97,11 @@ impl FanOut {
 
     /// Removes a reader from the fan-out.
     pub fn remove_reader(&self, reader: &FanOutReader) {
-        self.inner.readers.lock().unwrap().retain(|id| *id != reader.id);
+        self.inner
+            .readers
+            .lock()
+            .unwrap()
+            .retain(|id| *id != reader.id);
     }
 
     pub fn reader_count(&self) -> usize {

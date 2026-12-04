@@ -49,11 +49,7 @@ impl RadeChild {
     fn spawn(input_rate: i32) -> Result<Self> {
         let binary = std::env::current_exe().context("resolve server binary for RADE helper")?;
         let mut command = Command::new(&binary);
-        command.args([
-            "--rade-helper",
-            "--input-rate",
-            &input_rate.to_string(),
-        ]);
+        command.args(["--rade-helper", "--input-rate", &input_rate.to_string()]);
         command.stdin(Stdio::piped());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::null());
@@ -300,11 +296,8 @@ impl RadePipeline {
         }
 
         self.input_pcm.clear();
-        self.input_pcm.extend(
-            audio
-                .iter()
-                .map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16),
-        );
+        self.input_pcm
+            .extend(audio.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16));
 
         if let Err(error) = self.child.write_pcm(&self.input_pcm) {
             tracing::warn!(%error, "FreeDV RADE input failed");

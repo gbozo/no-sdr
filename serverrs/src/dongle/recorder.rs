@@ -58,8 +58,7 @@ impl Recorder {
             bail!("already recording dongle {dongle_id}");
         }
 
-        fs::create_dir_all(&self.output_dir)
-            .with_context(|| "recorder: create output dir")?;
+        fs::create_dir_all(&self.output_dir).with_context(|| "recorder: create output dir")?;
 
         let now = chrono::Utc::now();
         let ts = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -67,8 +66,7 @@ impl Recorder {
         let data_path = self.output_dir.join(format!("{base}.sigmf-data"));
         let meta_path = self.output_dir.join(format!("{base}.sigmf-meta"));
 
-        let file = File::create(&data_path)
-            .with_context(|| "recorder: create data file")?;
+        let file = File::create(&data_path).with_context(|| "recorder: create data file")?;
 
         active.insert(
             dongle_id.to_string(),
@@ -121,8 +119,8 @@ impl Recorder {
                 "core:comment": format!("duration={duration:.1}s bytes={}", rec.bytes_written),
             }],
         });
-        let meta_json = serde_json::to_vec_pretty(&meta)
-            .with_context(|| "recorder: marshal meta")?;
+        let meta_json =
+            serde_json::to_vec_pretty(&meta).with_context(|| "recorder: marshal meta")?;
         fs::write(&rec.meta_path, meta_json).with_context(|| "recorder: write meta")?;
 
         Ok(data_path)

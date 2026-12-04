@@ -208,7 +208,12 @@ mod tests {
         // 5% gain error, 3 degrees of quadrature skew.
         let mut seed = 0x1234_5678_9abc_def1;
         let mut buf = noise(1_000_000, &mut seed);
-        spoil(&mut buf, 1.05, 3.0f32.to_radians(), Complex32::new(0.0, 0.0));
+        spoil(
+            &mut buf,
+            1.05,
+            3.0f32.to_radians(),
+            Complex32::new(0.0, 0.0),
+        );
         let mut corr = IqCorrect::new(2_400_000.0, 10.0, true);
         corr.process(&mut buf);
         let (alpha, gain) = corr.estimate();

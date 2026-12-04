@@ -90,7 +90,11 @@ pub async fn require_auth(
         }
     }
 
-    json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}), None)
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "not authenticated"}),
+        None,
+    )
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -115,7 +119,10 @@ pub async fn login(State(state): State<AppState>, body: Bytes) -> Response {
             )
         }
     };
-    let password = parsed.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let password = parsed
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if !state.auth.validate(password) {
         return json_response(
             StatusCode::UNAUTHORIZED,
@@ -132,9 +139,8 @@ pub async fn login(State(state): State<AppState>, body: Bytes) -> Response {
         .insert(token.clone(), Instant::now() + Duration::from_secs(MAX_AGE));
 
     let mut resp = json_response(StatusCode::OK, json!({"status": "ok"}), None);
-    let cookie = format!(
-        "{COOKIE_NAME}={token}; Path=/; Max-Age={MAX_AGE}; HttpOnly; SameSite=Lax"
-    );
+    let cookie =
+        format!("{COOKIE_NAME}={token}; Path=/; Max-Age={MAX_AGE}; HttpOnly; SameSite=Lax");
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
     resp
@@ -145,9 +151,7 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
         state.auth.sessions.lock().remove(&token);
     }
     let mut resp = json_response(StatusCode::OK, json!({"status": "ok"}), None);
-    let cookie = format!(
-        "{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
-    );
+    let cookie = format!("{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict");
     resp.headers_mut()
         .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
     resp
@@ -177,22 +181,16 @@ pub async fn system_info(State(state): State<AppState>) -> Response {
 }
 
 pub async fn clients(State(state): State<AppState>) -> Response {
-    json_response(
-        StatusCode::OK,
-        Value::Array(system::clients(&state)),
-        None,
-    )
+    json_response(StatusCode::OK, Value::Array(system::clients(&state)), None)
 }
 
 pub async fn local_devices(Query(q): Query<HashMap<String, String>>) -> Response {
     // Enumeration (and the vendor-library/service lookups) is blocking; keep
     // it off the async workers.
     let kind = q.get("type").cloned();
-    let devices = tokio::task::spawn_blocking(move || {
-        crate::dongle::scan_devices(kind.as_deref())
-    })
-    .await
-    .unwrap_or_default();
+    let devices = tokio::task::spawn_blocking(move || crate::dongle::scan_devices(kind.as_deref()))
+        .await
+        .unwrap_or_default();
     json_response(
         StatusCode::OK,
         serde_json::to_value(devices).unwrap_or_else(|_| json!([])),
@@ -288,7 +286,11 @@ pub async fn create_dongle(State(state): State<AppState>, body: Bytes) -> Respon
     state.cfg.write().dongles.push(d.clone());
     let version = bump_version(&state);
     state.mgr.notify_dongle_added(&d);
-    json_response(StatusCode::CREATED, serde_json::to_value(&d).unwrap(), Some(version))
+    json_response(
+        StatusCode::CREATED,
+        serde_json::to_value(&d).unwrap(),
+        Some(version),
+    )
 }
 
 pub async fn update_dongle(
@@ -392,7 +394,11 @@ pub async fn update_dongle(
         // applied to a running source without dropping the USB handle.
         state.mgr.apply_runtime_settings(&new_cfg);
     }
-    json_response(StatusCode::OK, serde_json::to_value(&new_cfg).unwrap(), Some(version))
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(&new_cfg).unwrap(),
+        Some(version),
+    )
 }
 
 pub async fn delete_dongle(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -521,7 +527,11 @@ pub async fn create_profile(
     };
 
     state.mgr.notify_profile_added(&id, &p);
-    json_response(StatusCode::CREATED, serde_json::to_value(&p).unwrap(), Some(version))
+    json_response(
+        StatusCode::CREATED,
+        serde_json::to_value(&p).unwrap(),
+        Some(version),
+    )
 }
 
 pub async fn update_profile(
@@ -830,10 +840,7 @@ pub async fn update_bookmark(
     )
 }
 
-pub async fn delete_bookmark(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
+pub async fn delete_bookmark(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let version = {
         let mut cfg = state.cfg.write();
         let Some(idx) = cfg.bookmarks.iter().position(|b| b.id == id) else {
@@ -849,7 +856,11 @@ pub async fn delete_bookmark(
     json_response(StatusCode::OK, json!({"status": "deleted"}), Some(version))
 }
 
-pub async fn save_config(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn save_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let current = state.cfg_version.get();
     let mut client_version = 0u64;
 
@@ -1074,7 +1085,10 @@ pub async fn update_server_config(State(state): State<AppState>, body: Bytes) ->
         }
         set_bool!("decoderBookmarksEnabled", decoder_bookmarks_enabled);
         set_string!("decoderCatalogUrl", decoder_catalog_url);
-        if let Some(v) = map.get("decoderCatalogRefreshHours").and_then(|v| v.as_i64()) {
+        if let Some(v) = map
+            .get("decoderCatalogRefreshHours")
+            .and_then(|v| v.as_i64())
+        {
             s.decoder_catalog_refresh_hours = (v as i32).max(1);
         }
 
@@ -1120,9 +1134,10 @@ pub async fn update_server_config(State(state): State<AppState>, body: Bytes) ->
 
     if codecs_changed {
         let cfg = state.cfg.read();
-        state
-            .ws
-            .set_allowed_codecs(&cfg.server.allowed_fft_codecs, &cfg.server.allowed_iq_codecs);
+        state.ws.set_allowed_codecs(
+            &cfg.server.allowed_fft_codecs,
+            &cfg.server.allowed_iq_codecs,
+        );
     }
     if real_ip_changed {
         let header = state.cfg.read().server.real_ip_header.clone();
@@ -1548,11 +1563,7 @@ pub async fn record_start(State(state): State<AppState>, Path(id): Path<String>)
             json!({"status": "recording", "dongleId": id}),
             None,
         ),
-        Err(e) => json_response(
-            StatusCode::CONFLICT,
-            json!({"error": e.to_string()}),
-            None,
-        ),
+        Err(e) => json_response(StatusCode::CONFLICT, json!({"error": e.to_string()}), None),
     }
 }
 
@@ -1563,11 +1574,7 @@ pub async fn record_stop(State(state): State<AppState>, Path(id): Path<String>) 
             json!({"status": "stopped", "file": path}),
             None,
         ),
-        Err(e) => json_response(
-            StatusCode::CONFLICT,
-            json!({"error": e.to_string()}),
-            None,
-        ),
+        Err(e) => json_response(StatusCode::CONFLICT, json!({"error": e.to_string()}), None),
     }
 }
 
@@ -1656,8 +1663,7 @@ fn open_time_settings_changed(
         // their rate change is already covered by `sample_rate`.
         _ => &[],
     };
-    keys.iter()
-        .any(|key| old.get(*key) != new.get(*key))
+    keys.iter().any(|key| old.get(*key) != new.get(*key))
 }
 
 /// Hardware settings that can be pushed to a running source through the

@@ -219,7 +219,10 @@ fn enrich_aircraft(state: &AppState, rows: &mut [Value]) {
         let Some(payload) = row.get_mut("payload").and_then(Value::as_object_mut) else {
             continue;
         };
-        let icao = payload.get("icao").and_then(Value::as_u64).map(|v| v as u32);
+        let icao = payload
+            .get("icao")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
         let callsign = payload
             .get("callsign")
             .and_then(Value::as_str)
@@ -231,7 +234,10 @@ fn enrich_aircraft(state: &AppState, rows: &mut [Value]) {
             if let Some(meta) = db.aircraft(icao) {
                 if !meta.registration.is_empty() {
                     registration = meta.registration.to_ascii_uppercase();
-                    payload.insert("registration".to_string(), json!(meta.registration.as_ref()));
+                    payload.insert(
+                        "registration".to_string(),
+                        json!(meta.registration.as_ref()),
+                    );
                 }
                 if !meta.type_code.is_empty() {
                     payload.insert("typeCode".to_string(), json!(meta.type_code.as_ref()));
@@ -266,12 +272,15 @@ fn enrich_aircraft(state: &AppState, rows: &mut [Value]) {
         }
         .or_else(|| acars.get(&callsign.to_ascii_uppercase()).cloned())
         .or_else(|| {
-            acars.values().find(|entry| {
-                entry
-                    .get("flight")
-                    .and_then(Value::as_str)
-                    .is_some_and(|flight| flight.eq_ignore_ascii_case(&callsign))
-            }).cloned()
+            acars
+                .values()
+                .find(|entry| {
+                    entry
+                        .get("flight")
+                        .and_then(Value::as_str)
+                        .is_some_and(|flight| flight.eq_ignore_ascii_case(&callsign))
+                })
+                .cloned()
         });
         if let Some(entry) = matched {
             if let Some(flight) = entry.get("flight").and_then(Value::as_str) {
@@ -460,10 +469,7 @@ mod tests {
             "older than the checkpoint lookback"
         );
         assert_eq!(resume_cursor(Some(now), now), Some(now));
-        assert_eq!(
-            resume_cursor(Some(now - 1_000), now),
-            Some(now - 1_000)
-        );
+        assert_eq!(resume_cursor(Some(now - 1_000), now), Some(now - 1_000));
     }
 
     #[test]

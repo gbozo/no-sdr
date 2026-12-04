@@ -104,8 +104,7 @@ impl RtlSdrSource {
             .or_else(|| settings.get("transfer_kib"))
             .and_then(|v| v.as_u64())
         {
-            cfg.transfer_kib =
-                v.clamp(MIN_TRANSFER_KIB as u64, MAX_TRANSFER_KIB as u64) as u16;
+            cfg.transfer_kib = v.clamp(MIN_TRANSFER_KIB as u64, MAX_TRANSFER_KIB as u64) as u16;
         }
         let serial = serial.trim();
         if !serial.is_empty() {
@@ -479,7 +478,11 @@ fn apply_command(
                 // logs the hardware step; keep this one at debug to avoid two
                 // identical info lines per switch.
                 let eff = dev.set_gain_db(*gain_db)?;
-                debug!(requested_db = *gain_db, effective_db = eff, "tuner gain re-asserted with mode");
+                debug!(
+                    requested_db = *gain_db,
+                    effective_db = eff,
+                    "tuner gain re-asserted with mode"
+                );
             }
         }
         // Tenths of a dB, as carried by rtl_tcp.
