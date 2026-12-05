@@ -85,7 +85,38 @@ interface GridStation {
   snrDb: number;
   lastSeenMs: number;
   count: number;
-  noGrid?: boolean;
+}
+
+interface GridDecoderRow {
+  mode: string;
+  label: string;
+  count: number;
+  enabled: boolean;
+  colour: string;
+}
+
+const GRID_MODE_COLOURS: Record<string, string> = {
+  ft8: '#62f5ff',
+  ft4: '#ff77e0',
+  ft2: '#c18bff',
+  fst4: '#d7ff6b',
+  q65: '#ff9ecb',
+  jt65: '#8db4ff',
+  jt9: '#f0f8ff',
+  wspr: '#8dffae',
+  js8: '#ffbf6b',
+  psk31: '#53d6a8',
+  rtty: '#b6ffdc',
+  cw: '#9fe8ff',
+};
+const GRID_MODE_FALLBACK = ['#ffd24a', '#7df9ff', '#ff7be6', '#a9ff68', '#ffac5e', '#b49cff', '#8dffae', '#ff9ecb'];
+
+function gridModeColour(mode: string): string {
+  const key = mode.trim().toLowerCase();
+  if (GRID_MODE_COLOURS[key]) return GRID_MODE_COLOURS[key];
+  let hash = 0;
+  for (const char of key) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return GRID_MODE_FALLBACK[hash % GRID_MODE_FALLBACK.length];
 }
 
 interface MetricSample {
@@ -102,6 +133,7 @@ type LayerId =
   | 'airports'
   | 'navaids'
   | 'grid'
+  | 'daynight'
   | 'seamarks'
   | 'weather';
 type LayerState = Record<LayerId, boolean>;
@@ -163,12 +195,66 @@ const DEFAULT_LAYERS: LayerState = {
   airports: false,
   navaids: false,
   grid: false,
+  daynight: false,
   seamarks: false,
   weather: false,
 };
 
 const ENTITY_STALE_MS = 60_000;
 const ENTITY_ACTIVE_MS = 5 * 60_000;
+const DAY_NIGHT_REFRESH_MS = 60_000;
+const SUN_DEG = Math.PI / 180;
+
+function subsolar(date: Date): [number, number] {
+  const days = date.getTime() / 86400000 + 2440587.5 - 2451545.0;
+  const g = (357.529 + 0.98560028 * days) * SUN_DEG;
+  const q = 280.459 + 0.98564736 * days;
+  const l = (q + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * SUN_DEG;
+  const e = (23.439 - 0.00000036 * days) * SUN_DEG;
+  const ra = Math.atan2(Math.cos(e) * Math.sin(l), Math.cos(l)) / SUN_DEG;
+  const dec = Math.asin(Math.sin(e) * Math.sin(l)) / SUN_DEG;
+  const gmst = (18.697374558 + 24.06570982441908 * days) % 24;
+  const lon = ((ra - gmst * 15 + 540) % 360) - 180;
+  return [dec, lon];
+}
+
+function solarZenith(lat: number, lon: number, sun: [number, number]): number {
+  const c = Math.sin(lat * SUN_DEG) * Math.sin(sun[0] * SUN_DEG)
+    + Math.cos(lat * SUN_DEG) * Math.cos(sun[0] * SUN_DEG)
+    * Math.cos((lon - sun[1]) * SUN_DEG);
+  return Math.acos(Math.max(-1, Math.min(1, c))) / SUN_DEG;
+}
+
+/** Everything where the sun is below the given zenith angle, as [lat, lon]. */
+function darkPolygon(sun: [number, number], zenith: number): [number, number][] {
+  const c = Math.cos(zenith * SUN_DEG);
+  const pole = sun[0] >= 0 ? -90 : 90;
+  const points: [number, number][] = [];
+  for (let lon = -180; lon <= 180; lon += 2) {
+    const h = (lon - sun[1]) * SUN_DEG;
+    const a = Math.sin(sun[0] * SUN_DEG);
+    const b = Math.cos(sun[0] * SUN_DEG) * Math.cos(h);
+    const radius = Math.hypot(a, b);
+    const phi = Math.atan2(b, a);
+    let lat: number;
+    if (Math.abs(c / radius) >= 1) {
+      lat = solarZenith(-pole * 0.999, lon, sun) > zenith ? -pole : pole;
+    } else {
+      const angle = Math.asin(c / radius);
+      const candidates = [angle - phi, Math.PI - angle - phi]
+        .map((value) => {
+          let normalized = value;
+          while (normalized > Math.PI) normalized -= 2 * Math.PI;
+          while (normalized < -Math.PI) normalized += 2 * Math.PI;
+          return normalized;
+        })
+        .filter((value) => Math.abs(value) <= Math.PI / 2 + 1e-9);
+      lat = (candidates[0] ?? 0) / SUN_DEG;
+    }
+    points.push([lat, lon]);
+  }
+  return [[pole, -180], ...points, [pole, 180]];
+}
 
 function escapeHtml(value: unknown): string {
   return String(value ?? '')
@@ -490,14 +576,13 @@ function gridPopup(station: GridStation): string {
     <div class="map-popup-title">${escapeHtml(station.callsign || station.grid)} <span class="map-popup-badge">${escapeHtml(station.mode.toUpperCase())}</span></div>
     <div class="map-popup-sub">${escapeHtml(station.text)}</div>
     ${popupRows([
-      ['GRID', station.noGrid ? 'no grid' : station.grid],
+      ['GRID', station.grid],
       ['COORDS', `${station.lat.toFixed(3)}, ${station.lon.toFixed(3)}`],
       ['FREQ', station.frequencyHz > 0 ? `${(station.frequencyHz / 1e6).toFixed(6)} MHz` : '—'],
       ['SNR', Number.isFinite(station.snrDb) ? `${Math.round(station.snrDb)} dB` : '—'],
       ['HEARD', `${station.count} decode${station.count === 1 ? '' : 's'}`],
       ['LAST', timeAgo(station.lastSeenMs)],
     ])}
-    ${station.noGrid ? '<p class="map-popup-text">No grid in decode; plotted near the receiver location.</p>' : ''}
   </div>`;
 }
 
@@ -886,9 +971,10 @@ function simplifyTrail(
 }
 
 function gridIcon(station: GridStation): L.DivIcon {
+  const colour = gridModeColour(station.mode);
   return L.divIcon({
     className: 'map-grid-marker',
-    html: `<div class="map-grid-glyph"><span class="map-grid-label">${escapeHtml(station.callsign || station.grid || 'NO GRID')}</span><span class="map-grid-mode">${escapeHtml(station.mode.toUpperCase())}</span></div>`,
+    html: `<div class="map-grid-glyph" style="--grid-text:${colour}"><span class="map-grid-label">${escapeHtml(station.callsign || station.grid || 'NO GRID')}</span><span class="map-grid-mode">${escapeHtml(station.mode.toUpperCase())}</span></div>`,
     iconSize: [64, 30],
     iconAnchor: [32, 15],
   });
@@ -990,8 +1076,12 @@ const MapPage: Component = () => {
   const [positions, setPositions] = createSignal<Map<number, DecoderHistoryMessage>>(new Map());
   const [lastAt, setLastAt] = createSignal<number | null>(null);
   const [ageTick, setAgeTick] = createSignal(0);
+  const [mobile, setMobile] = createSignal(
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches,
+  );
   const [layerState, setLayerState] = createSignal<LayerState>(readLayers());
-  const [layersCollapsed, setLayersCollapsed] = createSignal(false);
+  const [gridDecoderState, setGridDecoderState] = createSignal<Record<string, boolean>>(readGridDecoders());
+  const [layersCollapsed, setLayersCollapsed] = createSignal(mobile());
   const [styleId, setStyleId] = createSignal<StyleId>(readStyle());
   const [airportRows, setAirportRows] = createSignal<MapAirport[]>([]);
   const [navaidRows, setNavaidRows] = createSignal<MapNavaid[]>([]);
@@ -1000,6 +1090,7 @@ const MapPage: Component = () => {
   let reconnectTimer: number | null = null;
   let ageTimer: number | null = null;
   let motionTimer: number | null = null;
+  let dayNightTimer: number | null = null;
   let aviationTimer: number | null = null;
   let airportRetryTimer: number | null = null;
   let navaidRetryTimer: number | null = null;
@@ -1014,6 +1105,7 @@ const MapPage: Component = () => {
   let airportGroup: L.LayerGroup | undefined;
   let navaidGroup: L.LayerGroup | undefined;
   let gridGroup: L.LayerGroup | undefined;
+  let dayNightGroup: L.LayerGroup | undefined;
   let stationGroup: L.LayerGroup | undefined;
   let stationMarker: L.Marker | undefined;
 
@@ -1047,47 +1139,66 @@ const MapPage: Component = () => {
     const raw = localStorage.getItem('sdr.map.style');
     return raw && raw in MAP_STYLES ? (raw as StyleId) : 'dark';
   }
+  function readGridDecoders(): Record<string, boolean> {
+    try {
+      const raw = localStorage.getItem('sdr.map.gridDecoders');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, boolean>;
+        }
+      }
+    } catch {}
+    return {};
+  }
   function saveLayers(value: LayerState) {
     localStorage.setItem('sdr.map.layers', JSON.stringify(value));
   }
   function saveStyle(value: StyleId) {
     localStorage.setItem('sdr.map.style', value);
   }
+  function setGridDecoder(mode: string, enabled: boolean) {
+    const next = { ...gridDecoderState(), [mode]: enabled };
+    setGridDecoderState(next);
+    localStorage.setItem('sdr.map.gridDecoders', JSON.stringify(next));
+  }
+  const isGridDecoderEnabled = (mode: string): boolean => gridDecoderState()[mode] !== false;
 
-  const gridStations = createMemo<GridStation[]>(() => {
-    const aggregated = new Map<string, GridStation>();
-    const receiver = station();
-    const receiverLat = asNumber(receiver?.lat);
-    const receiverLon = asNumber(receiver?.lon);
+  const gridDecoderRows = createMemo<GridDecoderRow[]>(() => {
+    const counts = new Map<string, number>();
     for (const message of decodes().values()) {
       const payload = (message.payload ?? {}) as Record<string, unknown>;
       const storedGrid = asString(payload.grid);
       const grid = (storedGrid || extractGridFromText(message.mode, message.text)).toUpperCase();
+      if (!grid || !gridCenter(grid)) continue;
+      counts.set(message.mode, (counts.get(message.mode) ?? 0) + 1);
+    }
+    const labels = new Map(
+      (station()?.decoders ?? []).map((decoder) => [decoder.mode.toLowerCase(), decoder.label || decoder.mode]),
+    );
+    return [...counts.entries()]
+      .map(([mode, count]) => ({
+        mode,
+        label: labels.get(mode.toLowerCase()) || mode.toUpperCase(),
+        count,
+        enabled: isGridDecoderEnabled(mode),
+        colour: gridModeColour(mode),
+      }))
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  });
+
+  const gridStations = createMemo<GridStation[]>(() => {
+    const aggregated = new Map<string, GridStation>();
+    for (const message of decodes().values()) {
+      if (!isGridDecoderEnabled(message.mode)) continue;
+      const payload = (message.payload ?? {}) as Record<string, unknown>;
+      const storedGrid = asString(payload.grid);
+      const grid = (storedGrid || extractGridFromText(message.mode, message.text)).toUpperCase();
       const center = grid ? gridCenter(grid) : null;
+      if (!center) continue;
       const callsign =
         asString(payload.callsign).trim() || callsignFromText(message.mode, message.text);
-      let key: string;
-      let lat: number;
-      let lon: number;
-      let noGrid = false;
-      if (center) {
-        key = `${message.mode}|${grid}|${callsign || message.text}`;
-        lat = center.lat;
-        lon = center.lon;
-      } else {
-        if (
-          receiverLat === null ||
-          receiverLon === null ||
-          (receiverLat === 0 && receiverLon === 0)
-        ) {
-          continue;
-        }
-        key = `${message.mode}|nogrid|${callsign || message.text}`;
-        const hash = [...key].reduce((value, char) => (value * 31 + char.charCodeAt(0)) | 0, 0);
-        lat = receiverLat + (((Math.abs(hash) % 9) - 4) * 0.012);
-        lon = receiverLon + ((((Math.abs(hash) >> 4) % 9) - 4) * 0.016);
-        noGrid = true;
-      }
+      const key = `${message.mode}|${grid}|${callsign || message.text}`;
       const previous = aggregated.get(key);
       if (previous) {
         previous.count += 1;
@@ -1103,14 +1214,13 @@ const MapPage: Component = () => {
         callsign,
         mode: message.mode,
         grid,
-        lat,
-        lon,
+        lat: center.lat,
+        lon: center.lon,
         text: message.text,
         frequencyHz: message.frequencyHz,
         snrDb: message.snrDb,
         lastSeenMs: message.receivedMs,
         count: 1,
-        noGrid,
       });
     }
     return [...aggregated.values()];
@@ -1744,6 +1854,37 @@ const MapPage: Component = () => {
     move(vesselRows, vesselMarkers, vesselLeaders, vesselShadows);
   }
 
+  function refreshDayNight() {
+    if (!map || !dayNightGroup) return;
+    dayNightGroup.clearLayers();
+    if (!layerState().daynight) return;
+    const sun = subsolar(new Date());
+    const night = darkPolygon(sun, 90);
+    const twilight = darkPolygon(sun, 96);
+    dayNightGroup.addLayer(L.polygon(twilight, {
+      pane: 'dayNightPane',
+      stroke: false,
+      fillColor: '#071526',
+      fillOpacity: 0.2,
+      interactive: false,
+    }));
+    dayNightGroup.addLayer(L.polygon(night, {
+      pane: 'dayNightPane',
+      stroke: false,
+      fillColor: '#01040b',
+      fillOpacity: 0.38,
+      interactive: false,
+    }));
+    dayNightGroup.addLayer(L.polyline(night.slice(1, -1), {
+      pane: 'dayNightPane',
+      color: '#ffb700',
+      opacity: 0.58,
+      weight: 1,
+      dashArray: '4 4',
+      interactive: false,
+    }));
+  }
+
   function applyLayerVisibility() {
     if (!map) return;
     const state = layerState();
@@ -1762,10 +1903,12 @@ const MapPage: Component = () => {
     toggle(airportGroup, state.airports);
     toggle(navaidGroup, state.navaids);
     toggle(gridGroup, state.grid);
+    toggle(dayNightGroup, state.daynight);
     toggle(stationGroup, true);
     syncSeamarkLayer();
     syncWeatherLayer();
     if (state.grid) refreshGrid();
+    if (state.daynight) refreshDayNight();
   }
 
   function mergeEntities(
@@ -1870,6 +2013,15 @@ const MapPage: Component = () => {
   }
 
   onMount(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const onMedia = () => {
+      const next = media.matches;
+      setMobile(next);
+      if (next) setLayersCollapsed(true);
+    };
+    media.addEventListener('change', onMedia);
+    onCleanup(() => media.removeEventListener('change', onMedia));
+
     if (!container) return;
     map = L.map(container, {
       center: [30, 0],
@@ -1879,6 +2031,10 @@ const MapPage: Component = () => {
       attributionControl: true,
       preferCanvas: true,
     });
+    // Day/night shading sits just above the base map, below nautical marks.
+    map.createPane('dayNightPane');
+    const dayNightPane = map.getPane('dayNightPane');
+    if (dayNightPane) dayNightPane.style.zIndex = '240';
     // Nautical marks sit above the base map but below weather and grid labels.
     map.createPane('seamarkPane');
     const seamarkPane = map.getPane('seamarkPane');
@@ -1901,6 +2057,7 @@ const MapPage: Component = () => {
     airportGroup = L.layerGroup();
     navaidGroup = L.layerGroup();
     gridGroup = L.layerGroup();
+    dayNightGroup = L.layerGroup();
     stationGroup = L.layerGroup().addTo(map);
 
     applyBaseStyle();
@@ -1918,6 +2075,9 @@ const MapPage: Component = () => {
     resizeObserver.observe(container);
     ageTimer = window.setInterval(() => setAgeTick((tick) => tick + 1), 5000);
     motionTimer = window.setInterval(movePredictedEntities, 250);
+    dayNightTimer = window.setInterval(() => {
+      if (layerState().daynight) refreshDayNight();
+    }, DAY_NIGHT_REFRESH_MS);
     connect();
   });
 
@@ -1926,6 +2086,7 @@ const MapPage: Component = () => {
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     if (ageTimer !== null) window.clearInterval(ageTimer);
     if (motionTimer !== null) window.clearInterval(motionTimer);
+    if (dayNightTimer !== null) window.clearInterval(dayNightTimer);
     if (aviationTimer !== null) window.clearTimeout(aviationTimer);
     if (airportRetryTimer !== null) window.clearTimeout(airportRetryTimer);
     if (navaidRetryTimer !== null) window.clearTimeout(navaidRetryTimer);
@@ -2015,27 +2176,29 @@ const MapPage: Component = () => {
 
       {/* Top brand bar */}
       <header class="absolute top-0 left-0 right-0 z-[1000] pointer-events-none">
-        <div class="flex items-start justify-between gap-3 p-3">
-          <div class="pointer-events-auto flex items-center gap-3 px-3 py-2 rounded-md border border-cyan/25 bg-sdr-surface/90 backdrop-blur-md shadow-2xl">
+        <div class="flex items-start justify-between gap-2 p-2 sm:gap-3 sm:p-3">
+          <div class="pointer-events-auto flex min-w-0 items-center gap-2 px-2 py-1.5 rounded-md border border-cyan/25 bg-sdr-surface/90 backdrop-blur-md shadow-2xl sm:gap-3 sm:px-3 sm:py-2">
             <button
-              class="mil-btn text-[10px] px-2 py-1"
+              class="mil-btn shrink-0 px-1.5 py-1 text-[10px] sm:px-2"
               onClick={() => navigate('/')}
               title="Back to the SDR"
+              aria-label="Back to the SDR"
             >
-              ← SDR
+              <span class="hidden sm:inline">← SDR</span>
+              <span class="sm:hidden">←</span>
             </button>
-            <div>
-              <div class="text-[13px] font-mono font-bold uppercase tracking-[0.18em] text-cyan">
+            <div class="min-w-0">
+              <div class="truncate text-[11px] font-mono font-bold uppercase tracking-[0.14em] text-cyan sm:text-[13px] sm:tracking-[0.18em]">
                 {station()?.callsign || 'NO-SDR'} <span class="text-text-primary">MAP</span>
               </div>
-              <div class="text-[9px] font-mono text-text-dim uppercase tracking-wider">
+              <div class="max-w-[52vw] truncate text-[8px] font-mono text-text-dim uppercase tracking-wider sm:max-w-none sm:text-[9px]">
                 {station()?.location || 'Receiver operations map'}
                 {station()?.grid ? ` · ${station()!.grid}` : ''}
               </div>
             </div>
           </div>
 
-          <div class="pointer-events-auto flex items-center gap-2 px-3 py-2 rounded-md border border-border/40 bg-sdr-surface/90 backdrop-blur-md shadow-2xl">
+          <div class="pointer-events-auto flex shrink-0 items-center gap-1.5 px-2 py-1.5 rounded-md border border-border/40 bg-sdr-surface/90 backdrop-blur-md shadow-2xl sm:gap-2 sm:px-3 sm:py-2">
             <span
               class={`h-2 w-2 rounded-full ${
                 connection() === 'live'
@@ -2045,10 +2208,10 @@ const MapPage: Component = () => {
                     : 'bg-red'
               }`}
             />
-            <span class="text-[9px] font-mono uppercase tracking-wider text-text-dim">
+            <span class="text-[8px] font-mono uppercase tracking-wider text-text-dim sm:text-[9px]">
               {connection() === 'live' ? 'Live' : connection() === 'connecting' ? 'Connecting' : 'Offline'}
             </span>
-            <span class="text-[9px] font-mono text-text-dim/60">
+            <span class="hidden text-[9px] font-mono text-text-dim/60 sm:inline">
               {lastAt() ? new Date(lastAt()!).toLocaleTimeString() : '—'}
             </span>
           </div>
@@ -2057,10 +2220,16 @@ const MapPage: Component = () => {
 
       {/* Layers / style panel */}
       <aside
-        class={`absolute top-20 right-3 z-[1000] rounded-md border border-border/40 bg-sdr-surface/92 backdrop-blur-md shadow-2xl ${
-          layersCollapsed()
-            ? ''
-            : 'w-[min(19rem,calc(100vw-1.5rem))] max-h-[calc(100vh-6.5rem)] overflow-auto'
+        class={`absolute z-[1000] overscroll-contain rounded-md border border-border/40 bg-sdr-surface/92 backdrop-blur-md shadow-2xl ${
+          mobile()
+            ? layersCollapsed()
+              ? 'right-2 top-16'
+              : 'left-2 right-2 bottom-2 max-h-[68dvh] overflow-auto'
+            : `top-20 right-3 ${
+              layersCollapsed()
+                ? ''
+                : 'w-[min(19rem,calc(100vw-1.5rem))] max-h-[calc(100vh-6.5rem)] overflow-auto'
+            }`
         }`}
       >
         <Show
@@ -2137,12 +2306,35 @@ const MapPage: Component = () => {
             <MapLayerRow
               id="decodes"
               label="Grid decodes"
-              hint="FT8 / FT4 / WSPR and other grid-bearing modes"
+              hint="Only decodes carrying a valid Maidenhead grid are plotted"
               count={layerCounts().decodes}
               colour="#ffd24a"
               checked={layerState().decodes}
               onChange={(v) => setLayer('decodes', v)}
             />
+            <Show when={gridDecoderRows().length > 0}>
+              <div class="ml-3 mr-1 border-l border-border/40 pl-2 space-y-1">
+                <div class="flex items-center justify-between text-[8px] font-mono uppercase tracking-wider text-text-dim/70">
+                  <span>Per grid decoder</span>
+                  <span>{gridDecoderRows().filter((row) => row.enabled).length}/{gridDecoderRows().length}</span>
+                </div>
+                <For each={gridDecoderRows()}>
+                  {(row) => (
+                    <label class="flex items-center gap-2 rounded-sm px-1.5 py-2 hover:bg-sdr-base/70 cursor-pointer sm:py-1">
+                      <input
+                        type="checkbox"
+                        class="accent-amber h-4 w-4 shrink-0"
+                        checked={row.enabled}
+                        onChange={(e) => setGridDecoder(row.mode, e.currentTarget.checked)}
+                      />
+                      <span class="h-1.5 w-1.5 rounded-full shrink-0" style={{ background: row.colour }} />
+                      <span class="flex-1 min-w-0 truncate text-[9px] font-mono text-text-secondary">{row.label}</span>
+                      <span class="text-[8px] font-mono text-text-dim tabular-nums">{row.count}</span>
+                    </label>
+                  )}
+                </For>
+              </div>
+            </Show>
             <MapLayerRow
               id="positions"
               label="Position reports"
@@ -2182,6 +2374,14 @@ const MapPage: Component = () => {
               onChange={(v) => setLayer('grid', v)}
             />
             <MapLayerRow
+              id="daynight"
+              label="Day / night"
+              hint="Night hemisphere, solar terminator and greyline"
+              colour="#ffb700"
+              checked={layerState().daynight}
+              onChange={(v) => setLayer('daynight', v)}
+            />
+            <MapLayerRow
               id="seamarks"
               label="OpenSeaMap"
               hint="Seamarks, buoys, lights, and nautical symbols"
@@ -2211,25 +2411,60 @@ const MapPage: Component = () => {
 
         <div class="p-3 space-y-2">
           <div class="text-[9px] font-mono uppercase tracking-[0.16em] text-cyan">Map style</div>
-          <select
-            class="admin-input w-full text-[11px]"
-            value={styleId()}
-            onChange={(e) => {
-              const next = e.currentTarget.value as StyleId;
-              setStyleId(next);
-              saveStyle(next);
-            }}
-          >
+          <div class="grid grid-cols-2 gap-1">
             <For each={Object.entries(MAP_STYLES)}>
-              {([id, style]) => <option value={id}>{style.label}</option>}
+              {([id, style]) => {
+                const selected = () => styleId() === id;
+                return (
+                  <button
+                    type="button"
+                    class={`flex min-h-9 min-w-0 items-center gap-1.5 rounded-sm border px-1.5 py-1 text-left transition-colors ${
+                      selected()
+                        ? 'border-cyan/70 bg-cyan/10 text-cyan'
+                        : 'border-border/40 bg-sdr-base/40 text-text-secondary hover:border-cyan/40 hover:text-text-primary'
+                    }`}
+                    onClick={() => {
+                      const next = id as StyleId;
+                      setStyleId(next);
+                      saveStyle(next);
+                    }}
+                    title={style.label}
+                    aria-pressed={selected()}
+                  >
+                    <MapStyleIcon id={id as StyleId} />
+                    <span class="min-w-0 truncate text-[9px] font-mono">{style.label}</span>
+                  </button>
+                );
+              }}
             </For>
-          </select>
+          </div>
           <div class="grid grid-cols-2 gap-1 pt-1">
-            <button class="mil-btn text-[9px] px-2 py-1" onClick={centerStation} disabled={!station()}>
-              Center station
+            <button
+              type="button"
+              class="mil-btn flex h-10 items-center justify-center px-2 py-1 sm:h-8"
+              onClick={centerStation}
+              disabled={!station()}
+              title="Center on station"
+              aria-label="Center on station"
+            >
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="5.2" />
+                <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+                <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" />
+                <path d="m5.2 5.2 2.6 2.6M16.2 16.2l2.6 2.6M18.8 5.2l-2.6 2.6M7.8 16.2l-2.6 2.6" opacity="0.6" />
+              </svg>
             </button>
-            <button class="mil-btn text-[9px] px-2 py-1" onClick={fitAll}>
-              Fit all
+            <button
+              type="button"
+              class="mil-btn flex h-10 items-center justify-center px-2 py-1 sm:h-8"
+              onClick={fitAll}
+              title="Fit all map markers"
+              aria-label="Fit all map markers"
+            >
+              <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3.5 8V3.5H8M16 3.5h4.5V8M20.5 16v4.5H16M8 20.5H3.5V16" />
+                <path d="M8.5 8.5h7v7h-7z" opacity="0.55" />
+              </svg>
             </button>
           </div>
         </div>
@@ -2237,7 +2472,7 @@ const MapPage: Component = () => {
       </aside>
 
       {/* Legend / status */}
-      <div class="absolute left-3 bottom-3 z-[1000] pointer-events-none">
+      <div class="absolute left-3 bottom-3 z-[1000] pointer-events-none hidden md:block">
         <div class="rounded-md border border-border/40 bg-sdr-surface/90 backdrop-blur-md shadow-2xl px-3 py-2">
           <div class="text-[9px] font-mono uppercase tracking-[0.16em] text-text-dim">
             {station()?.callsign || 'NO-SDR'} · {station()?.grid || 'no grid'}
@@ -2248,6 +2483,7 @@ const MapPage: Component = () => {
             <span class="text-amber">◈ {layerCounts().decodes}</span>
             <span class="text-purple">◎ {layerCounts().positions}</span>
             <span class="text-purple">▦ {layerState().grid ? 'on' : 'off'}</span>
+            <span class="text-amber">☀ {layerState().daynight ? 'on' : 'off'}</span>
             <span class="text-cyan/70">⚓ {layerState().seamarks ? 'on' : 'off'}</span>
           </div>
         </div>
@@ -2255,6 +2491,66 @@ const MapPage: Component = () => {
 
     </div>
   );
+};
+
+const MapStyleIcon: Component<{ id: StyleId }> = (props) => {
+  switch (props.id) {
+    case 'osm':
+      return (
+        <svg class="h-5 w-7 shrink-0 rounded-[2px]" viewBox="0 0 32 22" aria-hidden="true">
+          <rect width="32" height="22" fill="#e8e3d8" />
+          <path d="M0 15c6-4 11-3 16 0s10 2 16-1v8H0z" fill="#cfe2c2" />
+          <path d="M3 0v22M18 0v22M0 8h32" stroke="#ffffff" stroke-width="2" />
+          <path d="M0 18c7-3 13-2 20 1s8 1 12 0" stroke="#d8b06a" stroke-width="1.5" fill="none" />
+          <path d="M8 0c2 5 7 7 12 6" stroke="#d96858" stroke-width="1" fill="none" />
+        </svg>
+      );
+    case 'light':
+      return (
+        <svg class="h-5 w-7 shrink-0 rounded-[2px]" viewBox="0 0 32 22" aria-hidden="true">
+          <rect width="32" height="22" fill="#f4f4ef" />
+          <path d="M0 14c7-3 12-2 18 1s9 1 14-1v8H0z" fill="#c8e2f0" />
+          <path d="M4 0v22M21 0v22M0 6h32M0 16h32" stroke="#ffffff" stroke-width="2" />
+          <path d="M0 11h32" stroke="#efb35a" stroke-width="1.5" />
+        </svg>
+      );
+    case 'satellite':
+      return (
+        <svg class="h-5 w-7 shrink-0 rounded-[2px]" viewBox="0 0 32 22" aria-hidden="true">
+          <defs>
+            <linearGradient id="map-style-sat" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#173f37" />
+              <stop offset="0.55" stop-color="#27523a" />
+              <stop offset="1" stop-color="#0c2630" />
+            </linearGradient>
+          </defs>
+          <rect width="32" height="22" fill="#0c2630" />
+          <path d="M0 2h22l8 6-8 5H9L0 8z" fill="url(#map-style-sat)" />
+          <path d="M0 17h10l5 5H0z" fill="#3d5b35" opacity="0.8" />
+          <path d="M0 20c8-4 17-3 32 1" stroke="#0a1820" stroke-width="1.2" fill="none" />
+        </svg>
+      );
+    case 'terrain':
+      return (
+        <svg class="h-5 w-7 shrink-0 rounded-[2px]" viewBox="0 0 32 22" aria-hidden="true">
+          <rect width="32" height="22" fill="#e3edd6" />
+          <path d="M0 15c5-7 10-5 15 0s10 2 17-3v10H0z" fill="#c4d8ae" />
+          <path d="M0 9c4 2 9 2 14-1s12-1 18 3M0 17c7-2 12 0 18 2" stroke="#9bb58a" stroke-width="1" fill="none" />
+          <path d="M6 22 15 4l8 18" stroke="#b49c6b" stroke-width="1.2" fill="none" />
+          <path d="M12 22 19 9l8 13" stroke="#88a475" stroke-width="0.8" fill="none" />
+        </svg>
+      );
+    case 'dark':
+    default:
+      return (
+        <svg class="h-5 w-7 shrink-0 rounded-[2px]" viewBox="0 0 32 22" aria-hidden="true">
+          <rect width="32" height="22" fill="#07101d" />
+          <path d="M0 16c6-3 12-2 18 1s9 1 14-1v8H0z" fill="#0d2030" />
+          <path d="M3 0v22M18 0v22M0 8h32M0 17h32" stroke="#19384b" stroke-width="1.2" />
+          <path d="M0 12c6-2 11 0 16 3s11 1 16-2" stroke="#00b7d8" stroke-width="1.2" fill="none" />
+        </svg>
+      );
+  }
 };
 
 const MapLayerRow: Component<{
@@ -2268,14 +2564,14 @@ const MapLayerRow: Component<{
   onChange: (checked: boolean) => void;
 }> = (props) => (
   <label
-    class={`flex items-center gap-2 px-2 py-1.5 rounded-sm border border-border/30 bg-sdr-base/40 ${
+    class={`flex items-center gap-2 px-2 py-2 rounded-sm border border-border/30 bg-sdr-base/40 sm:py-1.5 ${
       props.disabled ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer hover:bg-sdr-base/70'
     }`}
     title={props.hint}
   >
     <input
       type="checkbox"
-      class="accent-cyan"
+      class="accent-cyan h-4 w-4 shrink-0"
       checked={props.checked}
       disabled={props.disabled}
       onChange={(e) => props.onChange(e.currentTarget.checked)}
