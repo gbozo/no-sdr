@@ -21,16 +21,22 @@ COPY client/ client/
 RUN npm run build --workspace=client
 
 # ---- Rust build ----
-FROM rust:1.99-alpine AS rust-builder
+# A glibc host keeps build scripts dynamically linked so sdroxide-rade's
+# bindgen can dlopen libclang, while an explicit --target keeps the host's
+# build scripts at baseline and gives only target code -C target-cpu. The
+# runtime stays on the same glibc generation.
+FROM rust:1.99-bookworm AS rust-builder
 
 # cmake is needed by audiopus-sys, which builds the bundled Opus library.
-RUN apk add --no-cache build-base cmake perl pkgconf git ca-certificates \
-    autoconf automake libtool m4 patch unzip clang clang-dev linux-headers
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential cmake perl pkg-config git ca-certificates curl \
+        autoconf automake libtool m4 patch unzip clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 # The vendored Opus CMakeLists uses an old minimum; CMake 4 rejects it unless
 # this policy override is set.
 ENV CMAKE_POLICY_VERSION_MINIMUM=3.5
-ENV LIBCLANG_PATH=/usr/lib
 
 WORKDIR /app
 
@@ -57,27 +63,24 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
             git -C "$repo" submodule update --init --recursive vendor/rade_c || true; \
         fi; \
     done; \
-    # Build for the native musl target. Keep build scripts on baseline flags:
-    # sdroxide-rade's bindgen build script needs a dynamically linked libclang,
-    # and a build script compiled for x86-64-v4 crashes with SIGILL on build
-    # runners that do not themselves support AVX-512. Target-specific flags
-    # let dependencies use the requested ISA while host build scripts stay
-    # baseline/dynamic.
-    export RUSTFLAGS="-C target-feature=-crt-static"; \
+    # Build for the native glibc target. Host build scripts stay dynamically
+    # linked and receive no target flags, so v4 builds via target-specific
+    # flags without hitting SIGILL on runners that lack AVX-512.
+    export LIBCLANG_PATH="$(dirname "$(find /usr/lib -name 'libclang.so*' | head -1)")"; \
     if [ "$TARGETARCH" = "amd64" ]; then \
-        target_triple="x86_64-unknown-linux-musl"; \
+        target_triple="x86_64-unknown-linux-gnu"; \
         for level in v1 v2 v3 v4; do \
             if [ "$level" = "v1" ]; then target_cpu="x86-64"; else target_cpu="x86-64-$level"; fi; \
             echo "building $level for $target_cpu"; \
-            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=$target_cpu -C target-feature=-crt-static" \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=$target_cpu" \
                 cargo build --release --target "$target_triple" --features rade --bin serverrs; \
             cp "target/$target_triple/release/serverrs" "/serverrs-$level"; \
         done; \
     elif [ "$TARGETARCH" = "arm64" ]; then \
-        target_triple="aarch64-unknown-linux-musl"; \
+        target_triple="aarch64-unknown-linux-gnu"; \
         for cpu in cortex-a53 cortex-a72 cortex-a76; do \
             echo "building $cpu"; \
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=$cpu -C target-feature=-crt-static" \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=$cpu" \
                 cargo build --release --target "$target_triple" --features rade --bin serverrs; \
             cp "target/$target_triple/release/serverrs" "/serverrs-$cpu"; \
         done; \
@@ -86,9 +89,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
     fi
 
 # ---- Runtime ----
-FROM alpine:3.20
+FROM debian:bookworm-slim
 
-RUN apk add --no-cache ca-certificates libgcc
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
