@@ -114,6 +114,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/bookmarks", get(public_bookmarks))
         .route("/bandplan", get(bandplan))
         .route("/gaiaweather", get(gaiaweather))
+        .route("/propagation", get(propagation))
         .route(
             "/decoder/catalog",
             get(super::decoder_catalog::catalog_json),
@@ -266,6 +267,42 @@ async fn gaiaweather(State(state): State<AppState>) -> Response {
             StatusCode::OK,
             [(header::CACHE_CONTROL, "public, max-age=300")],
             Json(data),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "public, max-age=30")],
+        )
+            .into_response(),
+    }
+}
+
+async fn propagation(State(state): State<AppState>) -> Response {
+    let (callsign, location, lat, lon) = {
+        let cfg = state.cfg.read();
+        (
+            cfg.server.callsign.clone(),
+            cfg.server.location.clone(),
+            cfg.server.receiver_latitude,
+            cfg.server.receiver_longitude,
+        )
+    };
+    match state.propagation.get() {
+        Some(data) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "public, max-age=600")],
+            Json(json!({
+                "generatedAtMs": data.generated_at_ms,
+                "stations": data.stations,
+                "mufd": data.mufd,
+                "fof2": data.fof2,
+                "station": {
+                    "callsign": callsign,
+                    "location": location,
+                    "lat": lat,
+                    "lon": lon,
+                },
+            })),
         )
             .into_response(),
         None => (

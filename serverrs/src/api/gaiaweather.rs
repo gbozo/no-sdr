@@ -20,6 +20,9 @@ const POLL_SECS: u64 = 300;
 const SOLAR_FLUX_URL: &str = "https://services.swpc.noaa.gov/json/f107_cm_flux.json";
 const K_INDEX_URL: &str = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json";
 const SOLAR_WIND_URL: &str = "https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json";
+const XRAY_URL: &str = "https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json";
+const WIND_SPEED_URL: &str = "https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json";
+const SSN_URL: &str = "https://services.swpc.noaa.gov/json/solar-cycle/swpc_observed_ssn.json";
 const SCALES_URL: &str = "https://services.swpc.noaa.gov/products/noaa-scales.json";
 
 const GEOMAG_POLE_LAT: f64 = 80.7;
@@ -69,6 +72,10 @@ pub struct GaiaWeatherData {
     pub k_index_status: String,
     pub a_index: i32,
     pub solar_wind_bz: f64,
+    pub solar_wind_speed: f64,
+    pub xray_flux: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sunspot_number: Option<f64>,
     pub observed_r_scale: i32,
     pub band_conditions_day: BTreeMap<String, String>,
     pub band_conditions_night: BTreeMap<String, String>,
@@ -102,6 +109,28 @@ struct KIndexRow {
 struct SolarWindRow {
     #[serde(default)]
     bz_gsm: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct XrayRow {
+    #[serde(default)]
+    energy: String,
+    #[serde(default)]
+    flux: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindSpeedRow {
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    proton_speed: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SsnRow {
+    #[serde(default)]
+    swpc_ssn: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -233,6 +262,33 @@ impl GaiaWeatherService {
             .ok_or_else(|| "no solar-wind Bz rows".to_string())
     }
 
+    async fn fetch_xray(&self) -> Result<f64, String> {
+        let rows: Vec<XrayRow> = self.fetch_json(XRAY_URL).await?;
+        rows.iter()
+            .rev()
+            .find(|row| row.energy == "0.1-0.8nm" && row.flux.is_finite())
+            .map(|row| row.flux)
+            .ok_or_else(|| "no long-band X-ray rows".to_string())
+    }
+
+    async fn fetch_wind_speed(&self) -> Result<f64, String> {
+        let rows: Vec<WindSpeedRow> = self.fetch_json(WIND_SPEED_URL).await?;
+        rows.iter()
+            .find(|row| row.active == Some(true))
+            .or_else(|| rows.first())
+            .and_then(|row| row.proton_speed)
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| "no solar-wind speed rows".to_string())
+    }
+
+    async fn fetch_sunspot_number(&self) -> Result<f64, String> {
+        let rows: Vec<SsnRow> = self.fetch_json(SSN_URL).await?;
+        rows.iter()
+            .rev()
+            .find_map(|row| row.swpc_ssn.filter(|value| value.is_finite()))
+            .ok_or_else(|| "no sunspot-number rows".to_string())
+    }
+
     async fn fetch_scales(&self) -> Result<(ForecastData, i32), String> {
         let days: BTreeMap<String, ScaleDay> = self.fetch_json(SCALES_URL).await?;
         let observed = days.get("0");
@@ -342,6 +398,37 @@ impl GaiaWeatherService {
                     data.solar_wind_bz = prev.solar_wind_bz;
                 }
                 data.stale.push("solar_wind_bz".to_string());
+            }
+        }
+
+        match self.fetch_xray().await {
+            Ok(value) => data.xray_flux = value,
+            Err(error) => {
+                tracing::warn!(%error, "Gaia Weather: X-ray fetch failed");
+                if let Some(prev) = &previous {
+                    data.xray_flux = prev.xray_flux;
+                }
+                data.stale.push("xray_flux".to_string());
+            }
+        }
+
+        match self.fetch_wind_speed().await {
+            Ok(value) => data.solar_wind_speed = value,
+            Err(error) => {
+                tracing::warn!(%error, "Gaia Weather: solar-wind speed fetch failed");
+                if let Some(prev) = &previous {
+                    data.solar_wind_speed = prev.solar_wind_speed;
+                }
+                data.stale.push("solar_wind_speed".to_string());
+            }
+        }
+
+        match self.fetch_sunspot_number().await {
+            Ok(value) => data.sunspot_number = Some(value),
+            Err(error) => {
+                tracing::warn!(%error, "Gaia Weather: sunspot-number fetch failed");
+                data.sunspot_number = previous.as_ref().and_then(|prev| prev.sunspot_number);
+                data.stale.push("sunspot_number".to_string());
             }
         }
 

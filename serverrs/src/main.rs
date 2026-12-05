@@ -182,6 +182,9 @@ async fn async_main() -> Result<()> {
     let gaia_weather = serverrs::api::GaiaWeatherService::new(cfg.clone());
     gaia_weather.start();
 
+    let propagation = serverrs::api::PropagationService::new();
+    propagation.start();
+
     let aviation_dir = cfg_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -224,6 +227,7 @@ async fn async_main() -> Result<()> {
         bandplan,
         decoder_catalog,
         gaia_weather,
+        propagation,
         aviation,
         aircraft_db,
         identify,

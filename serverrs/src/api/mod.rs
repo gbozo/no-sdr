@@ -11,6 +11,7 @@ pub mod decoders;
 pub mod gaiaweather;
 pub mod identify;
 pub mod map;
+pub mod propagation;
 pub mod recognizer;
 pub mod router;
 pub mod system;
@@ -33,6 +34,7 @@ pub use bookmarks::PublicBookmark;
 pub use decoder_catalog::DecoderCatalogService;
 pub use gaiaweather::GaiaWeatherService;
 pub use identify::IdentifyService;
+pub use propagation::PropagationService;
 pub use router::build_router;
 
 /// Shared state for all HTTP handlers.
@@ -47,6 +49,7 @@ pub struct AppState {
     pub bandplan: Arc<BandPlanService>,
     pub decoder_catalog: Arc<DecoderCatalogService>,
     pub gaia_weather: Arc<GaiaWeatherService>,
+    pub propagation: Arc<PropagationService>,
     pub aviation: Arc<AviationService>,
     pub aircraft_db: Arc<AircraftDb>,
     pub identify: Arc<IdentifyService>,

@@ -548,6 +548,44 @@ const App: Component = () => {
           </svg>
         </a>
 
+        {/* Propagation / planetary weather button */}
+        <a
+          href="/propagation"
+          class="p-1.5 border border-border rounded-sm
+                 text-text-dim hover:text-cyan hover:border-cyan
+                 transition-colors inline-flex items-center"
+          title="Open planetary propagation and space weather"
+          aria-label="Open planetary propagation and space weather"
+          onClick={(e) => {
+            if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
+              e.preventDefault();
+              navigate('/propagation');
+            }
+          }}
+        >
+          <svg class="w-[18px] h-[18px] drop-shadow-[0_0_4px_rgba(0,229,255,0.45)]" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="propagation-ring" x1="0" y1="1" x2="1" y2="0">
+                <stop offset="0" stop-color="#00e5ff" />
+                <stop offset="0.55" stop-color="#7c8cff" />
+                <stop offset="1" stop-color="#ff2bd6" />
+              </linearGradient>
+              <radialGradient id="propagation-core" cx="0.32" cy="0.28" r="0.78">
+                <stop offset="0" stop-color="#0b3850" />
+                <stop offset="0.58" stop-color="#061221" />
+                <stop offset="1" stop-color="#02050b" />
+              </radialGradient>
+            </defs>
+            <ellipse cx="12" cy="12.3" rx="10.2" ry="4.2" transform="rotate(-24 12 12.3)" stroke="url(#propagation-ring)" stroke-width="1" opacity="0.9" />
+            <circle cx="12" cy="12" r="4.5" fill="url(#propagation-core)" stroke="#67e8f9" stroke-width="0.85" />
+            <path d="M7.8 11.1c1.2 1.4 2.6 2 4.1 2 1.8 0 3.4-.9 4.4-2.4" stroke="#00e5ff" stroke-width="0.7" stroke-linecap="round" opacity="0.9" />
+            <path d="M8.3 13.8c1 .8 2.2 1.2 3.5 1.2 1.2 0 2.4-.4 3.4-1.2" stroke="#ff2bd6" stroke-width="0.65" stroke-linecap="round" opacity="0.75" />
+            <circle cx="4.8" cy="15.5" r="1" fill="#00e5ff" />
+            <circle cx="19.2" cy="8.9" r="1" fill="#ff2bd6" />
+            <path d="M3.2 7.1c.7-1.1 1.6-1.9 2.8-2.4M20.8 17c-.7 1.1-1.6 1.9-2.8 2.4" stroke="#7c8cff" stroke-width="0.7" stroke-linecap="round" opacity="0.65" />
+          </svg>
+        </a>
+
         <ThemeMenu />
         </div>
         </div>
