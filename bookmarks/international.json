@@ -1,0 +1,214 @@
+[
+  {
+    "name": "60m Ch. 1",
+    "frequency": 5330500,
+    "modulation": "usb",
+    "description": "60m channel 1 (5330.5 kHz)"
+  },
+  {
+    "name": "60m Ch. 2",
+    "frequency": 5346500,
+    "modulation": "usb",
+    "description": "60m channel 2 (5346.5 kHz)"
+  },
+  {
+    "name": "60m Ch. 3",
+    "frequency": 5357000,
+    "modulation": "usb",
+    "description": "60m channel 3 (5357 kHz) — FT8"
+  },
+  {
+    "name": "60m Ch. 4",
+    "frequency": 5371500,
+    "modulation": "usb",
+    "description": "60m channel 4 (5371.5 kHz)"
+  },
+  {
+    "name": "60m Ch. 5",
+    "frequency": 5403500,
+    "modulation": "usb",
+    "description": "60m channel 5 (5403.5 kHz)"
+  },
+  {
+    "name": "NCDXF/IARU Beacons",
+    "frequency": 14100000,
+    "modulation": "cw",
+    "bandwidth": 500,
+    "description": "NCDXF/IARU beacon network (14.100 MHz)"
+  },
+  {
+    "name": "WWVB 60 kHz",
+    "frequency": 60000,
+    "modulation": "am",
+    "description": "NIST LF time station, Fort Collins"
+  },
+  {
+    "name": "DCF77 77.5 kHz",
+    "frequency": 77500,
+    "modulation": "am",
+    "description": "German LF time station, Mainflingen"
+  },
+  {
+    "name": "JJY 40 kHz",
+    "frequency": 40000,
+    "modulation": "am",
+    "description": "Japanese LF time station"
+  },
+  {
+    "name": "Marine HF 2.182",
+    "frequency": 2182000,
+    "modulation": "usb",
+    "description": "Maritime distress and calling 2.182 MHz"
+  },
+  {
+    "name": "Marine HF 4.125",
+    "frequency": 4125000,
+    "modulation": "usb",
+    "description": "Maritime distress and calling 4.125 MHz"
+  },
+  {
+    "name": "Marine HF 6.215",
+    "frequency": 6215000,
+    "modulation": "usb",
+    "description": "Maritime distress and calling 6.215 MHz"
+  },
+  {
+    "name": "Marine HF 8.291",
+    "frequency": 8291000,
+    "modulation": "usb",
+    "description": "Maritime distress and calling 8.291 MHz"
+  },
+  {
+    "name": "Marine HF 12.290",
+    "frequency": 12290000,
+    "modulation": "usb",
+    "description": "Maritime distress and calling 12.290 MHz"
+  },
+  {
+    "name": "Marine HF 16.420",
+    "frequency": 16420000,
+    "modulation": "usb",
+    "description": "Maritime distress and calling 16.420 MHz"
+  },
+  {
+    "name": "AIS Ch. A",
+    "frequency": 161962500,
+    "modulation": "nfm",
+    "bandwidth": 25000,
+    "description": "AIS channel A (161.975 MHz)"
+  },
+  {
+    "name": "AIS Ch. B",
+    "frequency": 162037500,
+    "modulation": "nfm",
+    "bandwidth": 25000,
+    "description": "AIS channel B (162.025 MHz)"
+  },
+  {
+    "name": "NOAA-19 APT",
+    "frequency": 137100000,
+    "modulation": "nfm",
+    "bandwidth": 40000,
+    "description": "NOAA-19 APT weather imagery"
+  },
+  {
+    "name": "NOAA-15 APT",
+    "frequency": 137620000,
+    "modulation": "nfm",
+    "bandwidth": 40000,
+    "description": "NOAA-15 APT weather imagery"
+  },
+  {
+    "name": "NOAA-18 APT",
+    "frequency": 137912500,
+    "modulation": "nfm",
+    "bandwidth": 40000,
+    "description": "NOAA-18 APT weather imagery"
+  },
+  {
+    "name": "13cm Lower Calling",
+    "frequency": 2304100000,
+    "modulation": "usb",
+    "description": "International 13cm lower allocation calling frequency"
+  },
+  {
+    "name": "13cm Upper Calling",
+    "frequency": 2392100000,
+    "modulation": "usb",
+    "description": "International 13cm upper allocation calling frequency"
+  },
+  {
+    "name": "33cm ISM",
+    "frequency": 915000000,
+    "modulation": "nfm",
+    "bandwidth": 12500,
+    "description": "902–928 MHz ISM — LoRa/IoT/remotes"
+  },
+  {
+    "name": "22m ISM / HiFER",
+    "frequency": 13560000,
+    "modulation": "cw",
+    "bandwidth": 500,
+    "description": "13.553–13.567 MHz ISM/HiFER"
+  },
+  {
+    "name": "50m ISM",
+    "frequency": 6780000,
+    "modulation": "nfm",
+    "bandwidth": 12500,
+    "description": "6.765–6.795 MHz ISM"
+  },
+  {
+    "name": "8m ISM",
+    "frequency": 40680000,
+    "modulation": "nfm",
+    "bandwidth": 12500,
+    "description": "40.66–40.70 MHz ISM"
+  },
+  {
+    "name": "2.4 GHz ISM",
+    "frequency": 2442000000,
+    "modulation": "nfm",
+    "bandwidth": 20000,
+    "description": "2.4 GHz ISM — WiFi/Bluetooth/LoRa"
+  },
+  {
+    "name": "2m SSB Calling",
+    "frequency": 144200000,
+    "modulation": "usb",
+    "description": "2m weak-signal SSB/CW calling"
+  },
+  {
+    "name": "2m APRS",
+    "frequency": 144800000,
+    "modulation": "nfm",
+    "bandwidth": 12500,
+    "description": "2m APRS (Region 1)"
+  },
+  {
+    "name": "2m FM Calling",
+    "frequency": 145500000,
+    "modulation": "nfm",
+    "bandwidth": 12500,
+    "description": "2m FM simplex calling (Region 1)"
+  },
+  {
+    "name": "70cm SSB Calling",
+    "frequency": 432200000,
+    "modulation": "usb",
+    "description": "70cm weak-signal SSB/CW calling"
+  },
+  {
+    "name": "23cm SSB Calling",
+    "frequency": 1296200000,
+    "modulation": "usb",
+    "description": "23cm weak-signal SSB/CW calling"
+  },
+  {
+    "name": "23cm FM Calling",
+    "frequency": 1297500000,
+    "modulation": "nfm",
+    "bandwidth": 12500,
+    "description": "23cm FM calling"
+  }
+]

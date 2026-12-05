@@ -19,6 +19,10 @@ const BANDS_R2_URL: &str =
     "https://raw.githubusercontent.com/luarvique/openwebrx/refs/heads/master/bands-r2.json";
 const BANDS_R3_URL: &str =
     "https://raw.githubusercontent.com/luarvique/openwebrx/refs/heads/master/bands-r3.json";
+/// Fixed allocations from the Arrin-KN1E International SDR# band plan that the
+/// OpenWebRX upstream files do not carry. Merged into every plan after load and
+/// after each weekly refresh so they survive upstream updates.
+const BANDS_EXTRA: &str = include_str!("../../bands/bands-extra.json");
 
 /// A single frequency band allocation entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +62,7 @@ impl BandPlanService {
             "r3".to_string(),
             parse_embedded(include_str!("../../bands/bands-r3.json")),
         );
+        merge_extra(&mut plans);
 
         Arc::new(Self {
             plans: RwLock::new(plans),
@@ -103,6 +108,7 @@ impl BandPlanService {
                 }
             }
         }
+        merge_extra(&mut new_plans);
 
         let total: usize = new_plans.values().map(|v| v.len()).sum();
         *self.plans.write() = new_plans;
@@ -153,6 +159,22 @@ fn parse_embedded(data: &str) -> Vec<BandEntry> {
         .unwrap_or_else(|e| panic!("bandplan: failed to parse embedded JSON: {e}"))
 }
 
+/// Appends the fixed Arrin-KN1E allocations to each plan. Entries already
+/// present by name are left alone so an upstream update can change them.
+fn merge_extra(plans: &mut HashMap<String, Vec<BandEntry>>) {
+    let extra = parse_embedded(BANDS_EXTRA);
+    for entries in plans.values_mut() {
+        for entry in &extra {
+            if !entries
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(&entry.name))
+            {
+                entries.push(entry.clone());
+            }
+        }
+    }
+}
+
 /// Parses a band list. Uses `serde_json::Value` so duplicate keys in upstream
 /// data (Go accepts them, serde does not) do not fail the whole refresh.
 fn parse_bands(bytes: &[u8]) -> anyhow::Result<Vec<BandEntry>> {
@@ -184,4 +206,36 @@ fn parse_bands(bytes: &[u8]) -> anyhow::Result<Vec<BandEntry>> {
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_allocations_merge_into_every_plan_without_duplicates() {
+        let mut plans = HashMap::new();
+        for key in ["", "r1", "r2", "r3"] {
+            plans.insert(
+                key.to_string(),
+                parse_embedded(include_str!("../../bands/bands.json")),
+            );
+        }
+        merge_extra(&mut plans);
+        merge_extra(&mut plans); // idempotent
+
+        for (key, entries) in &plans {
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+            assert_eq!(names.len(), unique.len(), "duplicate band name in plan {key:?}");
+            assert!(
+                entries.iter().any(|e| e.name == "33cm ISM"),
+                "extra allocation missing from plan {key:?}"
+            );
+            assert!(
+                entries.iter().any(|e| e.name == "13cm Lower"),
+                "13cm lower missing from plan {key:?}"
+            );
+        }
+    }
 }

@@ -1,0 +1,65 @@
+[
+  {
+    "name": "33cm ISM",
+    "lower_bound": 902000000,
+    "upper_bound": 928000000,
+    "tags": ["public"]
+  },
+  {
+    "name": "22m ISM",
+    "lower_bound": 13553000,
+    "upper_bound": 13567000,
+    "tags": ["public"]
+  },
+  {
+    "name": "50m ISM",
+    "lower_bound": 6765000,
+    "upper_bound": 6795000,
+    "tags": ["public"]
+  },
+  {
+    "name": "2.4 GHz ISM",
+    "lower_bound": 2400000000,
+    "upper_bound": 2483500000,
+    "tags": ["public"]
+  },
+  {
+    "name": "13cm Lower",
+    "lower_bound": 2300000000,
+    "upper_bound": 2310000000,
+    "tags": ["hamradio"]
+  },
+  {
+    "name": "13cm Upper",
+    "lower_bound": 2390000000,
+    "upper_bound": 2393750000,
+    "tags": ["hamradio"]
+  },
+  {
+    "name": "UHF Satellite",
+    "lower_bound": 400000000,
+    "upper_bound": 406000000,
+    "tags": ["service"]
+  },
+  {
+    "name": "NCDXF Beacons",
+    "lower_bound": 14099000,
+    "upper_bound": 14101000,
+    "frequencies": {
+      "ncdxf": 14100000
+    },
+    "tags": ["service"]
+  },
+  {
+    "name": "LF Time (WWVB)",
+    "lower_bound": 59950,
+    "upper_bound": 60050,
+    "tags": ["service"]
+  },
+  {
+    "name": "LF Time (DCF77)",
+    "lower_bound": 77250,
+    "upper_bound": 77750,
+    "tags": ["service"]
+  }
+]
