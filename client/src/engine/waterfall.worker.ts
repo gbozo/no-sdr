@@ -144,6 +144,28 @@ const THEME_STOPS: Record<WaterfallColorTheme, ColorStop[]> = {
     { pos: 0.95, rgb: [255, 220, 100] },
     { pos: 1.00, rgb: [255, 255, 200] },
   ],
+  // Neon: near-black low end, dense cyan detail through the upper range,
+  // then a magenta/white hot peak.
+  neon: [
+    { pos: 0.00, rgb: [0, 0, 0] },
+    { pos: 0.12, rgb: [0, 10, 24] },
+    { pos: 0.24, rgb: [0, 24, 48] },
+    { pos: 0.36, rgb: [0, 44, 82] },
+    { pos: 0.47, rgb: [0, 64, 108] },
+    { pos: 0.56, rgb: [0, 85, 138] },
+    { pos: 0.64, rgb: [0, 105, 163] },
+    { pos: 0.71, rgb: [0, 128, 190] },
+    { pos: 0.77, rgb: [0, 154, 215] },
+    { pos: 0.82, rgb: [0, 179, 232] },
+    { pos: 0.86, rgb: [0, 200, 245] },
+    { pos: 0.895, rgb: [0, 216, 250] },
+    { pos: 0.91, rgb: [70, 245, 255] },
+    { pos: 0.925, rgb: [180, 150, 255] },
+    { pos: 0.94, rgb: [255, 80, 228] },
+    { pos: 0.955, rgb: [255, 150, 240] },
+    { pos: 0.975, rgb: [255, 220, 255] },
+    { pos: 1.00, rgb: [255, 255, 255] },
+  ],
   // Custom SDR palette: black → blue → cyan → yellow → red
   sdr: [
     { pos: 0.00, rgb: [0, 0, 8] },
