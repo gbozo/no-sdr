@@ -56,6 +56,7 @@ import { getDemodulator, resetDemodulator, type Demodulator, type StereoAudio } 
 import type { RdsData } from './demodulators.js';
 import { EdgeSpectrumClient } from './edge-spectrum.js';
 import { LmsAnr } from './lms-anr.js';
+import { SpectralNr } from './spectral-nr.js';
 import { HangAgc, AGC_PRESETS } from './agc.js';
 import { RumbleFilter, AutoNotch, HiBlendFilter } from './audio-filters.js';
 import { analyse, computeModQuality, modGrade, type AnalysisConfig, type ModQuality } from './analysis.js';
@@ -257,8 +258,10 @@ export class SdrEngine {
   private opusDecoderReady = false;
   private opusDecoderChannels = 1;
 
-  // LMS adaptive NR (time-domain, no musical-noise artifacts)
+  // LMS adaptive NR (time-domain) and spectral NR (STFT)
   private anr = new LmsAnr();
+  private spectralNrL = new SpectralNr();
+  private spectralNrR = new SpectralNr();
 
   // Audio filters (rumble HPF + auto-notch + hi-blend for FM stereo)
   private rumbleFilter = new RumbleFilter(48000);
@@ -1132,11 +1135,8 @@ export class SdrEngine {
             this.bwIqRawBytes += opusSamples * channels * 2;
 
             if (channels === 2 && channelData.length >= 2) {
-              // Apply Adaptive NR
-              if (store.nrEnabled()) {
-                this.anr.process(channelData[0]);
-                this.anr.process(channelData[1]);
-              }
+              // Apply selected noise reduction
+              this.processNrStereo(channelData[0], channelData[1]);
               // Apply audio filters (rumble + auto-notch + hi-blend)
               this.rumbleFilter.processStereo(channelData[0], channelData[1]);
               this.autoNotch.processStereo(channelData[0], channelData[1]);
@@ -1151,10 +1151,8 @@ export class SdrEngine {
               if (!store.stereoDetected()) store.setStereoDetected(true);
             } else {
               this.decayStereoWidth();
-              // Apply Adaptive NR
-              if (store.nrEnabled()) {
-                this.anr.process(channelData[0]);
-              }
+              // Apply selected noise reduction
+              this.processNrMono(channelData[0]);
               // Apply audio filters
               this.rumbleFilter.process(channelData[0]);
               this.autoNotch.process(channelData[0]);
@@ -1519,9 +1517,8 @@ export class SdrEngine {
         // Resample to 48kHz first so the adaptive filters always run at the
         // rate their presets are tuned for (SSB/CW arrive at 24/12 kHz).
         const resampled = this.resampleStereoTo48k(stereoResult.left, stereoResult.right);
-        // LMS adaptive NR
-        this.anr.process(resampled.left);
-        this.anr.process(resampled.right);
+        // Selected adaptive/spectral NR
+        this.processNrStereo(resampled.left, resampled.right);
         // Apply audio filters (rumble + auto-notch + hi-blend)
         this.rumbleFilter.processStereo(resampled.left, resampled.right);
         this.autoNotch.processStereo(resampled.left, resampled.right);
@@ -1543,8 +1540,8 @@ export class SdrEngine {
         this.decayStereoWidth();
         // Resample to 48kHz first so the adaptive filters run at their design rate.
         const resampled = this.resampleTo48k(stereoResult.left);
-        // LMS adaptive NR
-        this.anr.process(resampled);
+        // Selected adaptive/spectral NR
+        this.processNrMono(resampled);
         // Apply audio filters
         this.rumbleFilter.process(resampled);
         this.autoNotch.process(resampled);
@@ -1567,8 +1564,8 @@ export class SdrEngine {
       this.iqInCount += iqData.length / 2;
       // Resample to 48kHz first so the adaptive filters run at their design rate.
       const resampled = this.resampleTo48k(audioSamples);
-      // LMS adaptive NR
-      this.anr.process(resampled);
+      // Selected adaptive/spectral NR
+      this.processNrMono(resampled);
       // Apply audio filters
       this.rumbleFilter.process(resampled);
       this.autoNotch.process(resampled);
@@ -2345,6 +2342,10 @@ export class SdrEngine {
     this.anr.reset();
     this.anr.setPreset(this.getAnrPresetForMode(m));
     this.anr.setStrength(store.nrStrength());
+    this.spectralNrL.reset();
+    this.spectralNrR.reset();
+    this.spectralNrL.setStrength(store.nrStrength());
+    this.spectralNrR.setStrength(store.nrStrength());
     // Update AGC preset for new mode
     this.agc.setPreset(this.getAgcPresetForMode(m));
     this.agc.reset();
@@ -2512,12 +2513,46 @@ export class SdrEngine {
 
   setNrEnabled(enabled: boolean): void {
     store.setNrEnabled(enabled);
-    this.anr.setEnabled(enabled);
+    this.applyNrSettings();
+  }
+
+  setNrMode(mode: 'lms' | 'spectral'): void {
+    store.setNrMode(mode);
+    this.applyNrSettings();
   }
 
   setNrStrength(strength: number): void {
     store.setNrStrength(strength);
     this.anr.setStrength(strength);
+    this.spectralNrL.setStrength(strength);
+    this.spectralNrR.setStrength(strength);
+  }
+
+  /** Apply the currently selected NR engine and enable state. */
+  private applyNrSettings(): void {
+    const enabled = store.nrEnabled();
+    const spectral = enabled && store.nrMode() === 'spectral';
+    this.anr.setEnabled(enabled && !spectral);
+    this.spectralNrL.setEnabled(spectral);
+    this.spectralNrR.setEnabled(spectral);
+  }
+
+  private processNrMono(samples: Float32Array): void {
+    if (store.nrEnabled() && store.nrMode() === 'spectral') {
+      this.spectralNrL.process(samples);
+    } else {
+      this.anr.process(samples);
+    }
+  }
+
+  private processNrStereo(left: Float32Array, right: Float32Array): void {
+    if (store.nrEnabled() && store.nrMode() === 'spectral') {
+      this.spectralNrL.process(left);
+      this.spectralNrR.process(right);
+    } else {
+      this.anr.process(left);
+      this.anr.process(right);
+    }
   }
 
   setNbEnabled(enabled: boolean): void {
@@ -3161,8 +3196,10 @@ export class SdrEngine {
     this.audio.setLoudness(store.loudness());
     // Restore LMS ANR state
     this.anr.setPreset(this.getAnrPresetForMode(store.mode()));
-    this.anr.setEnabled(store.nrEnabled());
     this.anr.setStrength(store.nrStrength());
+    this.spectralNrL.setStrength(store.nrStrength());
+    this.spectralNrR.setStrength(store.nrStrength());
+    this.applyNrSettings();
     // Restore AGC settings from store
     this.agc.setPreset(this.getAgcPresetForMode(store.mode()));
     if (store.agcDecayMs()) {

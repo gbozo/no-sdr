@@ -893,10 +893,48 @@ export const AudioControls: Component = () => {
   const [outputError, setOutputError] = createSignal<string | null>(null);
   const [labelsHidden, setLabelsHidden] = createSignal(false);
 
-  const refreshOutputs = async () => {
+  /**
+   * Output device labels are only exposed after the page has been granted
+   * microphone permission in Chromium-family browsers. Request it on an
+   * explicit Refresh click (never on mount) and release the microphone
+   * immediately — we only need the permission grant, not an active stream.
+   */
+  const ensureMicrophonePermission = async (): Promise<boolean> => {
+    const media = navigator.mediaDevices;
+    if (!media?.getUserMedia) return false;
+
+    try {
+      if (navigator.permissions?.query) {
+        const status = await navigator.permissions.query({
+          name: 'microphone' as PermissionName,
+        });
+        if (status.state === 'granted') return true;
+        if (status.state === 'denied') {
+          setOutputError('Microphone permission is blocked. Allow it in site settings to reveal output device names.');
+          return false;
+        }
+      }
+    } catch {
+      /* Some browsers do not expose a microphone permission query. */
+    }
+
+    try {
+      const stream = await media.getUserMedia({ audio: true });
+      for (const track of stream.getTracks()) track.stop();
+      return true;
+    } catch {
+      setOutputError('Microphone permission is required to list output device names.');
+      return false;
+    }
+  };
+
+  const refreshOutputs = async (requestPermission = false) => {
     if (!navigator.mediaDevices?.enumerateDevices) {
       setOutputDevices([]);
       return;
+    }
+    if (requestPermission && engine.supportsAudioOutputSelection()) {
+      await ensureMicrophonePermission();
     }
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
@@ -1086,7 +1124,7 @@ export const AudioControls: Component = () => {
             </label>
             <button
               class="text-[9px] font-mono text-text-dim hover:text-text-secondary transition-colors"
-              onClick={() => { setOutputError(null); void refreshOutputs(); }}
+              onClick={() => { setOutputError(null); void refreshOutputs(true); }}
               title="Refresh the list of audio output devices"
             >
               Refresh
@@ -1121,7 +1159,7 @@ export const AudioControls: Component = () => {
           </Show>
           <Show when={outputSupported() && labelsHidden()}>
             <div class="mt-1 text-[9px] font-mono text-text-muted">
-              Device names may be hidden until microphone permission is allowed.
+              Device names are hidden. Press Refresh to grant microphone permission.
             </div>
           </Show>
           <Show when={outputSupported() && outputDevices().length === 0}>
@@ -1340,25 +1378,43 @@ export const NoiseReduction: Component = () => {
         <span>Noise Reduction</span>
         <Show when={!open()}>
           <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
-            {[store.nrEnabled() ? 'NR' : '', store.agcEnabled() ? 'AGC' : ''].filter(Boolean).join(' · ') || 'off'}
+            {[store.nrEnabled() ? 'NR' : '', store.nbEnabled() ? 'NB' : '', store.agcEnabled() ? 'AGC' : ''].filter(Boolean).join(' · ') || 'off'}
           </span>
         </Show>
         <span class={`ml-auto text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
       </div>
       <Show when={open()}>
         <div class="p-3 space-y-3">
-        {/* Adaptive NR (LMS) */}
+        {/* Noise reduction engine */}
         <div>
           <div class="flex justify-between items-center mb-1">
             <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
-              Adaptive NR
+              NR Engine
             </label>
             <button
               class={`mil-btn ${store.nrEnabled() ? 'active' : ''}`}
               onClick={() => engine.setNrEnabled(!store.nrEnabled())}
-              title="LMS adaptive noise reduction — reduces noise without musical artifacts"
+              title="Enable noise reduction using the selected engine"
             >
               {store.nrEnabled() ? 'On' : 'Off'}
+            </button>
+          </div>
+          <div class="grid grid-cols-2 gap-1 mb-2">
+            <button
+              class={`mil-btn text-[9px] ${store.nrMode() === 'lms' ? 'active' : ''}`}
+              onClick={() => engine.setNrMode('lms')}
+              title="Time-domain LMS predictor — lowest latency, best for CW and SSB"
+              aria-pressed={store.nrMode() === 'lms'}
+            >
+              LMS
+            </button>
+            <button
+              class={`mil-btn text-[9px] ${store.nrMode() === 'spectral' ? 'active' : ''}`}
+              onClick={() => engine.setNrMode('spectral')}
+              title="STFT spectral gate — best for SSB/AM voice"
+              aria-pressed={store.nrMode() === 'spectral'}
+            >
+              Spectral
             </button>
           </div>
           <Show when={store.nrEnabled()}>
@@ -1380,8 +1436,50 @@ export const NoiseReduction: Component = () => {
                 onInput={(e) => engine.setNrStrength(parseInt(e.currentTarget.value) / 100)}
                 class="sdr-range"
               />
+            </div>
+          </Show>
+          <div class="text-[9px] font-mono text-text-muted mt-0.5">
+            {store.nrMode() === 'spectral'
+              ? 'STFT spectral gate — best for SSB/AM voice; adds ~21 ms latency.'
+              : 'LMS adaptive predictor — best for CW/SSB; may affect music on AM/FM.'}
+          </div>
+        </div>
+
+        {/* Pre-filter Noise Blanker */}
+        <div>
+          <div class="flex justify-between items-center mb-1">
+            <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
+              Noise Blanker
+            </label>
+            <button
+              class={`mil-btn ${store.nbEnabled() ? 'active' : ''}`}
+              onClick={() => engine.setNbEnabled(!store.nbEnabled())}
+              title="Server-side impulse blanker — removes ignition and static pulses before the channel filter"
+            >
+              {store.nbEnabled() ? 'On' : 'Off'}
+            </button>
+          </div>
+          <Show when={store.nbEnabled()}>
+            <div>
+              <div class="flex justify-between items-center mb-1">
+                <label class="text-[10px] font-mono text-text-dim">
+                  Aggressiveness
+                </label>
+                <span class="text-[10px] font-mono text-text-dim">
+                  {Math.round(store.nbLevel() * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                aria-label="Noise blanker aggressiveness"
+                min={0}
+                max={100}
+                value={Math.round(store.nbLevel() * 100)}
+                onInput={(e) => engine.setNbLevel(parseInt(e.currentTarget.value) / 100)}
+                class="sdr-range"
+              />
               <div class="text-[9px] font-mono text-text-muted mt-0.5">
-                LMS adaptive predictor — best for SSB/CW. May affect music on AM/FM.
+                Blanks impulse noise before decimation — not random hiss
               </div>
             </div>
           </Show>

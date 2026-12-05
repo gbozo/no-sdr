@@ -64,6 +64,8 @@ import {
   normalizeEqGains,
 } from '~/shared';
 
+export type NrMode = 'lms' | 'spectral';
+
 // All codecs supported by the client (used as fallback when server doesn't send allowedCodecs)
 const ALL_FFT_CODECS: FftCodecType[] = ['none', 'adpcm', 'deflate-smooth', 'range'];
 const ALL_IQ_CODECS: IqCodecType[] = ['none', 'adpcm', 'opus-lo', 'opus', 'opus-hq'];
@@ -397,6 +399,7 @@ function createStore() {
 
   // ---- Noise Reduction ----
   const [nrEnabled, setNrEnabled] = persist<boolean>('audio.nrEnabled', false);
+  const [nrMode, setNrMode] = persist<NrMode>('audio.nrMode', 'lms');
   const [nrStrength, setNrStrength] = persist<number>('audio.nrStrength', 0.5);
   const [nbEnabled, setNbEnabled] = persist<boolean>('audio.nbEnabled', false);
   const [nbLevel, setNbLevel] = persist<number>('audio.nbLevel', 0.5);
@@ -1487,6 +1490,7 @@ function createStore() {
 
     // Noise Reduction
     nrEnabled, setNrEnabled,
+    nrMode, setNrMode,
     nrStrength, setNrStrength,
     nbEnabled, setNbEnabled,
     nbLevel, setNbLevel,
