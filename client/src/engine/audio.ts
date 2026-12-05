@@ -6,10 +6,11 @@
 // Supports both mono and stereo output (for FM stereo).
 //
 // Audio graph:
-//   WorkletNode → StereoPanner (balance) → EQ Low (lowshelf)
-//     → EQ Mid (peaking) → EQ High (highshelf)
+//   WorkletNode → StereoPanner (balance) → 10-band EQ
 //     → Compressor (loudness) → GainNode (volume) → destination
 // ============================================================
+
+import { EQ_BANDS } from '~/shared';
 
 export class AudioEngine {
   private audioCtx: AudioContext | null = null;
@@ -17,11 +18,7 @@ export class AudioEngine {
   private sinkId = '';
   private workletNode: AudioWorkletNode | null = null;
   private pannerNode: StereoPannerNode | null = null;
-  private eqLowNode: BiquadFilterNode | null = null;
-  private eqLowMidNode: BiquadFilterNode | null = null;
-  private eqMidNode: BiquadFilterNode | null = null;
-  private eqHighMidNode: BiquadFilterNode | null = null;
-  private eqHighNode: BiquadFilterNode | null = null;
+  private eqNodes: BiquadFilterNode[] = [];
   private compressorNode: DynamicsCompressorNode | null = null;
   private loudnessGainNode: GainNode | null = null; // pre-compressor boost for loudness
   private analyserNode: AnalyserNode | null = null;
@@ -71,34 +68,15 @@ export class AudioEngine {
     this.pannerNode = this.audioCtx.createStereoPanner();
     this.pannerNode.pan.value = 0; // center
 
-    // 5-band EQ
-    this.eqLowNode = this.audioCtx.createBiquadFilter();
-    this.eqLowNode.type = 'lowshelf';
-    this.eqLowNode.frequency.value = 80; // Hz
-    this.eqLowNode.gain.value = 0;
-
-    this.eqLowMidNode = this.audioCtx.createBiquadFilter();
-    this.eqLowMidNode.type = 'peaking';
-    this.eqLowMidNode.frequency.value = 500; // Hz
-    this.eqLowMidNode.Q.value = 1.0;
-    this.eqLowMidNode.gain.value = 0;
-
-    this.eqMidNode = this.audioCtx.createBiquadFilter();
-    this.eqMidNode.type = 'peaking';
-    this.eqMidNode.frequency.value = 1500; // Hz
-    this.eqMidNode.Q.value = 1.0;
-    this.eqMidNode.gain.value = 0;
-
-    this.eqHighMidNode = this.audioCtx.createBiquadFilter();
-    this.eqHighMidNode.type = 'peaking';
-    this.eqHighMidNode.frequency.value = 4000; // Hz
-    this.eqHighMidNode.Q.value = 1.0;
-    this.eqHighMidNode.gain.value = 0;
-
-    this.eqHighNode = this.audioCtx.createBiquadFilter();
-    this.eqHighNode.type = 'highshelf';
-    this.eqHighNode.frequency.value = 12000; // Hz
-    this.eqHighNode.gain.value = 0;
+    // 10-band EQ
+    this.eqNodes = EQ_BANDS.map((band) => {
+      const node = this.audioCtx!.createBiquadFilter();
+      node.type = band.type;
+      node.frequency.value = band.frequency;
+      if (band.q !== undefined) node.Q.value = band.q;
+      node.gain.value = 0;
+      return node;
+    });
 
     // Loudness: pre-boost gain + compressor
     // When loudness is OFF, compressor has no effect (high threshold)
@@ -115,13 +93,12 @@ export class AudioEngine {
     this.compressorNode.release.value = 0.25;
 
     // ---- Connect the audio graph ----
-    // panner → eqLow → eqLowMid → eqMid → eqHighMid → eqHigh → loudnessGain → compressor → gain → analyser → destination
-    this.pannerNode.connect(this.eqLowNode);
-    this.eqLowNode.connect(this.eqLowMidNode);
-    this.eqLowMidNode.connect(this.eqMidNode);
-    this.eqMidNode.connect(this.eqHighMidNode);
-    this.eqHighMidNode.connect(this.eqHighNode);
-    this.eqHighNode.connect(this.loudnessGainNode);
+    // panner → EQ bands → loudnessGain → compressor → gain → analyser → destination
+    this.pannerNode.connect(this.eqNodes[0]);
+    for (let i = 0; i < this.eqNodes.length - 1; i++) {
+      this.eqNodes[i].connect(this.eqNodes[i + 1]);
+    }
+    this.eqNodes[this.eqNodes.length - 1].connect(this.loudnessGainNode);
     this.loudnessGainNode.connect(this.compressorNode);
     this.compressorNode.connect(this.gainNode);
 
@@ -656,47 +633,12 @@ export class AudioEngine {
   }
 
   /**
-   * Set 5-band equalizer gains (in dB, typically -12 to +12)
+   * Set one of the 10 equalizer band gains (in dB, -12 to +12).
    */
-  setEqLow(dB: number): void {
-    if (this.eqLowNode && this.audioCtx) {
-      this.eqLowNode.gain.setValueAtTime(
-        Math.max(-12, Math.min(12, dB)),
-        this.audioCtx.currentTime,
-      );
-    }
-  }
-
-  setEqLowMid(dB: number): void {
-    if (this.eqLowMidNode && this.audioCtx) {
-      this.eqLowMidNode.gain.setValueAtTime(
-        Math.max(-12, Math.min(12, dB)),
-        this.audioCtx.currentTime,
-      );
-    }
-  }
-
-  setEqMid(dB: number): void {
-    if (this.eqMidNode && this.audioCtx) {
-      this.eqMidNode.gain.setValueAtTime(
-        Math.max(-12, Math.min(12, dB)),
-        this.audioCtx.currentTime,
-      );
-    }
-  }
-
-  setEqHighMid(dB: number): void {
-    if (this.eqHighMidNode && this.audioCtx) {
-      this.eqHighMidNode.gain.setValueAtTime(
-        Math.max(-12, Math.min(12, dB)),
-        this.audioCtx.currentTime,
-      );
-    }
-  }
-
-  setEqHigh(dB: number): void {
-    if (this.eqHighNode && this.audioCtx) {
-      this.eqHighNode.gain.setValueAtTime(
+  setEqBand(index: number, dB: number): void {
+    const node = this.eqNodes[index];
+    if (node && this.audioCtx) {
+      node.gain.setValueAtTime(
         Math.max(-12, Math.min(12, dB)),
         this.audioCtx.currentTime,
       );
@@ -859,11 +801,8 @@ export class AudioEngine {
   destroy(): void {
     this.workletNode?.disconnect();
     this.pannerNode?.disconnect();
-    this.eqLowNode?.disconnect();
-    this.eqLowMidNode?.disconnect();
-    this.eqMidNode?.disconnect();
-    this.eqHighMidNode?.disconnect();
-    this.eqHighNode?.disconnect();
+    for (const node of this.eqNodes) node.disconnect();
+    this.eqNodes = [];
     this.loudnessGainNode?.disconnect();
     this.compressorNode?.disconnect();
     this.gainNode?.disconnect();

@@ -7,4 +7,6 @@ export * from './range-decoder';
 export * from './profile-presets';
 export * from './grid';
 
+export * from './eq';
+
 export * from './zoom';

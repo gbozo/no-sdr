@@ -2468,29 +2468,9 @@ export class SdrEngine {
     this.audio.setBalance(value);
   }
 
-  setEqLow(dB: number): void {
-    store.setEqLow(dB);
-    this.audio.setEqLow(dB);
-  }
-
-  setEqLowMid(dB: number): void {
-    store.setEqLowMid(dB);
-    this.audio.setEqLowMid(dB);
-  }
-
-  setEqMid(dB: number): void {
-    store.setEqMid(dB);
-    this.audio.setEqMid(dB);
-  }
-
-  setEqHighMid(dB: number): void {
-    store.setEqHighMid(dB);
-    this.audio.setEqHighMid(dB);
-  }
-
-  setEqHigh(dB: number): void {
-    store.setEqHigh(dB);
-    this.audio.setEqHigh(dB);
+  setEqBand(index: number, dB: number): void {
+    store.setEqBand(index, dB);
+    this.audio.setEqBand(index, dB);
   }
 
   setLoudness(enabled: boolean): void {
@@ -3177,11 +3157,7 @@ export class SdrEngine {
     this.audio.setMuted(store.muted());
     this.audio.setVolume(store.volume());
     this.audio.setBalance(store.balance());
-    this.audio.setEqLow(store.eqLow());
-    this.audio.setEqLowMid(store.eqLowMid());
-    this.audio.setEqMid(store.eqMid());
-    this.audio.setEqHighMid(store.eqHighMid());
-    this.audio.setEqHigh(store.eqHigh());
+    store.eqBands().forEach((dB, index) => this.audio.setEqBand(index, dB));
     this.audio.setLoudness(store.loudness());
     // Restore LMS ANR state
     this.anr.setPreset(this.getAnrPresetForMode(store.mode()));

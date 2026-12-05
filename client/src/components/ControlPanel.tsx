@@ -6,7 +6,7 @@ import { Component, For, Show, createSignal, createResource, onMount, onCleanup,
 import { store } from '../store/index.js';
 import type { Bookmark } from '../store/index.js';
 import { engine } from '../engine/sdr-engine.js';
-import { DEMOD_MODES, formatFrequencyDotted } from '~/shared';
+import { DEMOD_MODES, EQ_BANDS, formatFrequencyDotted } from '~/shared';
 import type { CodecType, FftCodecType, IqCodecType, DemodMode, DongleInfo, DongleProfile, WaterfallColorTheme } from '~/shared';
 import { getPaletteNames } from '../engine/palettes.js';
 import type { ModQuality } from '../engine/analysis.js';
@@ -1222,7 +1222,7 @@ export const AudioControls: Component = () => {
           </div>
         </Show>
 
-        {/* 5-Band Equalizer */}
+        {/* VU Meter */}
         <div>
           <div class="flex justify-between items-center mb-1">
             <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
@@ -1232,7 +1232,7 @@ export const AudioControls: Component = () => {
           <VuMeter audioOpen={open} />
         </div>
 
-        {/* 5-Band Equalizer — spacer below VU */}
+        {/* 10-Band Equalizer */}
         <div>
           <div class="flex justify-between items-center mb-2">
             <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
@@ -1249,11 +1249,7 @@ export const AudioControls: Component = () => {
               <button
                 class="text-[9px] font-mono text-text-dim hover:text-text-secondary transition-colors"
                 onClick={() => {
-                  engine.setEqLow(0);
-                  engine.setEqLowMid(0);
-                  engine.setEqMid(0);
-                  engine.setEqHighMid(0);
-                  engine.setEqHigh(0);
+                  EQ_BANDS.forEach((_, index) => engine.setEqBand(index, 0));
                 }}
                 title="Reset EQ to flat"
               >
@@ -1263,42 +1259,16 @@ export const AudioControls: Component = () => {
           </div>
           {/* Audio spectrum analyzer */}
           <AudioSpectrum audioOpen={open} />
-          <div class="flex gap-1">
-            {/* Low */}
-            <EqBand
-              label="LOW"
-              sublabel="80"
-              value={store.eqLow()}
-              onChange={(v) => engine.setEqLow(v)}
-            />
-            {/* Low-Mid */}
-            <EqBand
-              label="L-M"
-              sublabel="500"
-              value={store.eqLowMid()}
-              onChange={(v) => engine.setEqLowMid(v)}
-            />
-            {/* Mid */}
-            <EqBand
-              label="MID"
-              sublabel="1.5k"
-              value={store.eqMid()}
-              onChange={(v) => engine.setEqMid(v)}
-            />
-            {/* High-Mid */}
-            <EqBand
-              label="H-M"
-              sublabel="4k"
-              value={store.eqHighMid()}
-              onChange={(v) => engine.setEqHighMid(v)}
-            />
-            {/* High */}
-            <EqBand
-              label="HIGH"
-              sublabel="12k"
-              value={store.eqHigh()}
-              onChange={(v) => engine.setEqHigh(v)}
-            />
+          <div class="grid grid-cols-5 gap-x-1 gap-y-2">
+            <For each={EQ_BANDS}>
+              {(band, index) => (
+                <EqBand
+                  label={band.label}
+                  value={store.eqBands()[index()] ?? 0}
+                  onChange={(v) => engine.setEqBand(index(), v)}
+                />
+              )}
+            </For>
           </div>
         </div>
 
@@ -1316,12 +1286,11 @@ export const AudioControls: Component = () => {
 // ---- EQ Band (vertical slider) ----
 const EqBand: Component<{
   label: string;
-  sublabel: string;
   value: number;
   onChange: (dB: number) => void;
 }> = (props) => {
   return (
-    <div class="flex-1 flex flex-col items-center gap-1">
+    <div class="min-w-0 flex flex-col items-center gap-1">
       <span class="text-[9px] font-mono text-text-dim">{props.label}</span>
       <div class="h-20 flex items-center justify-center relative">
         <input
@@ -1340,7 +1309,6 @@ const EqBand: Component<{
       }`}>
         {props.value > 0 ? '+' : ''}{props.value}
       </span>
-      <span class="text-[9px] font-mono text-text-muted">{props.sublabel}</span>
     </div>
   );
 };

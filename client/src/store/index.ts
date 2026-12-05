@@ -56,7 +56,13 @@ import type {
   DecoderCatalog,
   DecoderFrequency,
 } from '~/shared';
-import { decoderFrequencies } from '~/shared';
+import {
+  decoderFrequencies,
+  EQ_BANDS,
+  clampEqGain,
+  defaultEqGains,
+  normalizeEqGains,
+} from '~/shared';
 
 // All codecs supported by the client (used as fallback when server doesn't send allowedCodecs)
 const ALL_FFT_CODECS: FftCodecType[] = ['none', 'adpcm', 'deflate-smooth', 'range'];
@@ -149,6 +155,33 @@ function loadWaterfallRange(): [number, number] {
     }
   } catch { /* ignore invalid saved range */ }
   return [-60, -10];
+}
+
+/**
+ * Load the ten-band EQ, migrating the original five-band gain keys
+ * (80 Hz, 500 Hz, 1.5 kHz, 4 kHz, 12 kHz) into their new positions.
+ */
+function loadEqBands(): number[] {
+  const gains = defaultEqGains();
+  try {
+    const raw = localStorage.getItem(NS + 'audio.eqBands');
+    if (raw !== null) return normalizeEqGains(JSON.parse(raw));
+
+    const legacy: Array<[string, number]> = [
+      ['audio.eqLow', 1],
+      ['audio.eqLowMid', 3],
+      ['audio.eqMid', 5],
+      ['audio.eqHighMid', 7],
+      ['audio.eqHigh', 9],
+    ];
+    for (const [key, index] of legacy) {
+      const stored = localStorage.getItem(NS + key);
+      if (stored === null) continue;
+      const gain = Number(JSON.parse(stored));
+      if (Number.isFinite(gain)) gains[index] = clampEqGain(gain);
+    }
+  } catch { /* ignore malformed saved EQ */ }
+  return gains;
 }
 
 function createStore() {
@@ -352,11 +385,14 @@ function createStore() {
   const [stereoEnabled, setStereoEnabled] = persist<boolean>('audio.stereoEnabled', true);
   const [stereoThreshold, setStereoThreshold] = persist<number>('audio.stereoThreshold', -60);
   const [balance, setBalance] = persist<number>('audio.balance', 0);
-  const [eqLow, setEqLow] = persist<number>('audio.eqLow', 0);
-  const [eqLowMid, setEqLowMid] = persist<number>('audio.eqLowMid', 0);
-  const [eqMid, setEqMid] = persist<number>('audio.eqMid', 0);
-  const [eqHighMid, setEqHighMid] = persist<number>('audio.eqHighMid', 0);
-  const [eqHigh, setEqHigh] = persist<number>('audio.eqHigh', 0);
+  const [eqBandsRaw, setEqBandsRaw] = persist<number[]>('audio.eqBands', loadEqBands());
+  const eqBands = () => normalizeEqGains(eqBandsRaw());
+  const setEqBand = (index: number, dB: number) => {
+    if (index < 0 || index >= EQ_BANDS.length) return;
+    const next = eqBands().slice();
+    next[index] = clampEqGain(dB);
+    setEqBandsRaw(next);
+  };
   const [loudness, setLoudness] = persist<boolean>('audio.loudness', false);
 
   // ---- Noise Reduction ----
@@ -1446,11 +1482,7 @@ function createStore() {
     stereoEnabled, setStereoEnabled,
     stereoThreshold, setStereoThreshold,
     balance, setBalance,
-    eqLow, setEqLow,
-    eqLowMid, setEqLowMid,
-    eqMid, setEqMid,
-    eqHighMid, setEqHighMid,
-    eqHigh, setEqHigh,
+    eqBands, setEqBand,
     loudness, setLoudness,
 
     // Noise Reduction
