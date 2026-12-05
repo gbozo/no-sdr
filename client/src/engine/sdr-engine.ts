@@ -638,6 +638,15 @@ export class SdrEngine {
       [spectrumOffscreen],
     );
 
+    // Auto-tune peak replies from the spectrum worker. The worker computes the
+    // peak with the same pixel mapping as the blue frequency tag.
+    this.spectrumWorker.onmessage = (e: MessageEvent) => {
+      const msg = e.data as { type?: string; hz?: number | null };
+      if (msg?.type === 'auto-tune-peak' && typeof msg.hz === 'number' && Number.isFinite(msg.hz)) {
+        this.tune(Math.round(msg.hz - store.centerFrequency()));
+      }
+    };
+
     // Flush any history that arrived before the worker was ready.
     // Do NOT flush here — the canvas has no dimensions yet at onMount time.
     // flushPendingHistory() is called by WaterfallDisplay after the first resize rAF.
@@ -2199,6 +2208,66 @@ export class SdrEngine {
       this.originFftDongle = '';
       this.maybeStartEdge(store.activeDongleId());
     }
+  }
+
+  /**
+   * Tune to the strongest bin inside the current filter passband. The peak is
+   * computed by the spectrum worker with the exact same pixel mapping as the
+   * blue frequency tag, so the dial lands where that tag says the peak is.
+   */
+  autoTunePeak(): boolean {
+    if (this.spectrumWorker) {
+      this.spectrumWorker.postMessage({
+        type: 'auto-tune',
+        tuneOffset: store.tuneOffset(),
+        bandwidth: store.bandwidth(),
+        sampleRate: store.sampleRate(),
+        sideband: DEMOD_MODES[store.mode()]?.sideband ?? 'both',
+        centerFrequency: store.centerFrequency(),
+      });
+      return true;
+    }
+    return this.autoTunePeakFromBins();
+  }
+
+  /** Fallback when the spectrum worker is unavailable. */
+  private autoTunePeakFromBins(): boolean {
+    const frames = this.fftBuffer.getFrames();
+    if (frames.length === 0) return false;
+    const fft = frames[frames.length - 1];
+    const bins = fft.length;
+    if (bins < 2) return false;
+
+    const sampleRate = store.sampleRate();
+    if (sampleRate <= 0) return false;
+
+    const offset = store.tuneOffset();
+    const bandwidth = Math.max(1, store.bandwidth());
+    const sideband = DEMOD_MODES[store.mode()]?.sideband ?? 'both';
+
+    // Passband edges in dongle-offset Hz, then in FFT bins. The FFT is
+    // DC-centred: bin 0 is -fs/2, the last bin is +fs/2.
+    const lowHz = sideband === 'upper' ? offset : sideband === 'lower' ? offset - bandwidth : offset - bandwidth / 2;
+    const highHz = sideband === 'lower' ? offset : sideband === 'upper' ? offset + bandwidth : offset + bandwidth / 2;
+    const start = Math.max(0, Math.floor((lowHz / sampleRate + 0.5) * bins));
+    const end = Math.min(bins - 1, Math.ceil((highHz / sampleRate + 0.5) * bins));
+    if (end < start) return false;
+
+    let bestDb = -Infinity;
+    let bestBin = -1;
+    for (let i = start; i <= end; i++) {
+      const db = fft[i];
+      if (Number.isFinite(db) && db > bestDb) {
+        bestDb = db;
+        bestBin = i;
+      }
+    }
+    if (bestBin < 0) return false;
+
+    const frac = (bestBin + 0.5) / bins;
+    const hz = store.centerFrequency() + (frac - 0.5) * sampleRate;
+    this.tune(Math.round(hz - store.centerFrequency()));
+    return true;
   }
 
   tune(offsetHz: number): void {

@@ -80,6 +80,99 @@ export class SpectrumRenderer {
   get isZoomed(): boolean { return this.zoomStart > 0 || this.zoomEnd < 1; }
   getZoom(): [number, number] { return [this.zoomStart, this.zoomEnd]; }
 
+  /** Pixel bounds of the current tuner passband, zoom-aware. */
+  private passbandPixels(
+    offset: number,
+    bandwidth: number,
+    sampleRate: number,
+    sideband: 'both' | 'upper' | 'lower' | 'none',
+  ): { centerX: number; left: number; right: number } {
+    const w = this.canvas.width;
+    const span = Math.max(1e-9, this.zoomEnd - this.zoomStart);
+    const normFull = (offset / sampleRate) + 0.5;
+    const centerX = ((normFull - this.zoomStart) / span) * w;
+    const bwPx = ((bandwidth / sampleRate) / span) * w;
+
+    let left: number;
+    let right: number;
+    if (sideband === 'upper') {
+      left = centerX;
+      right = centerX + bwPx;
+    } else if (sideband === 'lower') {
+      left = centerX - bwPx;
+      right = centerX;
+    } else {
+      left = centerX - bwPx / 2;
+      right = centerX + bwPx / 2;
+    }
+    return { centerX, left, right };
+  }
+
+  /**
+   * Recompute the strongest passband bin from the last drawn pixel buffer.
+   * This is the exact value used by the blue frequency tag, so auto-tune and
+   * the tag always agree.
+   */
+  private updatePassbandPeak(
+    offset: number,
+    bandwidth: number,
+    sampleRate: number,
+    sideband: 'both' | 'upper' | 'lower' | 'none',
+    centerFrequency?: number,
+  ): void {
+    this.peakTrackValid = false;
+    if (centerFrequency == null || !this._pixelDbBuf || sampleRate <= 0) return;
+
+    const w = this.canvas.width;
+    const { left, right } = this.passbandPixels(offset, bandwidth, sampleRate, sideband);
+    const buf = this._pixelDbBuf;
+    const scanStart = Math.max(0, Math.ceil(left));
+    const scanEnd = Math.min(w - 1, Math.floor(right));
+    if (scanEnd < scanStart) return;
+
+    let maxDb = -Infinity;
+    let maxX = scanStart;
+    for (let x = scanStart; x <= scanEnd; x++) {
+      if (buf[x] > maxDb) {
+        maxDb = buf[x];
+        maxX = x;
+      }
+    }
+
+    // Estimate the noise floor from the quiet quartile of the whole view;
+    // the peak itself is restricted to the tuner passband above.
+    const noiseSamples: number[] = [];
+    for (let x = 0; x < w; x += 8) noiseSamples.push(buf[x]);
+    noiseSamples.sort((a, b) => a - b);
+    const noise = noiseSamples[Math.floor(noiseSamples.length * 0.25)] ?? this.minDb;
+    const localSnr = maxDb - noise;
+    if (localSnr < 4) return;
+
+    const viewSpan = this.zoomEnd - this.zoomStart;
+    const frac = this.zoomStart + (maxX / Math.max(1, w - 1)) * viewSpan;
+    this.peakTrackHz = centerFrequency + (frac - 0.5) * sampleRate;
+    this.peakTrackSnr = localSnr;
+    this.peakTrackValid = true;
+  }
+
+  /**
+   * Recompute and return the blue tag's passband peak immediately. Used by
+   * auto-tune so the dial lands exactly where the tag says the peak is.
+   */
+  trackPassbandPeak(
+    offset: number,
+    bandwidth: number,
+    sampleRate: number,
+    sideband: 'both' | 'upper' | 'lower' | 'none',
+    centerFrequency?: number,
+  ): { hz: number; snr: number } | null {
+    this.updatePassbandPeak(offset, bandwidth, sampleRate, sideband, centerFrequency);
+    this.lastPeakTrackAt = performance.now();
+    return this.peakTrackValid
+      ? { hz: this.peakTrackHz, snr: this.peakTrackSnr }
+      : null;
+  }
+
   constructor(
     private canvas: OffscreenCanvas,
     minDb: number = -120,
@@ -401,23 +494,7 @@ export class SpectrumRenderer {
 
     // Convert frequency offset to canvas pixel — zoom-aware.
     // SSB puts the dial/carrier at one edge of the passband.
-    const normFull   = (offset / sampleRate) + 0.5;
-    const normZoomed = (normFull - this.zoomStart) / (this.zoomEnd - this.zoomStart);
-    const centerX    = normZoomed * w;
-    const bwPx       = ((bandwidth / sampleRate) / (this.zoomEnd - this.zoomStart)) * w;
-
-    let left: number;
-    let right: number;
-    if (sideband === 'upper') {
-      left = centerX;
-      right = centerX + bwPx;
-    } else if (sideband === 'lower') {
-      left = centerX - bwPx;
-      right = centerX;
-    } else {
-      left = centerX - bwPx / 2;
-      right = centerX + bwPx / 2;
-    }
+    const { centerX, left, right } = this.passbandPixels(offset, bandwidth, sampleRate, sideband);
 
     // Draw bandwidth rectangle
     ctx.fillStyle = 'rgba(74, 163, 255, 0.22)';
@@ -450,37 +527,7 @@ export class SpectrumRenderer {
       const now = performance.now();
       if (now - this.lastPeakTrackAt >= 1000) {
         this.lastPeakTrackAt = now;
-        const buf = this._pixelDbBuf;
-        const scanStart = Math.max(0, Math.ceil(left));
-        const scanEnd = Math.min(w - 1, Math.floor(right));
-
-        this.peakTrackValid = false;
-        if (scanEnd >= scanStart) {
-          let maxDb = -Infinity;
-          let maxX = scanStart;
-          for (let x = scanStart; x <= scanEnd; x++) {
-            if (buf[x] > maxDb) {
-              maxDb = buf[x];
-              maxX = x;
-            }
-          }
-
-          // Estimate the noise floor from the quiet quartile of the whole view;
-          // the peak itself is restricted to the tuner passband above.
-          const noiseSamples: number[] = [];
-          for (let x = 0; x < w; x += 8) noiseSamples.push(buf[x]);
-          noiseSamples.sort((a, b) => a - b);
-          const noise = noiseSamples[Math.floor(noiseSamples.length * 0.25)] ?? this.minDb;
-          const localSnr = maxDb - noise;
-
-          if (localSnr >= 4) {
-            const viewSpan = this.zoomEnd - this.zoomStart;
-            const frac = this.zoomStart + (maxX / Math.max(1, w - 1)) * viewSpan;
-            this.peakTrackHz = centerFrequency + (frac - 0.5) * sampleRate;
-            this.peakTrackSnr = localSnr;
-            this.peakTrackValid = true;
-          }
-        }
+        this.updatePassbandPeak(offset, bandwidth, sampleRate, sideband, centerFrequency);
       }
     }
 

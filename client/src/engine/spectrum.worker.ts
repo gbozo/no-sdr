@@ -37,6 +37,12 @@
 //   { type: 'reset-zoom' }
 //   { type: 'resize', width: number, height: number, dpr: number }
 //   { type: 'clear' }
+//
+//   { type: 'auto-tune', tuneOffset: number, bandwidth: number,
+//     sampleRate: number, sideband?: 'both'|'upper'|'lower'|'none',
+//     centerFrequency?: number }
+//
+// (worker → main) { type: 'auto-tune-peak', hz: number | null, snr: number }
 // ============================================================
 
 import { SpectrumRenderer } from './spectrum.js';
@@ -157,6 +163,22 @@ self.onmessage = (e: MessageEvent) => {
 
     case 'clear': {
       renderer?.clear();
+      break;
+    }
+
+    case 'auto-tune': {
+      const peak = renderer?.trackPassbandPeak(
+        msg.tuneOffset as number,
+        msg.bandwidth as number,
+        msg.sampleRate as number,
+        (msg.sideband as 'both' | 'upper' | 'lower' | 'none' | undefined) ?? 'both',
+        msg.centerFrequency as number | undefined,
+      );
+      self.postMessage({
+        type: 'auto-tune-peak',
+        hz: peak?.hz ?? null,
+        snr: peak?.snr ?? 0,
+      });
       break;
     }
   }
