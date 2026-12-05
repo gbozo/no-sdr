@@ -4,7 +4,7 @@
 
 import { Component, Show, For, createSignal, createMemo, onMount, onCleanup } from 'solid-js';
 import { adminStore, DongleConfig, DongleProfile, SourceConfig, UsbDevice } from '../admin-store';
-import { PROFILE_PRESETS, PRESET_CATEGORIES, type PresetCategory } from '~/shared/profile-presets';
+import { PROFILE_PRESETS, PRESET_CATEGORIES, TYPICAL_AMATEUR_PRESETS, type PresetCategory, type ProfilePreset } from '~/shared/profile-presets';
 import { DEMOD_MODES } from '~/shared/modes';
 import { formatFrequency } from '~/shared/modes';
 
@@ -256,6 +256,8 @@ const DongleEditor: Component<{
   const [editing, setEditing] = createSignal(false);
   const [localState, setLocalState] = createSignal<Partial<DongleConfig>>({});
   const [confirmDelete, setConfirmDelete] = createSignal(false);
+  const [confirmClearProfiles, setConfirmClearProfiles] = createSignal(false);
+  const [bulkBusy, setBulkBusy] = createSignal(false);
   const [presetOpen, setPresetOpen] = createSignal(false);
   const [action, setAction] = createSignal<'start' | 'stop' | null>(null);
   const [actionError, setActionError] = createSignal('');
@@ -363,13 +365,14 @@ const DongleEditor: Component<{
     props.onBack();
   }
 
-  async function handleAddProfile(preset?: any) {
-    const d = dongle();
-    if (!d) return;
-    const id = `profile-${Date.now().toString(36)}`;
+  function presetProfile(
+    d: DongleConfig,
+    preset: ProfilePreset,
+    id: string,
+  ): Partial<DongleProfile> {
     const rates = sampleRatesFor(d.source?.type, d.source?.settings);
-    const presetRate = preset?.sampleRate;
-    const profile: Partial<DongleProfile> = preset ? {
+    const presetRate = preset.sampleRate;
+    return {
       id,
       name: preset.name,
       centerFrequency: preset.centerFrequency,
@@ -385,28 +388,73 @@ const DongleEditor: Component<{
       directSampling: preset.directSampling ?? 0,
       description: preset.description,
       dongleId: d.id,
-    } : {
-      id,
-      name: 'New Profile',
-      centerFrequency: 100000000,
-      sampleRate: rates[0],
-      bandwidth: 12500,
-      mode: 'nfm',
-      gain: 0,
-      fftSize: 2048,
-      fftFps: 25,
-      tuneOffset: 0,
-      ppmCorrection: null,
-      tuningStep: 1000,
-      directSampling: 0,
-      description: '',
-      dongleId: d.id,
     };
+  }
+
+  async function handleAddProfile(preset?: ProfilePreset) {
+    const d = dongle();
+    if (!d) return;
+    const id = `profile-${Date.now().toString(36)}`;
+    const rates = sampleRatesFor(d.source?.type, d.source?.settings);
+    const profile: Partial<DongleProfile> = preset
+      ? presetProfile(d, preset, id)
+      : {
+          id,
+          name: 'New Profile',
+          centerFrequency: 100000000,
+          sampleRate: rates[0],
+          bandwidth: 12500,
+          mode: 'nfm',
+          gain: 0,
+          fftSize: 2048,
+          fftFps: 25,
+          tuneOffset: 0,
+          ppmCorrection: null,
+          tuningStep: 1000,
+          directSampling: 0,
+          description: '',
+          dongleId: d.id,
+        };
     const ok = await adminStore.createProfile(d.id, profile);
     if (ok) {
       adminStore.setSelectedProfileId(id);
     }
     setPresetOpen(false);
+  }
+
+  async function handleAddAmateurPresets() {
+    const d = dongle();
+    if (!d || bulkBusy()) return;
+    setBulkBusy(true);
+    try {
+      const existing = new Set((d.profiles || []).map((p) => p.name));
+      let lastId: string | null = null;
+      let seq = 0;
+      for (const preset of TYPICAL_AMATEUR_PRESETS) {
+        if (existing.has(preset.name)) continue;
+        const id = `profile-${Date.now().toString(36)}-${seq++}`;
+        const ok = await adminStore.createProfile(d.id, presetProfile(d, preset, id));
+        if (ok) lastId = id;
+      }
+      if (lastId) adminStore.setSelectedProfileId(lastId);
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleClearProfiles() {
+    const d = dongle();
+    if (!d || bulkBusy()) return;
+    setBulkBusy(true);
+    try {
+      for (const profile of [...(d.profiles || [])]) {
+        await adminStore.deleteProfile(d.id, profile.id);
+      }
+      adminStore.setSelectedProfileId(null);
+    } finally {
+      setBulkBusy(false);
+      setConfirmClearProfiles(false);
+    }
   }
 
   function updateLocal<K extends keyof DongleConfig>(key: K, value: DongleConfig[K]) {
@@ -1179,19 +1227,56 @@ const DongleEditor: Component<{
             <div class="border-t border-border/40 pt-6">
               <div class="flex items-center justify-between mb-3">
                 <h4 class="text-[12px] font-mono uppercase tracking-wider text-text-secondary">Profiles</h4>
-                <div class="flex items-center gap-2">
-                  <div class="relative">
-                    <button onClick={() => setPresetOpen(!presetOpen())}
-                      class="mil-btn text-[10px] px-2 py-1">
-                      + From Preset
-                    </button>
-                    <Show when={presetOpen()}>
-                      <PresetDropdown onSelect={handleAddProfile} onClose={() => setPresetOpen(false)} />
-                    </Show>
-                  </div>
-                  <button onClick={() => handleAddProfile()} class="mil-btn text-[10px] px-2 py-1">+ Blank</button>
+                <div class="flex items-center gap-2 flex-wrap justify-end">
+                  <Show when={confirmClearProfiles()} fallback={
+                    <div class="flex items-center gap-2 flex-wrap justify-end">
+                      <button
+                        onClick={handleAddAmateurPresets}
+                        disabled={bulkBusy()}
+                        class="mil-btn text-[10px] px-2 py-1 disabled:opacity-40"
+                        title="Add 160m–10m, 6m, 2m and 70cm band profiles; existing names are skipped"
+                      >
+                        {bulkBusy() ? 'Adding…' : '+ Typical Amateur'}
+                      </button>
+                      <button
+                        onClick={() => setConfirmClearProfiles(true)}
+                        disabled={bulkBusy() || !(d().profiles?.length)}
+                        class="text-[10px] font-mono px-2 py-1 border border-red-500/60 text-red-400 rounded-sm hover:bg-red-500/10 disabled:opacity-40"
+                        title="Remove every profile from this dongle"
+                      >
+                        Clear All
+                      </button>
+                      <div class="relative">
+                        <button onClick={() => setPresetOpen(!presetOpen())}
+                          class="mil-btn text-[10px] px-2 py-1">
+                          + From Preset
+                        </button>
+                        <Show when={presetOpen()}>
+                          <PresetDropdown onSelect={handleAddProfile} onClose={() => setPresetOpen(false)} />
+                        </Show>
+                      </div>
+                      <button onClick={() => handleAddProfile()} class="mil-btn text-[10px] px-2 py-1">+ Blank</button>
+                    </div>
+                  }>
+                    <div class="flex items-center gap-2 flex-wrap justify-end">
+                      <span class="text-[10px] font-mono text-red-400">
+                        Remove all {d().profiles?.length || 0} profiles?
+                      </span>
+                      <button onClick={handleClearProfiles} disabled={bulkBusy()}
+                        class="text-[10px] font-mono px-2 py-1 border border-red-500 text-red-400 rounded-sm hover:bg-red-500/20">
+                        Confirm
+                      </button>
+                      <button onClick={() => setConfirmClearProfiles(false)}
+                        class="text-[10px] font-mono px-2 py-1 border border-border text-text-dim rounded-sm">
+                        Cancel
+                      </button>
+                    </div>
+                  </Show>
                 </div>
               </div>
+              <p class="text-[9px] font-mono text-text-muted -mt-1 mb-3">
+                Typical Amateur adds 160m–10m, 6m, 2m and 70cm; names already on this dongle are skipped.
+              </p>
 
               <ProfileList
                 profiles={d().profiles || []}

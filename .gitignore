@@ -23,6 +23,9 @@ Thumbs.db
 *.log
 logs/
 
+# Runtime IQ recordings
+serverrs/recordings/
+
 # Downloaded reference data
 config/aviation/
 config/aircraft/
