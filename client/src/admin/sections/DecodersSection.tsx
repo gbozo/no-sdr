@@ -5,6 +5,7 @@
 import { Component, For, Show, createEffect, createSignal, onMount } from 'solid-js';
 import {
   adminStore,
+  type DecoderCatalogFrequency,
   type DecoderConfig,
   type DecoderModeInfo,
 } from '../admin-store';
@@ -87,18 +88,31 @@ const DecodersSection: Component = () => {
   const [purgeDays, setPurgeDays] = createSignal(7);
   const [purgeMessage, setPurgeMessage] = createSignal('');
   const [adding, setAdding] = createSignal(false);
+  const [addFrequencyHz, setAddFrequencyHz] = createSignal(0);
 
   const modes = () => adminStore.decoderModes();
   const decoders = () => adminStore.decoders();
   const dongles = () => adminStore.dongles();
   const summary = () => adminStore.decoderSummary();
   const server = () => adminStore.serverConfig();
+  const catalog = () => adminStore.decoderCatalog();
 
   const modeInfo = (mode: string): DecoderModeInfo | undefined =>
     modes().find((info) => info.mode === mode);
 
+  /** Calling frequencies from the read-only decoder catalogue. */
+  const usualFrequencies = (mode: string): DecoderCatalogFrequency[] =>
+    catalog()?.modes.find((entry) => entry.mode === mode)?.frequencies ?? [];
+
+  const frequencyLabel = (hz: number): string =>
+    hz >= 1_000_000
+      ? `${(hz / 1_000_000).toFixed(6)} MHz`
+      : hz >= 1_000
+        ? `${(hz / 1_000).toFixed(3)} kHz`
+        : `${hz.toFixed(0)} Hz`;
+
   const commonModes = () =>
-    ['ft8', 'ft4', 'ft2', 'wspr', 'js8', 'adsb'].filter((mode) =>
+    ['ft8', 'ft4', 'ft2', 'wspr', 'js8', 'adsb', 'wefax'].filter((mode) =>
       modes().some((info) => info.mode === mode),
     );
 
@@ -111,6 +125,18 @@ const DecodersSection: Component = () => {
     const preferred = commonModes()[0] ?? list[0]?.mode ?? '';
     if (preferred !== current) setAddMode(preferred);
   });
+
+  // Give the add form a sane starting frequency once a mode is selected. It
+  // remains editable below, and a usual-frequency selection replaces it.
+  createEffect(() => {
+    const info = modeInfo(addMode());
+    if (info && addFrequencyHz() === 0) setAddFrequencyHz(info.defaultFrequencyHz);
+  });
+
+  const frequencySelectValue = (mode: string, hz: number): string =>
+    usualFrequencies(mode).some((f) => f.hz === hz) ? String(hz) : '';
+
+  const addUsualFreqValue = (): string => frequencySelectValue(addMode(), addFrequencyHz());
 
   async function loadRecent(): Promise<void> {
     setRecentLoading(true);
@@ -131,23 +157,30 @@ const DecodersSection: Component = () => {
 
   onMount(() => {
     adminStore.loadDecoders();
+    void adminStore.loadDecoderCatalog();
     loadRecent();
   });
 
-  const newDecoder = (mode: DecoderModeInfo): Partial<DecoderConfig> => ({
+  const newDecoder = (
+    mode: DecoderModeInfo,
+    frequencyHz = mode.defaultFrequencyHz,
+  ): Partial<DecoderConfig> => ({
     enabled: true,
     dongleId: dongles()[0]?.id ?? '',
     mode: mode.mode,
-    frequencyHz: mode.defaultFrequencyHz,
+    frequencyHz,
     bandwidthHz: mode.defaultBandwidthHz,
     retentionDays: 0,
   });
 
-  async function addDecoder(mode: DecoderModeInfo): Promise<void> {
+  async function addDecoder(
+    mode: DecoderModeInfo,
+    frequencyHz = mode.defaultFrequencyHz,
+  ): Promise<void> {
     if (!mode || adding()) return;
     setAdding(true);
     setPurgeMessage('');
-    await adminStore.createDecoder(newDecoder(mode));
+    await adminStore.createDecoder(newDecoder(mode, frequencyHz));
     setAdding(false);
   }
 
@@ -170,9 +203,9 @@ const DecodersSection: Component = () => {
           </h2>
           <p class="text-[10px] font-mono text-text-dim max-w-2xl">
             Decode digital modes continuously, independently of connected
-            listeners. Only message-producing modes are listed; continuous text
-            modes such as RTTY and image modes stay foreground-only. Results are
-            stored in SQLite and shared with the client decoder workspace.
+            listeners. Message modes are stored in history; WEFAX is available
+            as a live image decoder without history. Continuous text modes and
+            SSTV/HELL remain foreground-only.
           </p>
         </div>
         <div class="flex items-center gap-2 shrink-0">
@@ -326,6 +359,28 @@ const DecodersSection: Component = () => {
 
                     <div class="flex flex-col gap-1">
                       <FieldLabel>Frequency</FieldLabel>
+                      <select
+                        class="admin-input"
+                        value={frequencySelectValue(decoder.mode, decoder.frequencyHz)}
+                        onChange={(event) => {
+                          const hz = Number.parseFloat(event.currentTarget.value);
+                          if (Number.isFinite(hz) && hz > 0) {
+                            adminStore.updateDecoder(decoder.id, {
+                              frequencyHz: Math.round(hz),
+                            });
+                          }
+                        }}
+                        title="Usual frequencies for this mode"
+                      >
+                        <option value="">Custom / typical…</option>
+                        <For each={usualFrequencies(decoder.mode)}>
+                          {(frequency) => (
+                            <option value={String(frequency.hz)}>
+                              {frequency.label} — {frequencyLabel(frequency.hz)}
+                            </option>
+                          )}
+                        </For>
+                      </select>
                       <FrequencyField
                         value={decoder.frequencyHz}
                         onCommit={(hz) =>
@@ -432,7 +487,12 @@ const DecodersSection: Component = () => {
           <select
             class="admin-input w-44"
             id="decoder-add-mode"
-            onChange={(event) => setAddMode(event.currentTarget.value)}
+            onChange={(event) => {
+              const mode = event.currentTarget.value;
+              setAddMode(mode);
+              const info = modeInfo(mode);
+              if (info) setAddFrequencyHz(info.defaultFrequencyHz);
+            }}
           >
             <For each={modes()}>
               {(mode) => (
@@ -442,18 +502,40 @@ const DecodersSection: Component = () => {
               )}
             </For>
           </select>
+          <select
+            class="admin-input w-56"
+            value={addUsualFreqValue()}
+            onChange={(event) => {
+              const hz = Number.parseFloat(event.currentTarget.value);
+              if (Number.isFinite(hz) && hz > 0) setAddFrequencyHz(Math.round(hz));
+            }}
+            title="Usual frequencies for this mode"
+          >
+            <option value="">Custom / typical…</option>
+            <For each={usualFrequencies(addMode())}>
+              {(frequency) => (
+                <option value={String(frequency.hz)}>
+                  {frequency.label} — {frequencyLabel(frequency.hz)}
+                </option>
+              )}
+            </For>
+          </select>
+          <FrequencyField
+            value={addFrequencyHz()}
+            onCommit={(hz) => setAddFrequencyHz(hz)}
+          />
           <button
             class="px-3 py-1 text-[10px] font-mono uppercase rounded border border-accent/40 text-accent hover:bg-accent hover:text-text-inverse transition-colors disabled:opacity-40"
             disabled={adding() || dongles().length === 0}
             onClick={() => {
               const info = modeInfo(addMode());
-              if (info) addDecoder(info);
+              if (info) addDecoder(info, addFrequencyHz() || info.defaultFrequencyHz);
             }}
           >
             {adding() ? 'Adding…' : 'Add decoder'}
           </button>
           <span class="text-[9px] font-mono text-text-dim">
-            Typical frequency and bandwidth are filled automatically.
+            Pick a calling frequency or type one; bandwidth follows the mode.
           </span>
         </div>
       </div>

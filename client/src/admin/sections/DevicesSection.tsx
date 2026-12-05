@@ -7,6 +7,8 @@ import { adminStore, DongleConfig, DongleProfile, SourceConfig, UsbDevice } from
 import { PROFILE_PRESETS, PRESET_CATEGORIES, TYPICAL_AMATEUR_PRESETS, type PresetCategory, type ProfilePreset } from '~/shared/profile-presets';
 import { DEMOD_MODES } from '~/shared/modes';
 import { formatFrequency } from '~/shared/modes';
+import { ProfileFrequencyRibbon, type ProfileBand } from './ProfileFrequencyRibbon.js';
+import DongleIcon from '../../components/DongleIcon.js';
 
 // ---- Valid source types ----
 const SOURCE_TYPES = [
@@ -207,6 +209,9 @@ const DongleList: Component<{ onSelect: (id: string) => void; onAdd: () => void 
               <div class={`w-2 h-2 rounded-full shrink-0 ${
                 STATUS_DOT[dongleStatus(dongle)]
               } ${dongleStatus(dongle) === 'running' ? 'animate-pulse' : ''}`} />
+              <div class="shrink-0 w-11 h-11 rounded-md border border-border/40 bg-[#070b12] flex items-center justify-center p-1">
+                <DongleIcon type={dongle.source?.type} size={36} />
+              </div>
               {/* Info */}
               <div class="flex-1 min-w-0">
                 <div class="flex items-center gap-2">
@@ -511,6 +516,9 @@ const DongleEditor: Component<{
                 <div class={`w-2.5 h-2.5 rounded-full ${
                   STATUS_DOT[dongleStatus(d())]
                 } ${dongleStatus(d()) === 'running' ? 'animate-pulse' : ''}`} />
+                <div class="shrink-0 w-12 h-12 rounded-md border border-border/40 bg-[#070b12] flex items-center justify-center p-1.5">
+                  <DongleIcon type={d().source?.type} size={40} />
+                </div>
                 <h3 class="text-sm font-mono text-text-primary">{d().name}</h3>
                 <StatusBadge status={dongleStatus(d())} />
                 <Show when={d().state?.status && !['running', 'stopped', 'disabled'].includes(d().state!.status)}>
@@ -706,13 +714,10 @@ const DongleEditor: Component<{
                 <Show when={isRtlSource(sourceType())}>
                   <FieldGroup label="Direct Sampling">
                     <Show when={editing()} fallback={<ValueDisplay value={directSamplingLabel(d().directSampling)} />}>
-                      <select value={String(current().directSampling || 0)}
-                        onChange={(e) => updateLocal('directSampling', parseInt(e.currentTarget.value))}
-                        class="admin-input">
-                        <option value="0">Off</option>
-                        <option value="1">I-ADC</option>
-                        <option value="2">Q-ADC</option>
-                      </select>
+                      <DirectSamplingDial
+                        value={current().directSampling || 0}
+                        onChange={(value) => updateLocal('directSampling', value)}
+                      />
                     </Show>
                   </FieldGroup>
                 </Show>
@@ -1385,18 +1390,66 @@ const ProfileEditor: Component<{
 }> = (props) => {
   const [local, setLocal] = createSignal<Partial<DongleProfile>>({ ...props.profile });
   const [confirmDelete, setConfirmDelete] = createSignal(false);
+  const [bands, setBands] = createSignal<ProfileBand[]>([]);
   const dongleType = () => adminStore.getSelectedDongle()?.source?.type;
   const dongleSettings = () => adminStore.getSelectedDongle()?.source?.settings;
   const dongleRate = () => adminStore.getSelectedDongle()?.sampleRate || 0;
+  const maxProfileRate = () => {
+    const limit = dongleRate();
+    if (limit > 0) return limit;
+    return Math.max(...sampleRatesFor(dongleType(), dongleSettings()), 0);
+  };
+
+  onMount(() => {
+    // The public band plan is the same one the receiver displays; fetch it once
+    // for this editor rather than duplicating band data in the admin bundle.
+    const loadBands = async () => {
+      try {
+        const region = adminStore.serverConfig().bandplanRegion;
+        const query = region ? `?region=${encodeURIComponent(region)}` : '';
+        const res = await fetch(`/api/bandplan${query}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        setBands(Array.isArray(data.bands) ? data.bands : []);
+      } catch {
+        // The ribbon still works without band-plan segments.
+      }
+    };
+    void loadBands();
+  });
 
   function update<K extends keyof DongleProfile>(key: K, value: DongleProfile[K]) {
     setLocal(prev => ({ ...prev, [key]: value }));
   }
 
+  const fftSizeIndex = () => {
+    const value = local().fftSize || 2_048;
+    let index = 0;
+    let distance = Infinity;
+    for (let i = 0; i < PROFILE_FFT_SIZES.length; i += 1) {
+      const candidate = Math.abs(PROFILE_FFT_SIZES[i] - value);
+      if (candidate < distance) {
+        index = i;
+        distance = candidate;
+      }
+    }
+    return index;
+  };
+
+  const fftResolution = () => {
+    const rate = local().sampleRate || sampleRatesFor(dongleType(), dongleSettings())[0] || 0;
+    const bins = local().fftSize || 2_048;
+    return bins > 0 ? rate / bins : 0;
+  };
+
   async function save() {
     const dongle = adminStore.getSelectedDongle();
     if (!dongle) return;
-    const updates = local();
+    const updates = { ...local() };
+    const limit = maxProfileRate();
+    if (limit > 0 && updates.sampleRate && updates.sampleRate > limit) {
+      updates.sampleRate = limit;
+    }
     await adminStore.updateProfile(dongle.id, props.profile.id, updates);
     props.onBack();
   }
@@ -1418,6 +1471,25 @@ const ProfileEditor: Component<{
           <button onClick={props.onBack} class="mil-btn text-[10px] px-2 py-1">Cancel</button>
         </div>
       </div>
+
+      <ProfileFrequencyRibbon
+        centerHz={local().centerFrequency || 0}
+        sampleRate={local().sampleRate || 0}
+        maxSampleRate={maxProfileRate()}
+        supportedRates={sampleRatesFor(dongleType(), dongleSettings())}
+        bandwidth={local().bandwidth || 0}
+        bands={bands()}
+        onChange={(patch) => {
+          if (patch.centerFrequency !== undefined) {
+            update('centerFrequency', Math.max(0, Math.round(patch.centerFrequency)));
+          }
+          if (patch.sampleRate !== undefined) {
+            const limit = maxProfileRate();
+            const next = limit > 0 ? Math.min(patch.sampleRate, limit) : patch.sampleRate;
+            update('sampleRate', Math.max(0, next));
+          }
+        }}
+      />
 
       <div class="border border-border/40 rounded-md bg-sdr-surface/30 p-4 space-y-4">
         {/* Basic */}
@@ -1457,44 +1529,59 @@ const ProfileEditor: Component<{
           </FieldGroup>
         </div>
 
-        {/* Sample Rate & FFT */}
-        <div class="grid grid-cols-3 gap-4">
-          <FieldGroup label="Sample Rate">
-            <select value={String(local().sampleRate || sampleRatesFor(dongleType(), dongleSettings())[0])}
-              onChange={(e) => update('sampleRate', parseInt(e.currentTarget.value))}
-              class="admin-input w-full">
-              <For each={sampleRatesFor(dongleType(), dongleSettings())}>
-                {(rate) => <option value={String(rate)}>{formatSampleRate(rate)}</option>}
-              </For>
-            </select>
-            <span class="text-[9px] font-mono text-text-dim mt-0.5 block">
-              {dongleRate() <= 0
-                ? 'No dongle limit configured; the profile rate is used.'
-                : (local().sampleRate || 0) > dongleRate()
-                  ? `Capped at the dongle rate (${formatSampleRate(dongleRate())})`
-                  : `Dongle limit: ${formatSampleRate(dongleRate())}`}
-            </span>
-          </FieldGroup>
+        {/* FFT */}
+        <div class="grid grid-cols-2 gap-4">
           <FieldGroup label="FFT Size">
-            <select value={String(local().fftSize || 2048)}
-              onChange={(e) => update('fftSize', parseInt(e.currentTarget.value))}
-              class="admin-input w-full">
-              <option value="256">256</option>
-              <option value="512">512</option>
-              <option value="1024">1024</option>
-              <option value="2048">2048</option>
-              <option value="4096">4096</option>
-              <option value="8192">8192</option>
-              <option value="16384">16384</option>
-              <option value="32768">32768</option>
-              <option value="65536">65536</option>
-              <option value="131072">131072</option>
-            </select>
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-mono text-cyan tabular-nums">
+                {local().fftSize || 2_048}
+              </span>
+              <span class="text-[9px] font-mono text-text-dim">
+                {formatBinWidth(fftResolution())}
+              </span>
+            </div>
+            <input
+              type="range"
+              class="sdr-range w-full"
+              min="0"
+              max={PROFILE_FFT_SIZES.length - 1}
+              step="1"
+              value={fftSizeIndex()}
+              onInput={(e) => {
+                const index = Number.parseInt(e.currentTarget.value, 10);
+                const size = PROFILE_FFT_SIZES[index];
+                if (size) update('fftSize', size);
+              }}
+              aria-label="FFT size"
+            />
+            <div class="flex justify-between text-[8px] font-mono text-text-dim/70">
+              <span>fast</span>
+              <span>fine</span>
+            </div>
           </FieldGroup>
           <FieldGroup label="FFT FPS">
-            <input type="number" value={local().fftFps || 25} min={1} max={60}
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-mono text-cyan tabular-nums">
+                {local().fftFps || 25} fps
+              </span>
+              <span class="text-[9px] font-mono text-text-dim">
+                {local().fftFps ? `${(1000 / (local().fftFps || 25)).toFixed(1)} ms/frame` : ''}
+              </span>
+            </div>
+            <input
+              type="range"
+              class="sdr-range w-full"
+              min="1"
+              max="60"
+              step="1"
+              value={local().fftFps || 25}
               onInput={(e) => update('fftFps', parseInt(e.currentTarget.value) || 25)}
-              class="admin-input w-20" />
+              aria-label="FFT frames per second"
+            />
+            <div class="flex justify-between text-[8px] font-mono text-text-dim/70">
+              <span>1 fps</span>
+              <span>60 fps</span>
+            </div>
           </FieldGroup>
         </div>
 
@@ -1521,13 +1608,10 @@ const ProfileEditor: Component<{
         <div class="grid grid-cols-3 gap-4">
           <Show when={isRtlSource(dongleType())}>
             <FieldGroup label="Direct Sampling">
-              <select value={String(local().directSampling || 0)}
-                onChange={(e) => update('directSampling', parseInt(e.currentTarget.value))}
-                class="admin-input">
-                <option value="0">Off</option>
-                <option value="1">I-ADC</option>
-                <option value="2">Q-ADC</option>
-              </select>
+              <DirectSamplingDial
+                value={local().directSampling || 0}
+                onChange={(value) => update('directSampling', value)}
+              />
             </FieldGroup>
           </Show>
           <FieldGroup label="Oscillator Offset (Hz)">
@@ -1661,6 +1745,118 @@ const ToggleChip: Component<{ label: string; value: boolean; onChange: (v: boole
   </button>
 );
 
+/**
+ * RTL-SDR direct-sampling selector: a three-detent rotary switch.
+ *
+ * 0 = off, 1 = I-ADC, 2 = Q-ADC. Click/drag the knob or use the detent
+ * buttons; arrow keys step through the three states.
+ */
+const DirectSamplingDial: Component<{
+  value: number;
+  onChange: (value: number) => void;
+}> = (props) => {
+  let knobRef: HTMLDivElement | undefined;
+  const [pointerId, setPointerId] = createSignal<number | null>(null);
+  const labels = ['OFF', 'I-ADC', 'Q-ADC'];
+  const angles = [-55, 0, 55];
+  const value = () => Math.max(0, Math.min(2, props.value || 0));
+  const knobAngle = () => angles[value()];
+
+  const setFromPointer = (event: PointerEvent) => {
+    const rect = knobRef?.getBoundingClientRect();
+    if (!rect) return;
+    const dx = event.clientX - (rect.left + rect.width / 2);
+    const dy = event.clientY - (rect.top + rect.height / 2);
+    const angle = Math.max(-75, Math.min(75, (Math.atan2(dx, -dy) * 180) / Math.PI));
+    props.onChange(angle < -30 ? 0 : angle > 30 ? 2 : 1);
+  };
+
+  const onPointerDown = (event: PointerEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    knobRef?.setPointerCapture(event.pointerId);
+    setPointerId(event.pointerId);
+    setFromPointer(event);
+  };
+
+  const onPointerMove = (event: PointerEvent) => {
+    if (pointerId() === event.pointerId) setFromPointer(event);
+  };
+
+  const endPointer = (event: PointerEvent) => {
+    if (pointerId() !== event.pointerId) return;
+    knobRef?.releasePointerCapture(event.pointerId);
+    setPointerId(null);
+  };
+
+  return (
+    <div class="flex items-center gap-3">
+      <div
+        ref={knobRef}
+        class="relative h-14 w-14 shrink-0 rounded-full border border-border/60 bg-[#070b12] cursor-grab active:cursor-grabbing"
+        style={{ 'touch-action': 'none' }}
+        role="slider"
+        tabIndex={0}
+        aria-label="Direct sampling"
+        aria-valuemin={0}
+        aria-valuemax={2}
+        aria-valuenow={value()}
+        aria-valuetext={labels[value()]}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endPointer}
+        onPointerCancel={endPointer}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            props.onChange(Math.min(2, value() + 1));
+          } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+            event.preventDefault();
+            props.onChange(Math.max(0, value() - 1));
+          }
+        }}
+        title="Drag the dial or use the detent buttons"
+      >
+        <div class="absolute inset-1.5 rounded-full border border-border/30 bg-[radial-gradient(circle_at_35%_25%,#172435,#070b12_65%)]" />
+        <div
+          class="absolute left-1/2 top-1/2 h-5 w-0.5 bg-cyan shadow-[0_0_6px_rgba(34,211,238,0.8)]"
+          style={{
+            transform: `translate(-50%, -100%) rotate(${knobAngle()}deg)`,
+            'transform-origin': '50% 100%',
+          }}
+        />
+        <div class="absolute left-1/2 top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-cyan" />
+      </div>
+      <div class="min-w-0 space-y-1">
+        <div class="text-[10px] font-mono uppercase tracking-wider text-cyan">
+          {labels[value()]}
+        </div>
+        <div class="flex gap-1">
+          <For each={labels}>
+            {(label, index) => (
+              <button
+                type="button"
+                class={`px-1 py-0.5 text-[8px] font-mono uppercase rounded-sm border transition-colors ${
+                  value() === index()
+                    ? 'border-cyan/70 text-cyan bg-cyan/10'
+                    : 'border-border/50 text-text-dim hover:text-text-secondary'
+                }`}
+                onClick={() => props.onChange(index())}
+                aria-pressed={value() === index()}
+              >
+                {label}
+              </button>
+            )}
+          </For>
+        </div>
+        <div class="text-[8px] font-mono text-text-dim/70">
+          I/Q branch
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const StatusChip: Component<{ label: string; active?: boolean }> = (props) => (
   <span class={`px-2 py-0.5 text-[9px] font-mono uppercase tracking-wider rounded-sm border ${
     props.active ? 'border-cyan/40 text-cyan/80 bg-cyan/5' : 'border-border text-text-dim'
@@ -1747,6 +1943,7 @@ const RTL_SAMPLE_RATES = [
   960_000, 1_024_000, 1_200_000, 1_440_000, 1_536_000, 1_800_000, 1_920_000, 2_048_000, 2_096_000,
   2_400_000, 2_560_000, 2_880_000, 3_200_000,
 ];
+const PROFILE_FFT_SIZES = [256, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072];
 const HACKRF_SAMPLE_RATES = [2_000_000, 4_000_000, 8_000_000, 10_000_000, 12_500_000, 16_000_000, 20_000_000];
 const AIRSPY_SAMPLE_RATES = [2_500_000, 3_000_000, 6_000_000, 10_000_000];
 const AIRSPY_HF_SAMPLE_RATES = [192_000, 228_000, 256_000, 384_000, 456_000, 650_000, 768_000, 912_000];
@@ -1795,6 +1992,13 @@ function formatSampleRate(rate: number): string {
   }
   if (rate >= 1_000) return `${(rate / 1_000).toFixed(1).replace(/\.0$/, '')} kSPS`;
   return `${rate} SPS`;
+}
+
+function formatBinWidth(hz: number): string {
+  if (!Number.isFinite(hz) || hz <= 0) return '—';
+  if (hz >= 1_000) return `${(hz / 1_000).toFixed(2)} kHz/bin`;
+  if (hz >= 1) return `${hz.toFixed(1)} Hz/bin`;
+  return `${(hz * 1_000).toFixed(1)} mHz/bin`;
 }
 
 function directSamplingLabel(val: number): string {
