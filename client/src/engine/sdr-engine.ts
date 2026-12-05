@@ -29,6 +29,7 @@ import {
   type DecoderScopeFrame,
   type AnalysisScopeFrame,
   DEMOD_MODES,
+  DIGITAL_MODES,
   ImaAdpcmDecoder,
   decodeFftAdpcm,
   FFT_HISTORY_CODEC_NONE,
@@ -2370,6 +2371,19 @@ export class SdrEngine {
       store.setDecoderPanelOpen(true);
     }
     store.setDecoderMode(next);
+    // A foreground decoder has a natural audio base mode (USB for FT8/WEFAX,
+    // NFM for AIS/APRS, ...). Applying it keeps the main waterfall's passband
+    // window on the correct side of the dial instead of leaving the previous
+    // mode's window in place.
+    if (next) {
+      const info = DIGITAL_MODES[next as keyof typeof DIGITAL_MODES];
+      if (info?.baseDemod && info.baseDemod !== store.mode()) {
+        this.setMode(info.baseDemod);
+      }
+      if (info?.baseDemod && info.bandwidth > 0) {
+        this.setBandwidth(info.bandwidth);
+      }
+    }
     this.clearDecoderScope();
     store.clearDecoderMessages();
     store.clearDecoderState();

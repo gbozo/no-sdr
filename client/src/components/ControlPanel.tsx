@@ -12,6 +12,7 @@ import { getPaletteNames } from '../engine/palettes.js';
 import type { ModQuality } from '../engine/analysis.js';
 import FrequencyDisplay from './FrequencyDisplay.js';
 import PanelDragHandle from './PanelDragHandle.js';
+import DongleIcon from './DongleIcon.js';
 import { usePanelState } from '../lib/panels.js';
 
 const ControlPanel: Component<{ mobileSignal?: boolean }> = (props) => {
@@ -376,6 +377,7 @@ const AudioSpectrum: Component<{ audioOpen: () => boolean }> = (props) => {
 export const DongleProfileSelector: Component = () => {
   const [open, setOpen] = createSignal(false);
   const [profileMap, setProfileMap] = createSignal<Record<string, DongleProfile[]>>({});
+  const activeDongle = () => store.dongles().find((dongle) => dongle.id === store.activeDongleId());
 
   // Fetch profiles for a dongle and merge into the map
   const fetchProfiles = async (dongleId: string) => {
@@ -465,13 +467,11 @@ export const DongleProfileSelector: Component = () => {
           onClick={() => setOpen(o => !o)}
         >
           <PanelDragHandle id="profile" />
-          {/* Radio icon */}
-          <svg class="w-3.5 h-3.5 text-[var(--sdr-accent)] shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-            <path d="M2 5h12v9H2z" stroke-linejoin="round"/>
-            <circle cx="5.5" cy="9.5" r="2"/>
-            <path d="M9 8h3M9 11h3"/>
-            <path d="M4 5L11 2" stroke-linecap="round"/>
-          </svg>
+          <DongleIcon
+            type={activeDongle()?.source}
+            size={20}
+            class="shrink-0"
+          />
 
           <Show when={currentLabel()} fallback={<span class="text-[11px] font-mono text-text-dim">No receiver</span>}>
             {(label) => (
@@ -537,6 +537,7 @@ export const DongleProfileSelector: Component = () => {
                         if (dongleProfiles().length === 0) handleSelect(dongle.id);
                       }}
                     >
+                      <DongleIcon type={dongle.source} size={18} class="shrink-0" />
                       <div class={`w-1.5 h-1.5 rounded-full shrink-0 ${dongle.running ? 'bg-status-online' : 'bg-status-offline'}`} />
                       <span class={`text-[11px] font-mono font-medium ${store.activeDongleId() === dongle.id ? 'text-[var(--sdr-accent)]' : 'text-text-primary'}`}>
                         {dongle.name}
@@ -565,6 +566,11 @@ export const DongleProfileSelector: Component = () => {
                                 <svg class={`w-2.5 h-2.5 shrink-0 ${isActive() ? 'text-cyan' : 'text-text-muted'}`} viewBox="0 0 10 10" fill="none">
                                   <path d="M3 1.5L7 5L3 8.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
                                 </svg>
+                                <DongleIcon
+                                  type={dongle.source}
+                                  size={14}
+                                  class={`shrink-0 ${isActive() ? 'opacity-100' : 'opacity-60'}`}
+                                />
                                 <span class="text-[11px] font-mono truncate">{profile.name}</span>
                                 <span class="ml-auto text-[10px] font-mono text-text-dim whitespace-nowrap">
                                   {(profile.centerFrequency / 1e6).toFixed(3)} MHz
@@ -590,6 +596,7 @@ export const DongleProfileSelector: Component = () => {
               <Show when={dongle()}>
                 {(d) => (
                   <div class="flex items-center gap-2 px-3 py-1.5 border-t border-border">
+                    <DongleIcon type={d().source} size={14} class="shrink-0 opacity-80" />
                     <div class={`w-1.5 h-1.5 rounded-full shrink-0 ${d().running ? 'bg-status-online' : 'bg-status-offline'}`} />
                     <span class="text-[10px] font-mono text-text-secondary truncate">{d().name}</span>
                     <Show when={d().source}>
