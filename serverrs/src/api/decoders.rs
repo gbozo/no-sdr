@@ -75,6 +75,49 @@ pub async fn stats(State(state): State<AppState>) -> Json<Value> {
     Json(state.decoder_store.stats())
 }
 
+/// Public decode analytics dashboard data.
+///
+/// `GET /api/analytics?hours=24` (hours=0 means all retained history).
+pub async fn analytics(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let hours = q
+        .get("hours")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(24)
+        .clamp(0, 24 * 365);
+    let now = crate::decoders::store::now_ms();
+    let since = if hours == 0 {
+        0
+    } else {
+        now - hours * 3_600_000
+    };
+    let mut data = state.decoder_store.analytics(since);
+    let (callsign, location, lat, lon) = {
+        let cfg = state.cfg.read();
+        (
+            cfg.server.callsign.clone(),
+            cfg.server.location.clone(),
+            cfg.server.receiver_latitude,
+            cfg.server.receiver_longitude,
+        )
+    };
+    if let Some(object) = data.as_object_mut() {
+        object.insert("hours".to_string(), json!(hours));
+        object.insert(
+            "station".to_string(),
+            json!({
+                "callsign": callsign,
+                "location": location,
+                "lat": lat,
+                "lon": lon,
+            }),
+        );
+    }
+    Json(data)
+}
+
 pub async fn aircraft(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,

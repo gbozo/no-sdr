@@ -2903,6 +2903,8 @@ impl Manager {
         client.set_tune_offset(profile.tune_offset as i64);
         client.set_mode(&mode);
         client.set_bandwidth(meta_bw as i64);
+        #[cfg(feature = "decoders")]
+        self.decoder_store.record_client_event("demod", &mode);
         let meta = ServerMeta {
             msg_type: "subscribed".to_string(),
             dongle_id: Some(dongle_id.clone()),
@@ -3183,7 +3185,12 @@ impl Manager {
         };
         let rate = output_rate_for_mode_bandwidth(&cmd.mode, bandwidth);
         cp.extractor.set_output_sample_rate(rate);
+        let previous_mode = cp.mode.clone();
         cp.mode = cmd.mode.clone();
+        #[cfg(feature = "decoders")]
+        if previous_mode != cp.mode {
+            self.decoder_store.record_client_event("demod", &cp.mode);
+        }
         cp.set_bandwidth(bandwidth);
         let out_rate = cp.extractor.output_sample_rate();
         Self::update_chunk_size(&mut cp, out_rate);

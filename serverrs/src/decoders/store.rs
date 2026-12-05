@@ -9,6 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Aggregated rows for the public decode analytics page.
+#[derive(Default)]
+struct CallsignStat {
+    count: i64,
+    last_ms: i64,
+    frequencies: HashMap<i64, i64>,
+}
+
+#[derive(Default)]
+struct CountryStat {
+    count: i64,
+    modes: HashMap<String, i64>,
+}
+
 use parking_lot::Mutex;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -258,6 +272,25 @@ impl DecoderStore {
         &self.path
     }
 
+    /// Record a public client action used by the analytics page. The mode
+    /// event gives demodulator popularity without storing per-client data.
+    pub fn record_client_event(&self, kind: &str, mode: &str) {
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        let mode = mode.trim();
+        if mode.is_empty() {
+            return;
+        }
+        let conn = conn.lock();
+        if let Err(e) = conn.execute(
+            "INSERT INTO client_events (received_ms, kind, mode) VALUES (?1, ?2, ?3)",
+            params![now_ms(), kind, mode],
+        ) {
+            warn!(error = %e, "client analytics insert failed");
+        }
+    }
+
     pub fn insert(&self, record: &DecoderRecord<'_>) {
         let Some(conn) = &self.conn else {
             return;
@@ -423,6 +456,313 @@ impl DecoderStore {
             "decoders": decoders,
             "entities": entities,
             "total": total,
+        })
+    }
+
+    /// Public analytics dashboard data. `since_ms == 0` means all retained
+    /// history. Aggregation happens here so the browser does not download the
+    /// whole message table.
+    pub fn analytics(&self, since_ms: i64) -> Value {
+        let Some(conn) = &self.conn else {
+            return json!({
+                "generatedAtMs": now_ms(),
+                "sinceMs": since_ms.max(0),
+                "totals": { "messages": 0, "decoders": 0, "modes": 0, "entities": 0 },
+                "decoders": [], "demods": [], "modes": [], "hourly": [],
+                "frequencies": [], "callsigns": [], "countries": [], "grids": [], "positions": []
+            });
+        };
+        let conn = conn.lock();
+        let now = now_ms();
+        let since = since_ms.max(0).min(now);
+        let filter = if since > 0 {
+            format!(" WHERE received_ms >= {since}")
+        } else {
+            String::new()
+        };
+
+        let (messages, oldest, newest, decoder_count, mode_count) = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), MIN(received_ms), MAX(received_ms),
+                            COUNT(DISTINCT decoder_id), COUNT(DISTINCT mode)
+                     FROM decoder_messages{filter}"
+                ),
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or((0, None, None, 0, 0));
+
+        let entities = conn
+            .query_row("SELECT COUNT(*) FROM decoder_entities", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+
+        let mut decoders = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT mode, decoder_id, COUNT(*), MAX(received_ms)
+             FROM decoder_messages{filter}
+             GROUP BY mode, decoder_id ORDER BY COUNT(*) DESC LIMIT 100"
+        )) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(json!({
+                    "mode": row.get::<_, String>(0)?,
+                    "decoderId": row.get::<_, String>(1)?,
+                    "count": row.get::<_, i64>(2)?,
+                    "latestMs": row.get::<_, i64>(3)?,
+                }))
+            }) {
+                decoders.extend(rows.flatten());
+            }
+        }
+
+        let mut modes = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT mode, COUNT(*), MAX(received_ms)
+             FROM decoder_messages{filter}
+             GROUP BY mode ORDER BY COUNT(*) DESC"
+        )) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(json!({
+                    "mode": row.get::<_, String>(0)?,
+                    "count": row.get::<_, i64>(1)?,
+                    "latestMs": row.get::<_, i64>(2)?,
+                }))
+            }) {
+                modes.extend(rows.flatten());
+            }
+        }
+
+        let event_filter = if since > 0 {
+            format!(" AND received_ms >= {since}")
+        } else {
+            String::new()
+        };
+        let mut demods = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT mode, COUNT(*) FROM client_events
+             WHERE kind = 'demod'{event_filter}
+             GROUP BY mode ORDER BY COUNT(*) DESC LIMIT 30"
+        )) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(json!({
+                    "mode": row.get::<_, String>(0)?,
+                    "count": row.get::<_, i64>(1)?,
+                }))
+            }) {
+                demods.extend(rows.flatten());
+            }
+        }
+
+        // Last 24 hours, always hour buckets including empty hours, so the
+        // chart has a stable x-axis even when the range filter is 7d/30d/all.
+        const HOUR_MS: i64 = 3_600_000;
+        let current_hour = now / HOUR_MS * HOUR_MS;
+        let hourly_start = current_hour - 23 * HOUR_MS;
+        let mut hourly_counts = vec![0i64; 24];
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT (received_ms / 3600000) * 3600000 AS bucket, COUNT(*)
+             FROM decoder_messages WHERE received_ms >= ?1 GROUP BY bucket",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![hourly_start], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                for (bucket, count) in rows.flatten() {
+                    let index = (bucket - hourly_start) / HOUR_MS;
+                    if (0..24).contains(&index) {
+                        hourly_counts[index as usize] = count;
+                    }
+                }
+            }
+        }
+        let hourly: Vec<Value> = hourly_counts
+            .into_iter()
+            .enumerate()
+            .map(|(index, count)| {
+                json!({
+                    "startMs": hourly_start + index as i64 * HOUR_MS,
+                    "count": count,
+                })
+            })
+            .collect();
+
+        let mut frequencies = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT CAST(ROUND(frequency_hz / 1000.0) * 1000 AS INTEGER) AS f,
+                    COUNT(*), GROUP_CONCAT(DISTINCT mode), GROUP_CONCAT(DISTINCT decoder_id)
+             FROM decoder_messages{filter}
+             GROUP BY f ORDER BY COUNT(*) DESC LIMIT 25"
+        )) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                let mode_text: String = row.get(2)?;
+                let decoder_text: String = row.get(3)?;
+                Ok(json!({
+                    "frequencyHz": row.get::<_, i64>(0)?,
+                    "count": row.get::<_, i64>(1)?,
+                    "modes": split_aggregate(&mode_text),
+                    "decoders": split_aggregate(&decoder_text),
+                }))
+            }) {
+                frequencies.extend(rows.flatten());
+            }
+        }
+
+        // Callsigns, countries, grids and map positions need the JSON payloads.
+        // Recent rows are enough for a useful leaderboard; the top frequencies
+        // and all totals above still cover the full selected range.
+        let mut callsign_stats: HashMap<String, CallsignStat> = HashMap::new();
+        let mut country_stats: HashMap<String, CountryStat> = HashMap::new();
+        let mut grid_counts: HashMap<String, i64> = HashMap::new();
+        let mut positions: HashMap<String, (f64, f64, i64, String)> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT mode, text, frequency_hz, received_ms, payload
+             FROM decoder_messages{filter}
+             ORDER BY received_ms DESC, id DESC LIMIT 50000"
+        )) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            }) {
+                for (mode, text, frequency, received, payload_text) in rows.flatten() {
+                    let payload: Value = serde_json::from_str(&payload_text).unwrap_or(Value::Null);
+                    let callsign = extract_callsign(&payload, &text);
+                    if let Some(callsign) = &callsign {
+                        let entry = callsign_stats.entry(callsign.clone()).or_default();
+                        entry.count += 1;
+                        entry.last_ms = entry.last_ms.max(received);
+                        if frequency.is_finite() && frequency > 0.0 {
+                            let key = (frequency / 1000.0).round() as i64 * 1000;
+                            *entry.frequencies.entry(key).or_default() += 1;
+                        }
+                    }
+                    let country = extract_country(&payload).or_else(|| {
+                        callsign
+                            .as_deref()
+                            .and_then(callsign_country)
+                            .map(str::to_string)
+                    });
+                    if let Some(country) = country {
+                        let entry = country_stats.entry(country).or_default();
+                        entry.count += 1;
+                        *entry.modes.entry(mode.clone()).or_default() += 1;
+                    }
+                    if let Some(grid) = extract_grid_value(&payload, &mode, &text) {
+                        *grid_counts.entry(grid).or_default() += 1;
+                    }
+                    if let Some((lat, lon)) = extract_position(&payload) {
+                        let key = format!("{lat:.2},{lon:.2}");
+                        let entry = positions.entry(key).or_insert((lat, lon, 0, mode.clone()));
+                        entry.2 += 1;
+                    }
+                }
+            }
+        }
+
+        let mut callsigns: Vec<_> = callsign_stats
+            .into_iter()
+            .map(|(callsign, stat)| {
+                let frequency_hz = stat
+                    .frequencies
+                    .into_iter()
+                    .max_by_key(|(_, count)| *count)
+                    .map(|(frequency, _)| frequency)
+                    .unwrap_or(0);
+                (callsign, stat.count, stat.last_ms, frequency_hz)
+            })
+            .collect();
+        callsigns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        callsigns.truncate(25);
+        let callsigns: Vec<Value> = callsigns
+            .into_iter()
+            .map(|(callsign, count, last_ms, frequency_hz)| {
+                json!({
+                    "callsign": callsign,
+                    "count": count,
+                    "lastMs": last_ms,
+                    "frequencyHz": frequency_hz,
+                })
+            })
+            .collect();
+
+        let mut countries: Vec<_> = country_stats
+            .into_iter()
+            .map(|(country, stat)| {
+                let mode = stat
+                    .modes
+                    .into_iter()
+                    .max_by_key(|(_, count)| *count)
+                    .map(|(mode, _)| mode)
+                    .unwrap_or_default();
+                (country, stat.count, mode)
+            })
+            .collect();
+        countries.sort_by(|a, b| b.1.cmp(&a.1));
+        countries.truncate(15);
+        let countries: Vec<Value> = countries
+            .into_iter()
+            .map(|(country, count, mode)| {
+                json!({ "country": country, "count": count, "mode": mode })
+            })
+            .collect();
+
+        let mut grids: Vec<_> = grid_counts.into_iter().collect();
+        grids.sort_by(|a, b| b.1.cmp(&a.1));
+        grids.truncate(400);
+        let grids: Vec<Value> = grids
+            .into_iter()
+            .map(|(grid, count)| json!({ "grid": grid, "count": count }))
+            .collect();
+
+        let mut positions: Vec<_> = positions.into_values().collect();
+        positions.sort_by(|a, b| b.2.cmp(&a.2));
+        positions.truncate(300);
+        let positions: Vec<Value> = positions
+            .into_iter()
+            .map(|(lat, lon, count, mode)| {
+                json!({ "lat": lat, "lon": lon, "count": count, "mode": mode })
+            })
+            .collect();
+
+        json!({
+            "generatedAtMs": now,
+            "sinceMs": since,
+            "totals": {
+                "messages": messages,
+                "decoders": decoder_count,
+                "modes": mode_count,
+                "entities": entities,
+                "oldestMs": oldest,
+                "newestMs": newest,
+            },
+            "decoders": decoders,
+            "demods": demods,
+            "modes": modes,
+            "hourly": hourly,
+            "frequencies": frequencies,
+            "callsigns": callsigns,
+            "countries": countries,
+            "grids": grids,
+            "positions": positions,
         })
     }
 
@@ -1118,7 +1458,15 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(kind, entity_key)
         );
         CREATE INDEX IF NOT EXISTS idx_decoder_entities_seen
-            ON decoder_entities(last_seen_ms);",
+            ON decoder_entities(last_seen_ms);
+        CREATE TABLE IF NOT EXISTS client_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            received_ms INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            mode TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_client_events_kind_time
+            ON client_events(kind, received_ms);",
     )
 }
 
@@ -1148,6 +1496,235 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn split_aggregate(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn extract_callsign(payload: &Value, text: &str) -> Option<String> {
+    for path in [
+        "/callsign",
+        "/from",
+        "/src",
+        "/flight",
+        "/station",
+        "/acars/flight",
+        "/acars/address",
+        "/vessel/name",
+    ] {
+        if let Some(raw) = payload.pointer(path).and_then(Value::as_str) {
+            if let Some(value) = clean_identifier(raw, false) {
+                return Some(value);
+            }
+        }
+    }
+    text.split_whitespace()
+        .find_map(|token| clean_identifier(token, true))
+}
+
+fn clean_identifier(raw: &str, require_digit: bool) -> Option<String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let value = upper.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '/');
+    if value.len() < 3 || value.len() > 16 {
+        return None;
+    }
+    let has_alpha = value.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = value.chars().any(|c| c.is_ascii_digit());
+    if !has_alpha || (require_digit && !has_digit) {
+        return None;
+    }
+    if ["CQ", "DX", "QRZ", "TEST", "NA", "RR73", "73", "DE"].contains(&value) {
+        return None;
+    }
+    // Four-character Maidenhead squares look like callsigns to a tokeniser.
+    if value.len() == 4 {
+        let bytes = value.as_bytes();
+        if bytes[0].is_ascii_uppercase()
+            && bytes[1].is_ascii_uppercase()
+            && bytes[2].is_ascii_digit()
+            && bytes[3].is_ascii_digit()
+        {
+            return None;
+        }
+    }
+    Some(value.to_string())
+}
+
+fn extract_country(payload: &Value) -> Option<String> {
+    for path in [
+        "/country",
+        "/operatorCountry",
+        "/countryCode",
+        "/vessel/flag",
+    ] {
+        if let Some(raw) = payload.pointer(path).and_then(Value::as_str) {
+            let value = raw.trim();
+            if !value.is_empty() && value.len() <= 48 {
+                return Some(value.to_ascii_uppercase());
+            }
+        }
+    }
+    None
+}
+
+/// Common amateur prefixes. This is intentionally small and only used when a
+/// payload has no explicit country/operator country. It covers the callsigns
+/// seen most often on HF/VHF; unknown prefixes stay out of the country chart.
+fn callsign_country(callsign: &str) -> Option<&'static str> {
+    let value = callsign.trim().to_ascii_uppercase();
+    const PREFIXES: &[(&str, &str)] = &[
+        ("9A", "Croatia"),
+        ("9K", "Kuwait"),
+        ("4X", "Israel"),
+        ("4O", "Montenegro"),
+        ("A4", "Oman"),
+        ("A6", "United Arab Emirates"),
+        ("A7", "Qatar"),
+        ("A9", "Bahrain"),
+        ("BY", "China"),
+        ("BD", "China"),
+        ("BG", "China"),
+        ("CE", "Chile"),
+        ("CO", "Cuba"),
+        ("CP", "Bolivia"),
+        ("DL", "Germany"),
+        ("DK", "Germany"),
+        ("DO", "Germany"),
+        ("DB", "Germany"),
+        ("DS", "South Korea"),
+        ("DU", "Philippines"),
+        ("EA", "Spain"),
+        ("EB", "Spain"),
+        ("EC", "Spain"),
+        ("ED", "Spain"),
+        ("EE", "Spain"),
+        ("EF", "Spain"),
+        ("EG", "Spain"),
+        ("E7", "Bosnia and Herzegovina"),
+        ("F", "France"),
+        ("G", "United Kingdom"),
+        ("HA", "Hungary"),
+        ("HC", "Ecuador"),
+        ("HF", "Poland"),
+        ("HI", "Dominican Republic"),
+        ("HK", "Colombia"),
+        ("HL", "South Korea"),
+        ("HP", "Panama"),
+        ("HS", "Thailand"),
+        ("JA", "Japan"),
+        ("JE", "Japan"),
+        ("JF", "Japan"),
+        ("JG", "Japan"),
+        ("JH", "Japan"),
+        ("JR", "Japan"),
+        ("KP4", "Puerto Rico"),
+        ("LZ", "Bulgaria"),
+        ("LU", "Argentina"),
+        ("M", "United Kingdom"),
+        ("N", "United States"),
+        ("OA", "Peru"),
+        ("OE", "Austria"),
+        ("OK", "Czechia"),
+        ("OM", "Slovakia"),
+        ("PY", "Brazil"),
+        ("RA", "Russia"),
+        ("RK", "Russia"),
+        ("RV", "Russia"),
+        ("RW", "Russia"),
+        ("S5", "Slovenia"),
+        ("SP", "Poland"),
+        ("SQ", "Poland"),
+        ("SO", "Poland"),
+        ("SN", "Poland"),
+        ("SU", "Egypt"),
+        ("SV", "Greece"),
+        ("SX", "Greece"),
+        ("SY", "Greece"),
+        ("SZ", "Greece"),
+        ("TA", "Turkey"),
+        ("TC", "Turkey"),
+        ("TI", "Costa Rica"),
+        ("UA", "Ukraine"),
+        ("UR", "Ukraine"),
+        ("UT", "Ukraine"),
+        ("UY", "Ukraine"),
+        ("VA", "Canada"),
+        ("VE", "Canada"),
+        ("VK", "Australia"),
+        ("VU", "India"),
+        ("XE", "Mexico"),
+        ("YB", "Indonesia"),
+        ("YO", "Romania"),
+        ("YU", "Serbia"),
+        ("YV", "Venezuela"),
+        ("Z3", "North Macedonia"),
+        ("ZL", "New Zealand"),
+        ("ZS", "South Africa"),
+        ("ZR", "South Africa"),
+        ("W", "United States"),
+        ("K", "United States"),
+        ("I", "Italy"),
+        ("R", "Russia"),
+    ];
+    PREFIXES
+        .iter()
+        .find_map(|(prefix, country)| value.starts_with(prefix).then_some(*country))
+}
+
+fn valid_grid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 4 && bytes.len() != 6 {
+        return false;
+    }
+    if !(b'A'..=b'R').contains(&bytes[0]) || !(b'A'..=b'R').contains(&bytes[1]) {
+        return false;
+    }
+    if !bytes[2].is_ascii_digit() || !bytes[3].is_ascii_digit() {
+        return false;
+    }
+    if bytes.len() == 6
+        && (!(b'A'..=b'X').contains(&bytes[4]) || !(b'A'..=b'X').contains(&bytes[5]))
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_grid_value(payload: &Value, mode: &str, text: &str) -> Option<String> {
+    if let Some(raw) = payload.get("grid").and_then(Value::as_str) {
+        let value = raw.trim().to_ascii_uppercase();
+        if valid_grid(&value) {
+            return Some(value);
+        }
+    }
+    super::extract_grid(mode, text)
+}
+
+fn extract_position(payload: &Value) -> Option<(f64, f64)> {
+    let lat = payload
+        .get("lat")
+        .and_then(Value::as_f64)
+        .or_else(|| payload.pointer("/aprs/lat").and_then(Value::as_f64));
+    let lon = payload
+        .get("lon")
+        .and_then(Value::as_f64)
+        .or_else(|| payload.pointer("/aprs/lon").and_then(Value::as_f64));
+    let (lat, lon) = (lat?, lon?);
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat == 0.0 && lon == 0.0)
+    {
+        return None;
+    }
+    Some((lat, lon))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,6 +1751,32 @@ mod tests {
         assert_eq!(rows[0]["text"], "CQ N0CALL");
         assert_eq!(rows[0]["mode"], "ft8");
         assert_eq!(rows[0]["frequencyHz"], 14_074_195.0);
+    }
+
+    #[test]
+    fn analytics_aggregates_callsigns_countries_and_demods() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DecoderStore::open(dir.path().join("decoders.sqlite"));
+        store.insert(&DecoderRecord {
+            decoder_id: "ft8-20m",
+            dongle_id: "d1",
+            mode: "ft8",
+            text: "CQ SV1TST KM17UX",
+            frequency_hz: 14_074_000.0,
+            audio_hz: 1_500.0,
+            snr_db: -12.0,
+            dt_sec: 0.2,
+            period: 42,
+            payload: r#"{"callsign":"SV1TST","grid":"KM17UX","country":"Greece"}"#,
+        });
+        store.record_client_event("demod", "usb");
+
+        let analytics = store.analytics(0);
+        assert_eq!(analytics["totals"]["messages"], 1);
+        assert_eq!(analytics["callsigns"][0]["callsign"], "SV1TST");
+        assert_eq!(analytics["countries"][0]["country"], "GREECE");
+        assert_eq!(analytics["grids"][0]["grid"], "KM17UX");
+        assert_eq!(analytics["demods"][0]["mode"], "usb");
     }
 
     #[test]

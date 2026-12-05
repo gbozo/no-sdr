@@ -515,6 +515,39 @@ const App: Component = () => {
           </svg>
         </a>
 
+        {/* Analytics Button */}
+        <a
+          href="/analytics"
+          class="p-1.5 border border-border rounded-sm
+                 text-text-dim hover:text-cyan hover:border-cyan
+                 transition-colors inline-flex items-center"
+          title="Open decode analytics"
+          aria-label="Open decode analytics"
+          onClick={(e) => {
+            if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
+              e.preventDefault();
+              navigate('/analytics');
+            }
+          }}
+        >
+          <svg class="w-[18px] h-[18px] drop-shadow-[0_0_4px_rgba(0,229,255,0.4)]" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="analytics-bars" x1="0" y1="1" x2="1" y2="0">
+                <stop offset="0" stop-color="#00e5ff" />
+                <stop offset="0.62" stop-color="#7c8cff" />
+                <stop offset="1" stop-color="#ff2bd6" />
+              </linearGradient>
+            </defs>
+            <path d="M3 20.5h18" stroke="#00e5ff" stroke-width="1.2" stroke-linecap="round" opacity="0.75" />
+            <rect x="4" y="12" width="3.2" height="7" rx="0.6" fill="url(#analytics-bars)" opacity="0.8" />
+            <rect x="9" y="8" width="3.2" height="11" rx="0.6" fill="url(#analytics-bars)" opacity="0.9" />
+            <rect x="14" y="4" width="3.2" height="15" rx="0.6" fill="url(#analytics-bars)" />
+            <rect x="19" y="10" width="1.6" height="9" rx="0.5" fill="#ff2bd6" opacity="0.75" />
+            <path d="m4.5 9.5 4-3 4.5 1.4 5-4.2" stroke="#00e5ff" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" opacity="0.8" />
+            <circle cx="18" cy="3.7" r="1.2" fill="#ff2bd6" />
+          </svg>
+        </a>
+
         <ThemeMenu />
         </div>
         </div>

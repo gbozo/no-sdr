@@ -9,6 +9,7 @@ import { registerSW } from 'virtual:pwa-register';
 // Lazy-load admin page (not needed for SDR users)
 const AdminPage = lazy(() => import('./admin/AdminPage.js'));
 const MapPage = lazy(() => import('./map/MapPage.js'));
+const AnalyticsPage = lazy(() => import('./analytics/AnalyticsPage.js'));
 
 // Register service worker — autoUpdate silently updates in background
 registerSW({
@@ -29,6 +30,7 @@ render(
       <Route path="/" component={App} />
       <Route path="/admin" component={AdminPage} />
       <Route path="/map" component={MapPage} />
+      <Route path="/analytics" component={AnalyticsPage} />
     </Router>
   ),
   root,

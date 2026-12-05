@@ -125,6 +125,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/admin", admin_router);
     #[cfg(feature = "decoders")]
     let api_router = api_router
+        .route("/analytics", get(super::decoders::analytics))
         .route("/decoder/messages", get(super::decoders::messages))
         .route("/decoder/history", get(super::decoders::history))
         .route("/decoder/summary", get(super::decoders::summary))
