@@ -589,7 +589,9 @@ function gridPopup(station: GridStation): string {
 function callsignFromText(mode: string, text: string): string {
   const tokens = text.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return '';
-  if (mode.toLowerCase() === 'wspr') return tokens[0] ?? '';
+  if (mode.toLowerCase() === 'wspr') {
+    return (tokens[0] ?? '').replace(/^</, '').replace(/>$/, '');
+  }
   const skip = new Set(['CQ', 'DX', 'TEST', 'DE', 'R', 'RR73', '73', 'TU', 'TNX']);
   return (
     tokens.find(
@@ -1196,8 +1198,13 @@ const MapPage: Component = () => {
       const grid = (storedGrid || extractGridFromText(message.mode, message.text)).toUpperCase();
       const center = grid ? gridCenter(grid) : null;
       if (!center) continue;
+      const js8 = payload.js8 && typeof payload.js8 === 'object'
+        ? payload.js8 as Record<string, unknown>
+        : null;
       const callsign =
-        asString(payload.callsign).trim() || callsignFromText(message.mode, message.text);
+        asString(payload.callsign).trim()
+        || asString(js8?.from).trim()
+        || callsignFromText(message.mode, message.text);
       const key = `${message.mode}|${grid}|${callsign || message.text}`;
       const previous = aggregated.get(key);
       if (previous) {

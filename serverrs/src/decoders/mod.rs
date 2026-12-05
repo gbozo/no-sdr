@@ -520,29 +520,90 @@ pub(crate) fn pack_window_message(
 /// a locator (RR73 is a real square) but in a decode it is an acknowledgment,
 /// so it is never treated as a grid.
 pub(crate) fn extract_grid(mode: &str, text: &str) -> Option<String> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
     }
-    if mode.trim().eq_ignore_ascii_case("wspr") {
+
+    // Dual DXpedition replies prepend "CALL RR73;" to the normal message.
+    if tokens.len() > 2 && is_call_token(tokens[0]) && tokens[1].eq_ignore_ascii_case("RR73;") {
+        tokens.drain(0..2);
+        if tokens.is_empty() {
+            return None;
+        }
+    }
+
+    let mode = mode.trim();
+    if mode.eq_ignore_ascii_case("wspr") || mode.eq_ignore_ascii_case("fst4w") {
+        if !is_call_token(tokens[0]) {
+            return None;
+        }
         return tokens.get(1).and_then(|t| maidenhead(t));
     }
+
+    // JS8 heartbeats/CQs carry a bare locator in their text field.
+    if mode.eq_ignore_ascii_case("js8") {
+        return if tokens.len() == 1 {
+            maidenhead(tokens[0])
+        } else {
+            None
+        };
+    }
+
     if tokens[0].eq_ignore_ascii_case("CQ") {
         if tokens.len() < 3 {
             return None;
         }
-        // "CQ DX CALL" has no grid; the token before the candidate must be a
-        // callsign (contains a digit), which "DX"/"TEST"/"NA" do not.
+        // "CQ DX CALL GRID": the token before the candidate must be a call.
+        // This rejects free text like "CQ TEST FN42" and "CQ 123 FN42".
         let previous = tokens[tokens.len() - 2];
-        if !previous.chars().any(|c| c.is_ascii_digit()) {
+        if !is_call_token(previous) {
             return None;
         }
         return maidenhead(tokens[tokens.len() - 1]);
     }
+
     if tokens.len() < 3 {
         return None;
     }
+
+    // Standard WSJT exchanges are "CALL CALL [R] GRID" (or "DE/QRZ CALL GRID").
+    // Requiring the leading calls prevents a free-text message that happens to
+    // end in a grid-shaped word from being plotted as a locator.
+    let first = tokens[0];
+    if first.eq_ignore_ascii_case("DE") || first.eq_ignore_ascii_case("QRZ") {
+        if !is_call_token(tokens[1]) {
+            return None;
+        }
+    } else if !is_call_token(tokens[0]) || !is_call_token(tokens[1]) {
+        return None;
+    }
+
     maidenhead(tokens[tokens.len() - 1])
+}
+
+/// WSJT-X callsigns (and hashed calls) are alphanumeric, optionally with `/`
+/// for portable suffixes. A normal call has at least one letter and one digit.
+fn is_call_token(token: &str) -> bool {
+    if token == "..." || token == "<...>" {
+        return true;
+    }
+    let core = token
+        .strip_prefix('<')
+        .and_then(|t| t.strip_suffix('>'))
+        .unwrap_or(token);
+    let mut has_letter = false;
+    let mut has_digit = false;
+    for ch in core.chars() {
+        if ch.is_ascii_alphabetic() {
+            has_letter = true;
+        } else if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if ch != '/' {
+            return false;
+        }
+    }
+    has_letter && has_digit
 }
 
 fn maidenhead(token: &str) -> Option<String> {
@@ -2549,17 +2610,41 @@ mod tests {
             extract_grid("ft8", "N0CALL K1ABC EM73"),
             Some("EM73".to_string())
         );
+        assert_eq!(
+            extract_grid("ft8", "DE K1ABC FN42"),
+            Some("FN42".to_string())
+        );
+        assert_eq!(
+            extract_grid("ft8", "QRZ K1ABC FN42"),
+            Some("FN42".to_string())
+        );
+        // A dual DXpedition reply prefixes the normal message.
+        assert_eq!(
+            extract_grid("ft8", "K1ABC RR73; N0CALL K1ABC FN42"),
+            Some("FN42".to_string())
+        );
         // Reports and acknowledgements are not grids, and RR73 is a legal
         // square name that must not be mistaken for one.
         assert_eq!(extract_grid("ft8", "N0CALL K1ABC R-05"), None);
         assert_eq!(extract_grid("ft8", "N0CALL K1ABC RR73"), None);
         assert_eq!(extract_grid("ft8", "CQ DX N0CALL"), None);
+        assert_eq!(extract_grid("ft8", "CQ 123 FN42"), None);
+        assert_eq!(extract_grid("ft8", "HELLO WORLD FN42"), None);
         assert_eq!(extract_grid("ft8", "161EE200 R-05"), None);
-        // WSPR is CALL GRID POWER, not a trailing exchange.
+        // WSPR is CALL GRID POWER, not a trailing exchange. Type 3 uses a
+        // hashed callsign and a six-character grid.
         assert_eq!(
             extract_grid("wspr", "N0CALL FN42 37"),
             Some("FN42".to_string())
         );
+        assert_eq!(extract_grid("wspr", "PJ4/K1ABC 37"), None);
+        assert_eq!(
+            extract_grid("wspr", "<PJ4/K1ABC> FK52UD 37"),
+            Some("FK52UD".to_string())
+        );
+        // JS8 heartbeat/CQ text is the locator itself.
+        assert_eq!(extract_grid("js8", "EM73"), Some("EM73".to_string()));
+        assert_eq!(extract_grid("js8", "HELLO"), None);
     }
 
     #[test]

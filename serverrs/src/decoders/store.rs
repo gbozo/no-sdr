@@ -1691,6 +1691,11 @@ fn valid_grid(value: &str) -> bool {
     {
         return false;
     }
+    // RR73 is a legal Maidenhead square but is an acknowledgement in WSJT
+    // decodes, never a station location.
+    if value.eq_ignore_ascii_case("RR73") {
+        return false;
+    }
     true
 }
 

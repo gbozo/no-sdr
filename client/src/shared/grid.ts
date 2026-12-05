@@ -91,19 +91,55 @@ function asGrid(token: string | undefined): string {
   return value;
 }
 
+function isCallToken(token: string): boolean {
+  if (token === '...' || token === '<...>') return true;
+  const core = token.startsWith('<') && token.endsWith('>')
+    ? token.slice(1, -1)
+    : token;
+  let hasLetter = false;
+  let hasDigit = false;
+  for (const ch of core) {
+    if (/[A-Za-z]/.test(ch)) hasLetter = true;
+    else if (/[0-9]/.test(ch)) hasDigit = true;
+    else if (ch !== '/') return false;
+  }
+  return hasLetter && hasDigit;
+}
+
 /** Grid carried by a WSJT-family decode. Mirrors the server-side
  *  `extract_grid` so live rows and historical rows that predate the server
- *  field still show it. WSPR is CALL GRID POWER; everything else puts the
- *  grid in the final exchange field. */
+ *  field still show it. WSPR is CALL GRID POWER; JS8 heartbeats carry a bare
+ *  grid; other WSJT exchanges put the grid in the final field. */
 export function extractGridFromText(mode: string, text: string): string {
   const tokens = text.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return '';
-  if (mode.trim().toLowerCase() === 'wspr') return asGrid(tokens[1]);
-  if (tokens[0].toUpperCase() === 'CQ') {
-    if (tokens.length < 3) return '';
-    if (!/[0-9]/.test(tokens[tokens.length - 2])) return '';
-    return asGrid(tokens[tokens.length - 1]);
+  const lowerMode = mode.trim().toLowerCase();
+
+  let start = 0;
+  if (tokens.length > 2 && isCallToken(tokens[0]) && tokens[1].toUpperCase() === 'RR73;') {
+    start = 2;
   }
-  if (tokens.length < 3) return '';
-  return asGrid(tokens[tokens.length - 1]);
+  const words = tokens.slice(start);
+  if (words.length === 0) return '';
+
+  if (lowerMode === 'wspr' || lowerMode === 'fst4w') {
+    return isCallToken(words[0]) ? asGrid(words[1]) : '';
+  }
+  if (lowerMode === 'js8') {
+    return words.length === 1 ? asGrid(words[0]) : '';
+  }
+  if (words[0].toUpperCase() === 'CQ') {
+    if (words.length < 3) return '';
+    if (!isCallToken(words[words.length - 2])) return '';
+    return asGrid(words[words.length - 1]);
+  }
+  if (words.length < 3) return '';
+
+  const first = words[0].toUpperCase();
+  if (first === 'DE' || first === 'QRZ') {
+    if (!isCallToken(words[1])) return '';
+  } else if (!isCallToken(words[0]) || !isCallToken(words[1])) {
+    return '';
+  }
+  return asGrid(words[words.length - 1]);
 }

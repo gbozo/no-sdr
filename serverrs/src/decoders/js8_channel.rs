@@ -228,11 +228,14 @@ fn decode_worker(
         for decode in &found {
             if let Some(message) = assembler.push(decode, job.slot_utc) {
                 decodes.fetch_add(1, Ordering::Relaxed);
-                results.lock().push(json!({
+                let grid = super::extract_grid("js8", &message.text);
+                let callsign = message.from.clone();
+                let mut value = json!({
                     "kind": "message",
                     "id": cfg.id,
                     "mode": cfg.mode,
                     "text": message.text,
+                    "callsign": callsign,
                     "rfHz": cfg.frequency_hz as f64 + message.audio_hz as f64,
                     "audioHz": message.audio_hz,
                     "snrDb": message.snr_db,
@@ -256,7 +259,11 @@ fn decode_worker(
                         "toMe": message.to_me,
                         "speed": message.speed.label().to_ascii_lowercase(),
                     }
-                }));
+                });
+                if let Some(grid) = grid {
+                    value["grid"] = json!(grid);
+                }
+                results.lock().push(value);
             }
         }
         if !found.is_empty() {
