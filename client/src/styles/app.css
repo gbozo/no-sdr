@@ -10,6 +10,8 @@
 /* ---- Custom Variants for UI Themes ---- */
 @custom-variant crt (&:where([data-theme="crt"], [data-theme="crt"] *));
 @custom-variant vfd (&:where([data-theme="vfd"], [data-theme="vfd"] *));
+@custom-variant military (&:where([data-theme="military"], [data-theme="military"] *));
+@custom-variant neon (&:where([data-theme="neon"], [data-theme="neon"] *));
 
 /* ---- SDR Theme Definition ---- */
 @theme {
@@ -111,13 +113,100 @@
   --sdr-freq-color: var(--color-cyan);
 }
 
-/* CRT Green theme */
+/* CRT Green theme — dark phosphor console */
 [data-theme="crt"] {
-  --sdr-accent: #33ff77;
-  --sdr-accent-light: #55ff99;
-  --sdr-accent-dim: rgba(51, 255, 119, 0.16);
-  --sdr-glow: 0 0 18px rgba(51, 255, 119, 0.2);
-  --sdr-freq-color: #33ff77;
+  --color-cyan: #46ff8a;
+  --color-cyan-light: #7dffad;
+  --color-cyan-dim: rgba(70, 255, 138, 0.16);
+  --color-green: #46ff8a;
+  --color-green-dim: rgba(70, 255, 138, 0.18);
+  --color-sdr-base: #020805;
+  --color-sdr-surface: #04110a;
+  --color-sdr-elevated: #071a0f;
+  --color-sdr-card: #05130b;
+  --color-sdr-hover: #0a2615;
+  --color-sdr-active: #0d321c;
+  --color-sdr-overlay: rgba(2, 12, 7, 0.82);
+  --color-sdr-glass: rgba(5, 24, 14, 0.84);
+  --color-text-primary: #baffc9;
+  --color-text-secondary: #7ee69a;
+  --color-text-dim: #4a9a62;
+  --color-text-muted: #2b5c3a;
+  --color-text-inverse: #031008;
+  --color-border: #123d24;
+  --color-border-light: #1c5a34;
+  --color-border-focus: #46ff8a;
+  --sdr-accent: #46ff8a;
+  --sdr-accent-light: #7dffad;
+  --sdr-accent-dim: rgba(70, 255, 138, 0.16);
+  --sdr-glow: 0 0 18px rgba(70, 255, 138, 0.24);
+  --sdr-freq-color: #46ff8a;
+}
+
+/* CRT scanlines, vignette and slow phosphor sweep. Pointer-transparent and
+   only active on the CRT theme; the overlay sits above the UI like a monitor
+   glass rather than changing the layout. */
+[data-theme="crt"] body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0.36;
+  background: repeating-linear-gradient(
+    0deg,
+    rgba(0, 0, 0, 0.22) 0px,
+    rgba(0, 0, 0, 0.22) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  mix-blend-mode: multiply;
+}
+
+[data-theme="crt"] body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  pointer-events: none;
+  background-image: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(70, 255, 138, 0.035) 44%,
+    rgba(70, 255, 138, 0.085) 50%,
+    rgba(70, 255, 138, 0.035) 56%,
+    transparent 100%
+  );
+  background-size: 100% 16%;
+  background-repeat: no-repeat;
+  background-position: 50% -20%;
+  animation: crt-sweep 9s linear infinite;
+}
+
+[data-theme="crt"] html::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 9997;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at center,
+    transparent 52%,
+    rgba(0, 0, 0, 0.16) 76%,
+    rgba(0, 0, 0, 0.48) 100%
+  );
+}
+
+@keyframes crt-sweep {
+  0% { background-position: 50% -20%; }
+  100% { background-position: 50% 120%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-theme="crt"] body::after {
+    animation: none;
+    opacity: 0;
+  }
 }
 
 /* Amber VFD theme */
@@ -127,6 +216,118 @@
   --sdr-accent-dim: rgba(255, 170, 0, 0.16);
   --sdr-glow: 0 0 18px rgba(255, 170, 0, 0.2);
   --sdr-freq-color: #ffaa00;
+}
+
+/* LCD theme — brighter, flatter and denser than the base dark shell */
+[data-theme="default"] {
+  --color-cyan: #5bb4ff;
+  --color-cyan-light: #7cc6ff;
+  --color-cyan-dim: rgba(91, 180, 255, 0.18);
+  --color-sdr-base: #0a101a;
+  --color-sdr-surface: #0f1723;
+  --color-sdr-elevated: #162131;
+  --color-sdr-card: #121b28;
+  --color-sdr-hover: #1e2b3d;
+  --color-sdr-active: #26364b;
+  --color-sdr-overlay: rgba(12, 20, 31, 0.78);
+  --color-sdr-glass: rgba(22, 33, 49, 0.82);
+  --color-text-primary: #e5edf7;
+  --color-text-secondary: #b6c5d8;
+  --color-text-dim: #8496ad;
+  --color-text-muted: #5d7088;
+  --color-border: #34465d;
+  --color-border-light: #485d77;
+  --color-border-focus: #5bb4ff;
+  --sdr-accent: #5bb4ff;
+  --sdr-accent-light: #7cc6ff;
+  --sdr-accent-dim: rgba(91, 180, 255, 0.18);
+  --sdr-glow: 0 0 18px rgba(91, 180, 255, 0.18);
+  --sdr-freq-color: #5bb4ff;
+}
+
+/* Military F-16 cockpit theme — olive drab, warm instrument labels and
+   safety-yellow hardware accents. */
+[data-theme="military"] {
+  --color-cyan: #c7d36a;
+  --color-cyan-light: #e0e88c;
+  --color-cyan-dim: rgba(199, 211, 106, 0.18);
+  --color-green: #9fcf6a;
+  --color-green-dim: rgba(159, 207, 106, 0.18);
+  --color-amber: #e2b84e;
+  --color-amber-dim: rgba(226, 184, 78, 0.18);
+  --color-red: #e06a55;
+  --color-red-dim: rgba(224, 106, 85, 0.16);
+  --color-purple: #b49a6a;
+  --color-neon-green: #b7e36f;
+  --color-neon-yellow: #f0c95a;
+  --color-neon-orange: #e59a45;
+  --color-neon-red: #e05c49;
+  --color-sdr-base: #090c07;
+  --color-sdr-surface: #11150d;
+  --color-sdr-elevated: #1a1e13;
+  --color-sdr-card: #151a10;
+  --color-sdr-hover: #252b1b;
+  --color-sdr-active: #333a25;
+  --color-sdr-overlay: rgba(8, 11, 6, 0.88);
+  --color-sdr-glass: rgba(23, 28, 17, 0.88);
+  --color-text-primary: #dedbc8;
+  --color-text-secondary: #b4b099;
+  --color-text-dim: #85866d;
+  --color-text-muted: #5c604a;
+  --color-text-inverse: #0b0e07;
+  --color-border: #3f442f;
+  --color-border-light: #565b40;
+  --color-border-focus: #c7d36a;
+  --color-status-online: #9fcf6a;
+  --color-status-warning: #e2b84e;
+  --color-status-error: #e06a55;
+  --sdr-accent: #c7d36a;
+  --sdr-accent-light: #e0e88c;
+  --sdr-accent-dim: rgba(199, 211, 106, 0.18);
+  --sdr-glow: 0 0 16px rgba(199, 211, 106, 0.2);
+  --sdr-freq-color: #d8b24a;
+}
+
+/* Neon futuristic theme — flat black, crisp outlines, electric cyan/magenta. */
+[data-theme="neon"] {
+  --color-cyan: #00e5ff;
+  --color-cyan-light: #66f1ff;
+  --color-cyan-dim: rgba(0, 229, 255, 0.16);
+  --color-green: #62ffb0;
+  --color-green-dim: rgba(98, 255, 176, 0.16);
+  --color-amber: #ffb020;
+  --color-amber-dim: rgba(255, 176, 32, 0.16);
+  --color-red: #ff3b5c;
+  --color-red-dim: rgba(255, 59, 92, 0.16);
+  --color-purple: #ff2bd6;
+  --color-neon-green: #62ffb0;
+  --color-neon-yellow: #faff5a;
+  --color-neon-orange: #ff9f1a;
+  --color-neon-red: #ff3b5c;
+  --color-sdr-base: #05070b;
+  --color-sdr-surface: #090d14;
+  --color-sdr-elevated: #0f1520;
+  --color-sdr-card: #0b111b;
+  --color-sdr-hover: #121a26;
+  --color-sdr-active: #182334;
+  --color-sdr-overlay: rgba(4, 7, 12, 0.84);
+  --color-sdr-glass: rgba(9, 16, 27, 0.88);
+  --color-text-primary: #f3f8ff;
+  --color-text-secondary: #c5d2e4;
+  --color-text-dim: #8799b0;
+  --color-text-muted: #53627a;
+  --color-text-inverse: #04070b;
+  --color-border: #1e2b3d;
+  --color-border-light: #2d4058;
+  --color-border-focus: #00e5ff;
+  --color-status-online: #62ffb0;
+  --color-status-warning: #ffb020;
+  --color-status-error: #ff3b5c;
+  --sdr-accent: #00e5ff;
+  --sdr-accent-light: #66f1ff;
+  --sdr-accent-dim: rgba(0, 229, 255, 0.16);
+  --sdr-glow: 0 0 14px rgba(0, 229, 255, 0.28);
+  --sdr-freq-color: #ff2bd6;
 }
 
 /* ---- Component Styles ---- */
@@ -700,6 +901,583 @@
     color: var(--color-text-dim);
   }
 }
+
+/* ---- LCD theme chrome: flatter, tighter and lighter ---- */
+[data-theme="default"] .rounded-md { border-radius: 3px; }
+[data-theme="default"] .rounded-lg { border-radius: 4px; }
+[data-theme="default"] .rounded-xl { border-radius: 4px; }
+[data-theme="default"] .rounded-sm { border-radius: 1px; }
+
+[data-theme="default"] .sdr-panel {
+  border-radius: 3px;
+}
+
+[data-theme="default"] .sdr-panel-header {
+  gap: 6px;
+  padding: 6px 9px;
+}
+
+[data-theme="default"] .sdr-panel-header.collapsible:hover {
+  border-radius: 2px 2px 0 0;
+}
+
+[data-theme="default"] .sdr-panel-header.collapsed {
+  border-radius: 2px;
+}
+
+[data-theme="default"] .sdr-panel-header::before {
+  top: 3px;
+  bottom: 3px;
+  border-radius: 0 1px 1px 0;
+}
+
+[data-theme="default"] .sdr-panel .p-3 {
+  padding: 0.55rem;
+}
+
+[data-theme="default"] .sdr-panel .p-2 {
+  padding: 0.4rem;
+}
+
+[data-theme="default"] .sdr-btn {
+  padding: 4px 8px;
+  border-radius: 2px;
+}
+
+[data-theme="default"] .sdr-mode-btn {
+  padding: 4px 8px;
+  border-radius: 2px;
+}
+
+[data-theme="default"] .mil-btn {
+  gap: 4px;
+  padding: 5px 7px 4px;
+  min-width: 40px;
+  border-radius: 2px;
+  color: #bdc9d8;
+  background: linear-gradient(175deg, #2a374a 0%, #1b2635 60%, #141c28 100%);
+  border-top-color: #43546a;
+  border-left-color: #384a60;
+  border-right-color: #19222f;
+  border-bottom-color: #111822;
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,0.07),
+    inset 0 -1px 0 rgba(0,0,0,0.38),
+    0 1px 3px rgba(0,0,0,0.45);
+}
+
+[data-theme="default"] .mil-btn::before {
+  width: 16px;
+  height: 3px;
+  border-radius: 1px;
+  background: #2c3b50;
+}
+
+[data-theme="default"] .mil-btn:hover {
+  color: #e2ebf6;
+  background: linear-gradient(175deg, #334259 0%, #222e40 60%, #182231 100%);
+}
+
+[data-theme="default"] .mil-btn.active {
+  color: #f0f6ff;
+  background: linear-gradient(175deg, #26374c 0%, #192738 60%, #111b28 100%);
+  border-top-color: #4a647e;
+  border-left-color: #3d526a;
+}
+
+[data-theme="default"] .admin-input {
+  padding: 0.3rem 0.55rem;
+  border-radius: 1px;
+  background: var(--color-sdr-card);
+  border-color: var(--color-border-light);
+}
+
+[data-theme="default"] .admin-input:focus {
+  background: var(--color-sdr-elevated);
+}
+
+/* ---- Military F-16 cockpit chrome ---- */
+[data-theme="military"] .rounded-md { border-radius: 1px; }
+[data-theme="military"] .rounded-lg { border-radius: 2px; }
+[data-theme="military"] .rounded-xl { border-radius: 2px; }
+[data-theme="military"] .rounded-sm { border-radius: 0; }
+
+[data-theme="military"] .sdr-panel {
+  position: relative;
+  border-radius: 1px;
+  border-color: var(--color-border);
+  background: linear-gradient(180deg, #202518 0%, #15190e 55%, #10140a 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.78),
+    0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="military"] .sdr-panel::after {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 0 0, rgba(0, 0, 0, 0.8) 0 1px, transparent 1.3px),
+    radial-gradient(circle at 100% 0, rgba(0, 0, 0, 0.8) 0 1px, transparent 1.3px),
+    radial-gradient(circle at 0 100%, rgba(0, 0, 0, 0.8) 0 1px, transparent 1.3px),
+    radial-gradient(circle at 100% 100%, rgba(0, 0, 0, 0.8) 0 1px, transparent 1.3px);
+  background-size: 3px 3px;
+  background-repeat: no-repeat;
+  background-position:
+    4px 4px,
+    calc(100% - 4px) 4px,
+    4px calc(100% - 4px),
+    calc(100% - 4px) calc(100% - 4px);
+  opacity: 0.75;
+}
+
+[data-theme="military"] .sdr-panel-header {
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 1px 1px 0 0;
+  color: #ece9d0;
+  letter-spacing: 0.12em;
+  background: linear-gradient(180deg, #2d331f 0%, #1e2315 65%, #171b11 100%);
+  border-bottom-color: #4a4f3a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="military"] .sdr-panel-header.collapsible:hover {
+  border-radius: 1px 1px 0 0;
+  background: linear-gradient(180deg, #363d28 0%, #262c1b 65%, #1b2013 100%);
+}
+
+[data-theme="military"] .sdr-panel-header.collapsed {
+  border-radius: 1px;
+}
+
+[data-theme="military"] .sdr-panel-header::before {
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  border-radius: 0;
+  background: repeating-linear-gradient(
+    180deg,
+    #d8b24a 0 5px,
+    #171b11 5px 10px
+  );
+  box-shadow: 1px 0 0 rgba(0, 0, 0, 0.35);
+}
+
+[data-theme="military"] .sdr-panel-header::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(226, 184, 78, 0.42) 0 7px,
+    transparent 7px 14px
+  );
+  opacity: 0.28;
+  pointer-events: none;
+}
+
+[data-theme="military"] .sdr-panel .p-3 {
+  padding: 0.6rem;
+}
+
+[data-theme="military"] .sdr-panel .p-2 {
+  padding: 0.45rem;
+}
+
+[data-theme="military"] .sdr-btn {
+  padding: 4px 8px;
+  border-radius: 1px;
+  border: 1px solid #555b41;
+  color: #e5e2c9;
+  background: linear-gradient(180deg, #363d28 0%, #232819 55%, #171b11 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="military"] .sdr-mode-btn {
+  padding: 4px 8px;
+  border-radius: 1px;
+  color: #c9c6ad;
+}
+
+[data-theme="military"] .mil-btn {
+  gap: 4px;
+  min-width: 40px;
+  padding: 5px 7px 4px;
+  border-radius: 1px;
+  color: #d8d5bd;
+  background: linear-gradient(180deg, #3b4129 0%, #262b1c 48%, #171b11 100%);
+  border-top: 1px solid #666b4d;
+  border-left: 1px solid #4d5339;
+  border-right: 1px solid #13170d;
+  border-bottom: 1px solid #090c07;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -2px 3px rgba(0, 0, 0, 0.52),
+    0 2px 4px rgba(0, 0, 0, 0.6);
+}
+
+[data-theme="military"] .mil-btn::before {
+  width: 16px;
+  height: 3px;
+  border-radius: 0;
+  background: #3c4228;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.8),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="military"] .mil-btn:hover {
+  color: #fffef0;
+  background: linear-gradient(180deg, #454d35 0%, #2d3322 48%, #1d2215 100%);
+}
+
+[data-theme="military"] .mil-btn:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.75),
+    0 1px 1px rgba(0, 0, 0, 0.4);
+}
+
+[data-theme="military"] .mil-btn.active {
+  color: #f5f3dc;
+  background: linear-gradient(180deg, #303823 0%, #232919 55%, #171b11 100%);
+  border-top-color: #555c3f;
+  border-left-color: #434a32;
+}
+
+[data-theme="military"] .mil-btn.active::before {
+  background: var(--sdr-accent);
+  box-shadow:
+    0 0 6px var(--sdr-accent),
+    0 0 12px rgba(199, 211, 106, 0.45),
+    inset 0 1px 1px rgba(255, 255, 255, 0.25);
+}
+
+[data-theme="military"] .mil-btn.decoder-in-range:not(.active)::before {
+  background: rgba(199, 211, 106, 0.58);
+  box-shadow:
+    0 0 5px rgba(199, 211, 106, 0.5),
+    inset 0 1px 1px rgba(255, 255, 255, 0.22);
+}
+
+[data-theme="military"] .decoder-rail-btn.in-range .decoder-rail-dot {
+  background: rgba(199, 211, 106, 0.62);
+  box-shadow: 0 0 4px rgba(199, 211, 106, 0.48);
+}
+
+[data-theme="military"] .decoder-rail-btn.active .decoder-rail-dot {
+  background: var(--sdr-accent);
+  box-shadow:
+    0 0 5px var(--sdr-accent),
+    0 0 9px rgba(199, 211, 106, 0.5);
+}
+
+[data-theme="military"] .admin-input {
+  padding: 0.3rem 0.55rem;
+  border-radius: 1px;
+  color: #edeada;
+  background: #0f130a;
+  border-color: #4a4f3a;
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.7),
+    0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+[data-theme="military"] .admin-input:focus {
+  border-color: var(--sdr-accent);
+  background: #14190e;
+}
+
+[data-theme="military"] input[type="checkbox"],
+[data-theme="military"] input[type="radio"] {
+  accent-color: var(--sdr-accent);
+}
+
+[data-theme="military"] .sdr-range {
+  height: 22px;
+}
+
+[data-theme="military"] .sdr-range::-webkit-slider-runnable-track {
+  height: 8px;
+  border-radius: 0;
+  border: 1px solid #4a4f3a;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(199, 211, 106, 0.28) 0 1px,
+      transparent 1px 8px
+    ),
+    linear-gradient(180deg, #080b06 0%, #1b2013 55%, #10140a 100%);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.8),
+    0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+[data-theme="military"] .sdr-range::-webkit-slider-thumb {
+  width: 12px;
+  height: 22px;
+  margin-top: -8px;
+  border-radius: 1px;
+  background: linear-gradient(180deg, #5e6445 0%, #363c29 45%, #171b11 100%);
+  border-top: 1px solid #7d8361;
+  border-left: 2px solid var(--sdr-accent);
+  border-right: 1px solid #0e1209;
+  border-bottom: 1px solid #0c0f08;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    1px 2px 4px rgba(0, 0, 0, 0.75);
+}
+
+[data-theme="military"] .sdr-range::-webkit-slider-thumb:hover {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 0 7px var(--sdr-accent-dim),
+    1px 2px 4px rgba(0, 0, 0, 0.8);
+  transform: none;
+}
+
+[data-theme="military"] .sdr-range::-webkit-slider-thumb:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 3px rgba(0, 0, 0, 0.6),
+    0 0 9px var(--sdr-accent-dim);
+}
+
+[data-theme="military"] .sdr-range::-moz-range-track {
+  height: 8px;
+  border-radius: 0;
+  border: 1px solid #4a4f3a;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(199, 211, 106, 0.28) 0 1px,
+      transparent 1px 8px
+    ),
+    linear-gradient(180deg, #080b06 0%, #1b2013 55%, #10140a 100%);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.8);
+}
+
+[data-theme="military"] .sdr-range::-moz-range-thumb {
+  width: 12px;
+  height: 22px;
+  border-radius: 1px;
+  background: linear-gradient(180deg, #5e6445 0%, #363c29 45%, #171b11 100%);
+  border-top: 1px solid #7d8361;
+  border-left: 2px solid var(--sdr-accent);
+  border-right: 1px solid #0e1209;
+  border-bottom: 1px solid #0c0f08;
+  box-shadow: 1px 2px 4px rgba(0, 0, 0, 0.75);
+}
+
+/* ---- Neon futuristic chrome — flat surfaces, crisp outlines ---- */
+[data-theme="neon"] [class*="bg-gradient"] {
+  background-image: none !important;
+}
+
+[data-theme="neon"] .rounded-md { border-radius: 3px; }
+[data-theme="neon"] .rounded-lg { border-radius: 4px; }
+[data-theme="neon"] .rounded-xl { border-radius: 4px; }
+[data-theme="neon"] .rounded-sm { border-radius: 1px; }
+
+[data-theme="neon"] .sdr-panel {
+  border-radius: 3px;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-sdr-surface);
+  background-image: none;
+  box-shadow: none;
+}
+
+[data-theme="neon"] .sdr-panel-header {
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 3px 3px 0 0;
+  color: var(--color-text-primary);
+  letter-spacing: 0.13em;
+  background-color: var(--color-sdr-elevated);
+  background-image: none;
+  border-bottom: 1px solid var(--color-border);
+  box-shadow: none;
+}
+
+[data-theme="neon"] .sdr-panel-header::before {
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 0;
+  background: var(--sdr-accent);
+  box-shadow: 0 0 8px var(--sdr-accent);
+}
+
+[data-theme="neon"] .sdr-panel-header.collapsible:hover {
+  border-radius: 3px 3px 0 0;
+  background: var(--color-sdr-hover);
+}
+
+[data-theme="neon"] .sdr-panel-header.collapsed {
+  border-radius: 3px;
+}
+
+[data-theme="neon"] .sdr-panel .p-3 {
+  padding: 0.85rem;
+}
+
+[data-theme="neon"] .sdr-panel .p-2 {
+  padding: 0.6rem;
+}
+
+[data-theme="neon"] .sdr-btn {
+  padding: 7px 12px;
+  border-radius: 2px;
+  border: 1px solid var(--color-border-light);
+  color: var(--color-text-primary);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+
+[data-theme="neon"] .sdr-btn:hover {
+  border-color: var(--sdr-accent);
+  color: #ffffff;
+  box-shadow: 0 0 8px rgba(0, 229, 255, 0.18);
+}
+
+[data-theme="neon"] .sdr-mode-btn {
+  padding: 6px 10px;
+  border-radius: 2px;
+  color: var(--color-text-secondary);
+  background: transparent;
+}
+
+[data-theme="neon"] .mil-btn {
+  gap: 5px;
+  min-width: 46px;
+  padding: 7px 10px 6px;
+  border-radius: 2px;
+  color: #c8d6e8;
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid #24374e;
+  box-shadow: none;
+}
+
+[data-theme="neon"] .mil-btn::before {
+  width: 18px;
+  height: 2px;
+  border-radius: 0;
+  background: #1b2a3d;
+  box-shadow: none;
+}
+
+[data-theme="neon"] .mil-btn:hover {
+  color: #ffffff;
+  border-color: var(--sdr-accent);
+  background-color: rgba(0, 229, 255, 0.04);
+  box-shadow: 0 0 9px rgba(0, 229, 255, 0.16);
+}
+
+[data-theme="neon"] .mil-btn:active {
+  transform: translateY(1px);
+  box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.2);
+}
+
+[data-theme="neon"] .mil-btn.active {
+  color: #ffffff;
+  border-color: var(--sdr-accent);
+  background-color: rgba(0, 229, 255, 0.07);
+  box-shadow:
+    0 0 0 1px rgba(0, 229, 255, 0.12),
+    0 0 11px rgba(0, 229, 255, 0.18);
+}
+
+[data-theme="neon"] .mil-btn.active::before {
+  background: var(--sdr-accent);
+  box-shadow: 0 0 8px var(--sdr-accent);
+}
+
+[data-theme="neon"] .mil-btn.decoder-in-range:not(.active)::before {
+  background: rgba(0, 229, 255, 0.55);
+  box-shadow: 0 0 6px rgba(0, 229, 255, 0.45);
+}
+
+[data-theme="neon"] .admin-input {
+  padding: 0.45rem 0.75rem;
+  border-radius: 2px;
+  color: var(--color-text-primary);
+  background: #070b12;
+  border: 1px solid #23344a;
+  box-shadow: none;
+}
+
+[data-theme="neon"] .admin-input:focus {
+  border-color: var(--sdr-accent);
+  background: #0a111a;
+  box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.18);
+}
+
+[data-theme="neon"] input[type="checkbox"],
+[data-theme="neon"] input[type="radio"] {
+  accent-color: var(--sdr-accent);
+}
+
+[data-theme="neon"] .sdr-range {
+  height: 22px;
+}
+
+[data-theme="neon"] .sdr-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 1px;
+  background: #0a111b;
+  border: 1px solid #23344a;
+  box-shadow: none;
+}
+
+[data-theme="neon"] .sdr-range::-webkit-slider-thumb {
+  width: 8px;
+  height: 20px;
+  margin-top: -9px;
+  border-radius: 1px;
+  background: #070b12;
+  border: 1px solid var(--sdr-accent);
+  box-shadow: 0 0 7px rgba(0, 229, 255, 0.4);
+}
+
+[data-theme="neon"] .sdr-range::-webkit-slider-thumb:hover {
+  transform: none;
+  box-shadow: 0 0 10px rgba(0, 229, 255, 0.6);
+}
+
+[data-theme="neon"] .sdr-range::-webkit-slider-thumb:active {
+  transform: none;
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.7);
+}
+
+[data-theme="neon"] .sdr-range::-moz-range-track {
+  height: 4px;
+  border-radius: 1px;
+  background: #0a111b;
+  border: 1px solid #23344a;
+  box-shadow: none;
+}
+
+[data-theme="neon"] .sdr-range::-moz-range-thumb {
+  width: 8px;
+  height: 20px;
+  border-radius: 1px;
+  background: #070b12;
+  border: 1px solid var(--sdr-accent);
+  box-shadow: 0 0 7px rgba(0, 229, 255, 0.4);
+}
+
 
 /* ---- Global Styles ---- */
 @layer base {

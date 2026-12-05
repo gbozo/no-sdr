@@ -18,7 +18,7 @@ import { Component, Show, createEffect, createMemo, createSignal, onCleanup, onM
 import { engine } from '../engine/sdr-engine.js';
 import { store, type AdminBookmark, type Bookmark } from '../store/index.js';
 import { bands as bandPlan, type BandEntry } from '../store/bandplan.js';
-import { isDecoderMode, normalizeBookmarkMode, DEMOD_MODES } from '~/shared';
+import { isDecoderMode, normalizeBookmarkMode, DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
 import type { DemodMode, UserLocation } from '~/shared';
 import {
   bandColors,
@@ -598,6 +598,11 @@ const MarkerBar: Component = () => {
   };
 
   const onPointerMove = (e: MouseEvent) => {
+    if (panAnchorX !== null) {
+      handleRibbonPointerMove(e);
+      setTip(null);
+      return;
+    }
     const rect = canvasRef?.getBoundingClientRect();
     setCursor({ x: e.clientX, y: e.clientY, barTop: rect?.top ?? 0 });
     const hit = locate(e);
@@ -606,6 +611,99 @@ const MarkerBar: Component = () => {
     // width; until then the default maximum half-width keeps it on screen.
     if (nextTip !== tip()) setTipWidth(0);
     setTip(nextTip);
+  };
+
+  // ── Spectrum-style zoom/pan on the band/bookmark ribbon ────────────────
+  let panAnchorX: number | null = null;
+  let suppressClick = false;
+
+  const ribbonRelX = (e: MouseEvent | PointerEvent): number => {
+    const rect = canvasRef?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  };
+
+  const panViewport = (delta: number) => {
+    const [zs, ze] = store.spectrumZoom();
+    const span = ze - zs;
+    let ns = zs + delta;
+    let ne = ze + delta;
+    if (ns < 0) { ns = 0; ne = span; }
+    if (ne > 1) { ne = 1; ns = 1 - span; }
+    if (ns === zs && ne === ze) return;
+    engine.setSpectrumZoom(ns, ne);
+  };
+
+  const handleRibbonWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    const [zs, ze] = store.spectrumZoom();
+    const span = ze - zs;
+    const rawDelta = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY;
+    const rawDeltaX = e.deltaMode === 1 ? e.deltaX * 40 : e.deltaX;
+
+    if (e.shiftKey || Math.abs(rawDeltaX) > Math.abs(rawDelta)) {
+      panViewport((e.shiftKey ? rawDelta : rawDeltaX) * 0.001 * span);
+      return;
+    }
+
+    const pivot = ribbonRelX(e);
+    const newSpan = Math.min(1, Math.max(MIN_SPECTRUM_ZOOM_SPAN, span * Math.pow(1.002, rawDelta)));
+    const pivotFrac = zs + pivot * span;
+    let newStart = pivotFrac - pivot * newSpan;
+    let newEnd = newStart + newSpan;
+    if (newStart < 0) { newEnd -= newStart; newStart = 0; }
+    if (newEnd > 1) { newStart -= (newEnd - 1); newEnd = 1; }
+    newStart = Math.max(0, newStart);
+    newEnd = Math.min(1, newEnd);
+    const finalSpan = newEnd - newStart;
+    if (finalSpan < MIN_SPECTRUM_ZOOM_SPAN) return;
+    if (finalSpan > 0.999) { newStart = 0; newEnd = 1; }
+    if (zs === newStart && ze === newEnd) return;
+    engine.setSpectrumZoom(newStart, newEnd);
+  };
+
+  const handleRibbonPointerDown = (e: PointerEvent) => {
+    if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      panAnchorX = ribbonRelX(e);
+      suppressClick = e.button === 0;
+      canvasRef?.setPointerCapture(e.pointerId);
+      engine.beginWaterfallPan();
+      setTip(null);
+    }
+  };
+
+  const handleRibbonPointerMove = (e: MouseEvent) => {
+    if (panAnchorX === null) return;
+    const rx = ribbonRelX(e);
+    const [zs, ze] = store.spectrumZoom();
+    panViewport((panAnchorX - rx) * (ze - zs));
+    panAnchorX = rx;
+    engine.drawWaterfallPan();
+    setTip(null);
+  };
+
+  const handleRibbonPointerUp = (e: PointerEvent) => {
+    if (panAnchorX === null) return;
+    panAnchorX = null;
+    canvasRef?.releasePointerCapture(e.pointerId);
+    engine.endWaterfallPan();
+    if (e.button === 1) {
+      suppressClick = false;
+    } else {
+      // Let a click that already followed the pointerup consume the flag; clear
+      // it afterwards if the drag ended outside the canvas and no click arrived.
+      window.setTimeout(() => { suppressClick = false; }, 0);
+    }
+  };
+
+  // Suppress the click that follows a Shift+drag pan; an un-dragged Shift-click
+  // is still a no-op (the spectrum behaves the same way).
+  const consumeRibbonClick = (): boolean => {
+    if (!suppressClick) return false;
+    suppressClick = false;
+    return true;
   };
 
   // Keep the tooltip centred on the pointer, but shift it on the X axis at the
@@ -620,6 +718,7 @@ const MarkerBar: Component = () => {
   };
 
   const onClick = async (e: MouseEvent) => {
+    if (consumeRibbonClick()) return;
     const hit = locate(e);
     if (!hit) return;
     if (hit.kind === 'bookmark' && !hit.mark.implemented) return;
@@ -675,7 +774,11 @@ const MarkerBar: Component = () => {
         class="block cursor-pointer"
         style={{ width: '100%', height: `${MARKER_BAR_HEIGHT}px` }}
         onPointerMove={onPointerMove}
+        onPointerDown={handleRibbonPointerDown}
+        onPointerUp={handleRibbonPointerUp}
+        onPointerCancel={handleRibbonPointerUp}
         onPointerLeave={() => setTip(null)}
+        onWheel={handleRibbonWheel}
         onClick={onClick}
       />
       <Show when={tip()}>

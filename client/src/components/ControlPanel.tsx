@@ -15,6 +15,36 @@ import PanelDragHandle from './PanelDragHandle.js';
 import DongleIcon from './DongleIcon.js';
 import { usePanelState } from '../lib/panels.js';
 
+const HudToggle: Component<{
+  visible: boolean;
+  label: string;
+  onToggle: () => void;
+}> = (props) => (
+  <button
+    type="button"
+    class={`shrink-0 p-0.5 rounded-sm transition-colors ${
+      props.visible
+        ? 'text-[var(--sdr-accent)] hover:text-cyan'
+        : 'text-text-dim hover:text-text-secondary'
+    }`}
+    onClick={(event) => {
+      event.stopPropagation();
+      props.onToggle();
+    }}
+    title={`${props.visible ? 'Hide' : 'Show'} ${props.label} HUD`}
+    aria-label={`${props.visible ? 'Hide' : 'Show'} ${props.label} HUD`}
+    aria-pressed={props.visible}
+  >
+    <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8Z" />
+      <circle cx="8" cy="8" r="2" />
+      <Show when={!props.visible}>
+        <path d="M2.5 2.5l11 11" />
+      </Show>
+    </svg>
+  </button>
+);
+
 const ControlPanel: Component<{ mobileSignal?: boolean }> = (props) => {
   return (
     <div class="flex flex-col gap-3">
@@ -672,14 +702,21 @@ export const ReceiverPanel: Component = () => {
           <path d="M3 3a7 7 0 0 0 0 10M13 3a7 7 0 0 1 0 10M5.5 5.5a3.5 3.5 0 0 0 0 5M10.5 5.5a3.5 3.5 0 0 1 0 5" />
         </svg>
         <span>Receiver</span>
-        <Show when={!open()}>
-          <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal whitespace-nowrap">
-            {formatFrequencyDotted(store.tunedFrequency())} Hz
-            <span class="text-text-dim mx-1">·</span>
-            {DEMOD_MODES[store.mode()]?.shortName ?? ''}
-          </span>
-        </Show>
-        <span class={`ml-auto text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
+        <div class="ml-auto flex items-center gap-1.5 min-w-0">
+          <Show when={!open()}>
+            <span class="min-w-0 truncate text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal whitespace-nowrap">
+              {formatFrequencyDotted(store.tunedFrequency())} Hz
+              <span class="text-text-dim mx-1">·</span>
+              {DEMOD_MODES[store.mode()]?.shortName ?? ''}
+            </span>
+          </Show>
+          <HudToggle
+            visible={store.tuningHudVisible()}
+            label="receiver"
+            onToggle={() => store.setTuningHudVisible(!store.tuningHudVisible())}
+          />
+          <span class={`text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
+        </div>
       </div>
       <Show when={open()}>
         <FrequencyDisplay embedded />
@@ -2054,7 +2091,7 @@ export const SignalPanel: Component = () => {
     if (!ctx) return;
 
     const theme = document.documentElement.dataset.theme ?? 'default';
-    const accentRaw = theme === 'vfd' ? '#ffaa00' : theme === 'crt' ? '#44ee66' : '#22ccee';
+    const accentRaw = theme === 'vfd' ? '#ffaa00' : theme === 'crt' ? '#44ee66' : theme === 'military' ? '#c7d36a' : theme === 'neon' ? '#00e5ff' : '#22ccee';
     // Parse hex to rgba helper
     const hexToRgba = (hex: string, a: number) => {
       const r = parseInt(hex.slice(1, 3), 16);
@@ -2332,6 +2369,7 @@ export const SignalPanel: Component = () => {
 
     // ── Theme-aware backlit face ──
     const theme = document.documentElement.dataset.theme ?? 'default';
+    const meterRadius = theme === 'military' ? 1 : theme === 'neon' ? 2 : 4;
 
     // Per-theme gradient stops: [center, mid, outer, edge]
     // VFD  → warm amber/orange backlight
@@ -2341,18 +2379,30 @@ export const SignalPanel: Component = () => {
       ? ['#ffe060', '#ffb020', '#e07000', '#b04400']
       : theme === 'crt'
       ? ['#c8ffcc', '#50e870', '#18a840', '#0a5c20']
+      : theme === 'military'
+      ? ['#b8b290', '#7e7a5d', '#4b4732', '#242316']
+      : theme === 'neon'
+      ? ['#08131a', '#08131a', '#08131a', '#08131a']
       : ['#e8eef8', '#c0cede', '#8090aa', '#3a4a5e']; // default LCD
 
     const vigDark = theme === 'vfd'
       ? 'rgba(60,10,0,0.40)'
       : theme === 'crt'
       ? 'rgba(0,30,5,0.40)'
+      : theme === 'military'
+      ? 'rgba(20,22,8,0.46)'
+      : theme === 'neon'
+      ? 'rgba(0,0,0,0)'
       : 'rgba(10,18,30,0.45)';
 
     const bezelColor = theme === 'vfd'
       ? 'rgba(80,25,0,0.7)'
       : theme === 'crt'
       ? 'rgba(0,50,10,0.7)'
+      : theme === 'military'
+      ? 'rgba(56,60,28,0.75)'
+      : theme === 'neon'
+      ? 'rgba(0,229,255,0.5)'
       : 'rgba(20,35,55,0.7)';
 
     const bgGrad = ctx.createRadialGradient(w * 0.5, h * 0.15, 0, w * 0.5, h * 0.6, w * 0.72);
@@ -2362,7 +2412,7 @@ export const SignalPanel: Component = () => {
     bgGrad.addColorStop(1,    stops[3]);
     ctx.fillStyle = bgGrad;
     ctx.beginPath();
-    ctx.roundRect(0, 0, w, h, 4);
+    ctx.roundRect(0, 0, w, h, meterRadius);
     ctx.fill();
 
     // Vignette
@@ -2371,14 +2421,14 @@ export const SignalPanel: Component = () => {
     vig.addColorStop(1, vigDark);
     ctx.fillStyle = vig;
     ctx.beginPath();
-    ctx.roundRect(0, 0, w, h, 4);
+    ctx.roundRect(0, 0, w, h, meterRadius);
     ctx.fill();
 
     // Bezel
     ctx.strokeStyle = bezelColor;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.roundRect(0.75, 0.75, w-1.5, h-1.5, 4);
+    ctx.roundRect(0.75, 0.75, w-1.5, h-1.5, meterRadius);
     ctx.stroke();
 
     return off;
@@ -2398,19 +2448,19 @@ export const SignalPanel: Component = () => {
 
     // Theme-aware ink colours for ticks and labels
     const theme = document.documentElement.dataset.theme ?? 'default';
-    const inkDark   = theme === 'crt' ? '#0a3010'                 : theme === 'vfd' ? '#2a1a08'                 : '#1a2540';
-    const inkOver   = theme === 'crt' ? '#0a5010'                 : theme === 'vfd' ? '#9a1010'                 : '#1a3a7a';
-    const inkDimA   = theme === 'crt' ? 'rgba(10,48,16,0.45)'     : theme === 'vfd' ? 'rgba(60,45,30,0.45)'     : 'rgba(26,45,80,0.45)';
-    const inkOverA  = theme === 'crt' ? 'rgba(10,80,16,0.50)'     : theme === 'vfd' ? 'rgba(160,30,30,0.50)'    : 'rgba(26,60,160,0.50)';
-    const arcGreen  = theme === 'crt' ? 'rgba(0,120,30,0.20)'     : theme === 'vfd' ? 'rgba(40,100,60,0.15)'    : 'rgba(20,60,140,0.18)';
-    const arcRed    = theme === 'crt' ? 'rgba(0,100,20,0.15)'     : theme === 'vfd' ? 'rgba(180,30,30,0.15)'    : 'rgba(60,100,200,0.18)';
-    const powerInk  = theme === 'crt' ? 'rgba(0,60,15,0.65)'      : theme === 'vfd' ? 'rgba(60,40,10,0.65)'     : 'rgba(20,50,110,0.65)';
-    const powerFill = theme === 'crt' ? 'rgba(0,50,10,0.70)'      : theme === 'vfd' ? 'rgba(50,30,5,0.70)'      : 'rgba(20,45,100,0.70)';
-    const labelInk  = theme === 'crt' ? 'rgba(0,60,15,0.80)'      : theme === 'vfd' ? 'rgba(40,25,5,0.80)'      : 'rgba(20,50,110,0.80)';
-    const sigLvlInk = theme === 'crt' ? 'rgba(0,50,10,0.55)'      : theme === 'vfd' ? 'rgba(50,30,5,0.55)'      : 'rgba(20,45,100,0.55)';
-    const powerArcA = theme === 'crt' ? 'rgba(0,50,10,0.18)'      : theme === 'vfd' ? 'rgba(60,40,10,0.18)'     : 'rgba(20,40,90,0.18)';
-    const powerDimA = theme === 'crt' ? 'rgba(0,50,10,0.30)'      : theme === 'vfd' ? 'rgba(60,40,10,0.30)'     : 'rgba(20,40,90,0.30)';
-    const powerMidA = theme === 'crt' ? 'rgba(0,50,10,0.45)'      : theme === 'vfd' ? 'rgba(60,40,10,0.45)'     : 'rgba(20,40,90,0.45)';
+    const inkDark   = theme === 'neon' ? '#7fe9f5' : theme === 'military' ? '#3a3418'             : theme === 'crt' ? '#0a3010'                 : theme === 'vfd' ? '#2a1a08'                 : '#1a2540';
+    const inkOver   = theme === 'neon' ? '#ffffff' : theme === 'military' ? '#6a5a18'             : theme === 'crt' ? '#0a5010'                 : theme === 'vfd' ? '#9a1010'                 : '#1a3a7a';
+    const inkDimA   = theme === 'neon' ? 'rgba(0,229,255,0.48)' : theme === 'military' ? 'rgba(90,80,30,0.45)' : theme === 'crt' ? 'rgba(10,48,16,0.45)'     : theme === 'vfd' ? 'rgba(60,45,30,0.45)'     : 'rgba(26,45,80,0.45)';
+    const inkOverA  = theme === 'neon' ? 'rgba(255,255,255,0.52)' : theme === 'military' ? 'rgba(120,95,30,0.50)': theme === 'crt' ? 'rgba(10,80,16,0.50)'     : theme === 'vfd' ? 'rgba(160,30,30,0.50)'    : 'rgba(26,60,160,0.50)';
+    const arcGreen  = theme === 'neon' ? 'rgba(0,229,255,0.22)' : theme === 'military' ? 'rgba(100,140,30,0.18)': theme === 'crt' ? 'rgba(0,120,30,0.20)'    : theme === 'vfd' ? 'rgba(40,100,60,0.15)'    : 'rgba(20,60,140,0.18)';
+    const arcRed    = theme === 'neon' ? 'rgba(255,43,214,0.18)' : theme === 'military' ? 'rgba(180,90,20,0.16)': theme === 'crt' ? 'rgba(0,100,20,0.15)'     : theme === 'vfd' ? 'rgba(180,30,30,0.15)'    : 'rgba(60,100,200,0.18)';
+    const powerInk  = theme === 'neon' ? 'rgba(110,244,255,0.65)' : theme === 'military' ? 'rgba(80,70,20,0.65)' : theme === 'crt' ? 'rgba(0,60,15,0.65)'      : theme === 'vfd' ? 'rgba(60,40,10,0.65)'     : 'rgba(20,50,110,0.65)';
+    const powerFill = theme === 'neon' ? 'rgba(0,229,255,0.25)' : theme === 'military' ? 'rgba(65,55,15,0.70)' : theme === 'crt' ? 'rgba(0,50,10,0.70)'      : theme === 'vfd' ? 'rgba(50,30,5,0.70)'      : 'rgba(20,45,100,0.70)';
+    const labelInk  = theme === 'neon' ? 'rgba(200,248,255,0.85)' : theme === 'military' ? 'rgba(80,65,20,0.80)' : theme === 'crt' ? 'rgba(0,60,15,0.80)'      : theme === 'vfd' ? 'rgba(40,25,5,0.80)'      : 'rgba(20,50,110,0.80)';
+    const sigLvlInk = theme === 'neon' ? 'rgba(120,245,255,0.75)' : theme === 'military' ? 'rgba(80,65,20,0.55)' : theme === 'crt' ? 'rgba(0,50,10,0.55)'      : theme === 'vfd' ? 'rgba(50,30,5,0.55)'      : 'rgba(20,45,100,0.55)';
+    const powerArcA = theme === 'neon' ? 'rgba(0,229,255,0.22)' : theme === 'military' ? 'rgba(80,70,20,0.18)' : theme === 'crt' ? 'rgba(0,50,10,0.18)'      : theme === 'vfd' ? 'rgba(60,40,10,0.18)'     : 'rgba(20,40,90,0.18)';
+    const powerDimA = theme === 'neon' ? 'rgba(0,229,255,0.32)' : theme === 'military' ? 'rgba(70,60,15,0.30)' : theme === 'crt' ? 'rgba(0,50,10,0.30)'      : theme === 'vfd' ? 'rgba(60,40,10,0.30)'     : 'rgba(20,40,90,0.30)';
+    const powerMidA = theme === 'neon' ? 'rgba(0,229,255,0.45)' : theme === 'military' ? 'rgba(75,65,18,0.45)' : theme === 'crt' ? 'rgba(0,50,10,0.45)'      : theme === 'vfd' ? 'rgba(60,40,10,0.45)'     : 'rgba(20,40,90,0.45)';
     const cx = w / 2;
     const cy = h + h * 0.60;
     const radius = Math.min(w * 0.55, h * 1.1);
@@ -2740,8 +2790,8 @@ export const SignalPanel: Component = () => {
     ctx.restore(); // needle shadow
 
     // ── dB + SNR readout ──
-    const sigLvlInk = currentTheme === 'crt' ? 'rgba(0,50,10,0.65)'   : currentTheme === 'vfd' ? 'rgba(60,40,10,0.70)'  : 'rgba(20,45,100,0.65)';
-    const snrInk    = currentTheme === 'crt' ? 'rgba(0,50,10,0.50)'   : currentTheme === 'vfd' ? 'rgba(60,40,10,0.55)'  : 'rgba(20,45,100,0.50)';
+    const sigLvlInk = currentTheme === 'neon' ? 'rgba(120,245,255,0.78)' : currentTheme === 'military' ? 'rgba(80,65,20,0.65)' : currentTheme === 'crt' ? 'rgba(0,50,10,0.65)'   : currentTheme === 'vfd' ? 'rgba(60,40,10,0.70)'  : 'rgba(20,45,100,0.65)';
+    const snrInk    = currentTheme === 'neon' ? 'rgba(120,245,255,0.62)' : currentTheme === 'military' ? 'rgba(80,65,20,0.50)' : currentTheme === 'crt' ? 'rgba(0,50,10,0.50)'   : currentTheme === 'vfd' ? 'rgba(60,40,10,0.55)'  : 'rgba(20,45,100,0.50)';
     const readoutSize = Math.max(8, w * 0.032);
     ctx.font      = `${readoutSize}px "Arial", sans-serif`;
     ctx.textAlign = 'center';
@@ -2822,13 +2872,14 @@ export const SignalPanel: Component = () => {
           <path d="M2 13V9M5 13V6M8 13V3M11 13V5.5M14 13V8" />
         </svg>
         <span>Signal</span>
+        <div class="ml-auto flex items-center gap-1 min-w-0">
         <Show when={!open()}>
-          <span class="ml-auto min-w-0 text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal truncate">
+          <span class="min-w-0 truncate text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
             {store.signalLevel().toFixed(0)} dBm · SNR {store.snr().toFixed(0)} dB
           </span>
         </Show>
         <Show when={open()}>
-          <div class="ml-auto flex items-center rounded-sm border border-border overflow-hidden">
+          <div class="flex items-center rounded-sm border border-border overflow-hidden">
             <button
               class={`px-1.5 py-0.5 text-[9px] font-mono uppercase tracking-wider transition-colors
                       ${store.meterStyle() === 'bar'
@@ -2853,7 +2904,13 @@ export const SignalPanel: Component = () => {
             </button>
           </div>
         </Show>
+        <HudToggle
+          visible={store.signalHudVisible()}
+          label="signal"
+          onToggle={() => store.setSignalHudVisible(!store.signalHudVisible())}
+        />
         <span class={`text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
+        </div>
       </div>
       <Show when={open()}>
         <div class="p-3">

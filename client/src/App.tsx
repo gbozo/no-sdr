@@ -9,6 +9,8 @@ import { engine } from './engine/sdr-engine.js';
 import type { DecoderSlot, DecoderStatus, DecoderWindowInfo } from '~/shared';
 import { gridFromLatLon } from '~/shared';
 import WaterfallDisplay from './components/WaterfallDisplay.js';
+import SignalHud from './components/SignalHud.js';
+import TuningHud from './components/TuningHud.js';
 import DecoderDisplay from './components/DecoderDisplay.js';
 import SignalAnalysis from './components/SignalAnalysis.js';
 import SpeechToText from './components/SpeechToText.js';
@@ -481,48 +483,39 @@ const App: Component = () => {
             }
           }}
         >
-          <svg class="w-4 h-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M8 14s4-4.2 4-7.3A4 4 0 004 6.7C4 9.8 8 14 8 14z"/>
-            <circle cx="8" cy="6.7" r="1.4"/>
+          <svg class="w-[18px] h-[18px] drop-shadow-[0_0_4px_rgba(34,211,238,0.45)]" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <radialGradient id="globe-ocean" cx="0.35" cy="0.28" r="0.85">
+                <stop offset="0" stop-color="#38bdf8" />
+                <stop offset="0.55" stop-color="#0284c7" />
+                <stop offset="1" stop-color="#075985" />
+              </radialGradient>
+              <linearGradient id="globe-land" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#86efac" />
+                <stop offset="0.55" stop-color="#22c55e" />
+                <stop offset="1" stop-color="#15803d" />
+              </linearGradient>
+              <clipPath id="globe-clip">
+                <circle cx="12" cy="12" r="9.5" />
+              </clipPath>
+            </defs>
+            <circle cx="12" cy="12" r="9.5" fill="url(#globe-ocean)" stroke="#bae6fd" stroke-width="0.8" />
+            <g clip-path="url(#globe-clip)">
+              <path d="M4.6 7.1c1.2-1.6 2.7-2.4 4.5-2.6 1.2-.1 2.2.4 2.7 1.2.5.8.2 1.7-.5 2.2-.9.7-2.1.6-3.1 1.1-1 .5-1.5 1.5-2.4 2.1-.9.6-1.9.6-2.6.1-.8-.6-1-1.8-.5-2.9.3-.5.9-1 1.9-1.2z" fill="url(#globe-land)" opacity="0.95" />
+              <path d="M8.6 12.3c.8-.1 1.5.3 1.9 1 .4.8.3 1.8-.2 2.6-.5.9-1.4 1.5-1.7 2.5-.3.9-.1 1.9-.6 2.6-.4.6-1.2.9-1.8.6-.6-.3-.8-1.1-.5-1.8.4-.9.3-1.9.7-2.8.4-.9 1.1-1.7 1.3-2.7.1-.6.2-1.3.9-2z" fill="url(#globe-land)" opacity="0.9" />
+              <path d="M12.8 6.1c1.3-.7 2.8-.6 3.9.1 1 .6 1.7 1.6 1.6 2.6-.1 1-.9 1.8-1.9 2.1-1 .3-2.1 0-3 .5-.9.5-1.4 1.5-2.3 1.9-.9.4-2 .2-2.5-.6-.4-.7-.1-1.7.5-2.3.6-.6 1.4-.9 2-1.5.6-.6.8-1.5 1.7-2.8z" fill="url(#globe-land)" opacity="0.95" />
+              <path d="M14.4 13.5c1.1-.2 2.1.2 2.7 1.1.6.9.5 2.1-.2 2.9-.7.8-1.9 1.1-2.9.7-1-.4-1.6-1.4-1.5-2.4.1-1 .8-2 1.9-2.3z" fill="url(#globe-land)" opacity="0.9" />
+              <path d="M17.6 8.7c1.2-.1 2.3.6 2.6 1.7.3 1-.4 2.1-1.4 2.5-.9.4-2 0-2.6-.8-.6-.8-.5-2 .2-2.8.3-.3.7-.5 1.2-.6z" fill="url(#globe-land)" opacity="0.85" />
+              <ellipse cx="12" cy="12" rx="9.5" ry="4.6" stroke="#e0f2fe" stroke-width="0.55" opacity="0.55" />
+              <ellipse cx="12" cy="12" rx="4.4" ry="9.5" stroke="#e0f2fe" stroke-width="0.55" opacity="0.5" />
+              <path d="M2.8 12h18.4M12 2.5v19" stroke="#e0f2fe" stroke-width="0.5" opacity="0.38" />
+              <circle cx="8.4" cy="6.9" r="2.7" fill="#ffffff" opacity="0.1" />
+            </g>
+            <circle cx="12" cy="12" r="9.5" stroke="#67e8f9" stroke-width="0.6" opacity="0.8" />
           </svg>
         </a>
 
-        {/* Admin Button */}
-        <a
-          href="/admin"
-          class="p-1.5 border border-border rounded-sm
-                 text-text-dim hover:text-amber hover:border-amber
-                 transition-colors inline-flex items-center"
-          title="Admin Settings"
-          onClick={(e) => {
-            // Allow Ctrl/Cmd/middle-click to open in new tab natively;
-            // only intercept plain left-clicks for client-side navigation.
-            if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
-              e.preventDefault();
-              navigate('/admin');
-            }
-          }}
-        >
-          <svg class="w-4 h-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M8 10a2 2 0 100-4 2 2 0 000 4z"/>
-            <path d="M13.3 10a1.1 1.1 0 00.2 1.2l.04.04a1.34 1.34 0 11-1.9 1.9l-.04-.04a1.1 1.1 0 00-1.2-.2 1.1 1.1 0 00-.67 1.01v.11a1.34 1.34 0 11-2.68 0v-.06a1.1 1.1 0 00-.72-1.01 1.1 1.1 0 00-1.2.2l-.04.04a1.34 1.34 0 11-1.9-1.9l.04-.04a1.1 1.1 0 00.2-1.2 1.1 1.1 0 00-1.01-.67h-.11a1.34 1.34 0 110-2.68h.06a1.1 1.1 0 001.01-.72 1.1 1.1 0 00-.2-1.2l-.04-.04a1.34 1.34 0 111.9-1.9l.04.04a1.1 1.1 0 001.2.2h.05a1.1 1.1 0 00.67-1.01v-.11a1.34 1.34 0 112.68 0v.06a1.1 1.1 0 00.72 1.01 1.1 1.1 0 001.2-.2l.04-.04a1.34 1.34 0 111.9 1.9l-.04.04a1.1 1.1 0 00-.2 1.2v.05a1.1 1.1 0 001.01.67h.11a1.34 1.34 0 110 2.68h-.06a1.1 1.1 0 00-1.01.72z"/>
-          </svg>
-        </a>
-
-        {/* GitHub link */}
-        <a
-          href="https://github.com/gbozo/no-sdr"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="p-1.5 border border-border rounded-sm
-                 text-text-dim hover:text-cyan hover:border-cyan
-                 transition-colors inline-flex items-center"
-          title="View source on GitHub"
-        >
-          <svg class="w-4 h-4" viewBox="0 0 16 16" fill="currentColor">
-            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
-          </svg>
-        </a>
+        <ThemeMenu />
         </div>
         </div>
 
@@ -555,10 +548,16 @@ const App: Component = () => {
           <div class="md:flex-1 md:min-h-0 p-2 flex flex-col gap-2" style="min-height: 50vh">
             {/* One workspace (or none): keep the waterfall + spectrum on top. */}
             <Show when={!bothWorkspaces()}>
-              <div class={`flex-1 min-h-0 rounded-md overflow-hidden border border-border bg-black flex flex-col ${
+              <div class={`relative flex-1 min-h-0 rounded-md overflow-hidden border border-border bg-black flex flex-col ${
                 store.decoderPanelOpen() || store.analysisPanelOpen() || store.sttPanelOpen() ? 'min-h-[240px]' : ''
               }`}>
                 <WaterfallDisplay />
+                <Show when={!store.sidebarOpen() && store.tuningHudVisible()}>
+                  <TuningHud />
+                </Show>
+                <Show when={!store.rightSidebarOpen() && store.signalHudVisible()}>
+                  <SignalHud />
+                </Show>
               </div>
             </Show>
             {/* Both workspaces: decoders take the top pane, analysis the bottom. */}
@@ -673,11 +672,36 @@ const App: Component = () => {
             </span>
           </Show>
 
-          {/* Theme Selector */}
-          <div class="flex items-center gap-1 ml-2">
-            <ThemeButton theme="default" label="LCD" />
-            <ThemeButton theme="crt" label="CRT" />
-            <ThemeButton theme="vfd" label="VFD" />
+          <div class="flex items-center gap-1 ml-1">
+            <a
+              href="/admin"
+              class="p-0.5 text-text-dim hover:text-amber transition-colors"
+              title="Admin Settings"
+              aria-label="Admin Settings"
+              onClick={(e) => {
+                if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
+                  e.preventDefault();
+                  navigate('/admin');
+                }
+              }}
+            >
+              <svg class="w-3 h-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 10a2 2 0 100-4 2 2 0 000 4z"/>
+                <path d="M13.3 10a1.1 1.1 0 00.2 1.2l.04.04a1.34 1.34 0 11-1.9 1.9l-.04-.04a1.1 1.1 0 00-1.2-.2 1.1 1.1 0 00-.67 1.01v.11a1.34 1.34 0 11-2.68 0v-.06a1.1 1.1 0 00-.72-1.01 1.1 1.1 0 00-1.2.2l-.04.04a1.34 1.34 0 11-1.9-1.9l.04-.04a1.1 1.1 0 00.2-1.2 1.1 1.1 0 00-1.01-.67h-.11a1.34 1.34 0 110-2.68h.06a1.1 1.1 0 001.01-.72 1.1 1.1 0 00-.2-1.2l-.04-.04a1.34 1.34 0 111.9-1.9l.04.04a1.1 1.1 0 001.2.2h.05a1.1 1.1 0 00.67-1.01v-.11a1.34 1.34 0 112.68 0v.06a1.1 1.1 0 00.72 1.01 1.1 1.1 0 001.2-.2l.04-.04a1.34 1.34 0 111.9 1.9l-.04.04a1.1 1.1 0 00-.2 1.2v.05a1.1 1.1 0 001.01.67h.11a1.34 1.34 0 110 2.68h-.06a1.1 1.1 0 00-1.01.72z"/>
+              </svg>
+            </a>
+            <a
+              href="https://github.com/gbozo/no-sdr"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="p-0.5 text-text-dim hover:text-cyan transition-colors"
+              title="View source on GitHub"
+              aria-label="View source on GitHub"
+            >
+              <svg class="w-3 h-3" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+              </svg>
+            </a>
           </div>
 
           <Show when={store.isAdmin()}>
@@ -892,29 +916,97 @@ const ServerStatsMeter: Component = () => {  const cpu = () => store.serverCpu()
   );
 };
 
-// Theme toggle button
-const ThemeButton: Component<{ theme: string; label: string }> = (props) => {
-  const isActive = () => store.uiTheme() === props.theme;
+// Header theme menu — custom dropdown, no native select
+const THEME_OPTIONS = [
+  { id: 'default', label: 'LCD', hint: 'Clear cyan', swatch: ['#5bb4ff', '#0a101a', '#7cc6ff'] },
+  { id: 'crt', label: 'CRT', hint: 'Green phosphor', swatch: ['#46ff8a', '#04110a', '#7dffad'] },
+  { id: 'vfd', label: 'VFD', hint: 'Amber vacuum', swatch: ['#ffaa00', '#1a1206', '#fcd34d'] },
+  { id: 'military', label: 'MIL', hint: 'F-16 cockpit', swatch: ['#c7d36a', '#11150d', '#d8b24a'] },
+  { id: 'neon', label: 'NEON', hint: 'Futuristic', swatch: ['#00e5ff', '#05070b', '#ff2bd6'] },
+] as const;
+
+const ThemeMenu: Component = () => {
+  const [open, setOpen] = createSignal(false);
+  let containerRef: HTMLDivElement | undefined;
+
+  const current = () => THEME_OPTIONS.find((option) => option.id === store.uiTheme()) ?? THEME_OPTIONS[0];
+
+  const selectTheme = (theme: string) => {
+    store.setUITheme(theme as any);
+    document.documentElement.setAttribute('data-theme', theme);
+    engine.setSpectrumAccentColor();
+    setOpen(false);
+  };
+
+  const handleOutside = (event: MouseEvent) => {
+    if (containerRef && !containerRef.contains(event.target as Node)) setOpen(false);
+  };
+
+  onMount(() => document.addEventListener('mousedown', handleOutside));
+  onCleanup(() => document.removeEventListener('mousedown', handleOutside));
 
   return (
-    <button
-      class={`px-2 py-0.5 text-[9px] font-mono uppercase tracking-wider rounded-sm transition-all
-              ${isActive()
-                ? 'text-text-inverse'
-                : 'text-text-dim hover:text-text-secondary'}`}
-      style={{
-        background: isActive() ? 'var(--sdr-accent)' : 'transparent',
-        "box-shadow": isActive() ? 'var(--sdr-glow)' : 'none',
-      }}
-      onClick={() => {
-        store.setUITheme(props.theme as any);
-        document.documentElement.setAttribute('data-theme', props.theme);
-        // CSS variable is now updated — sync spectrum renderer immediately
-        engine.setSpectrumAccentColor();
-      }}
-    >
-      {props.label}
-    </button>
+    <div class="relative" ref={containerRef}>
+      <button
+        type="button"
+        class="p-1.5 border border-border rounded-sm text-text-dim hover:text-cyan hover:border-cyan transition-colors inline-flex items-center"
+        onClick={() => setOpen((value) => !value)}
+        title={`UI theme: ${current().label} — ${current().hint}`}
+        aria-label={`UI theme: ${current().label}`}
+        aria-haspopup="menu"
+        aria-expanded={open()}
+      >
+        <svg class="w-4 h-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 1.4a6.6 6.6 0 1 0 0 13.2c.8 0 1.3-.5 1.3-1.2 0-.4-.2-.7-.4-1-.2-.3-.3-.6-.3-.9 0-.6.5-1.1 1.1-1.1h1.5c1.9 0 3.4-1.5 3.4-3.4A6.6 6.6 0 0 0 8 1.4Z" />
+          <circle cx="4.8" cy="8.2" r=".8" fill="currentColor" stroke="none" />
+          <circle cx="6.4" cy="4.9" r=".8" fill="currentColor" stroke="none" />
+          <circle cx="10.1" cy="4.5" r=".8" fill="currentColor" stroke="none" />
+          <circle cx="11.9" cy="7.3" r=".8" fill="currentColor" stroke="none" />
+        </svg>
+      </button>
+
+      <Show when={open()}>
+        <div
+          class="absolute right-0 top-full mt-1 z-50 w-44 rounded-sm border border-border bg-sdr-elevated shadow-lg shadow-black/40 p-1"
+          role="menu"
+        >
+          <For each={THEME_OPTIONS}>
+            {(option) => {
+              const active = () => store.uiTheme() === option.id;
+              return (
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active()}
+                  class={`w-full flex items-center gap-2 px-2 py-1.5 rounded-sm text-left text-[10px] font-mono transition-colors
+                          ${active()
+                            ? 'bg-sdr-active text-[var(--sdr-accent)]'
+                            : 'text-text-secondary hover:bg-sdr-hover hover:text-text-primary'}`}
+                  onClick={() => selectTheme(option.id)}
+                >
+                  <span class="flex gap-px shrink-0" aria-hidden="true">
+                    <For each={option.swatch}>
+                      {(color) => (
+                        <span class="w-1.5 h-4 rounded-[1px]" style={{ background: color }} />
+                      )}
+                    </For>
+                  </span>
+                  <span class="flex-1 min-w-0">
+                    <span class="block truncate">{option.label}</span>
+                    <span class="block text-[8px] text-text-dim truncate">{option.hint}</span>
+                  </span>
+                  <Show when={active()}>
+                    <svg class="w-3 h-3 shrink-0" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M2 6.2 4.8 9 10 3.2" />
+                    </svg>
+                  </Show>
+                </button>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+    </div>
   );
 };
 

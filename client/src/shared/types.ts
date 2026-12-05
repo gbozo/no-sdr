@@ -899,7 +899,7 @@ export interface DongleConfig {
 
 export type WaterfallColorTheme = 'turbo' | 'viridis' | 'classic' | 'grayscale' | 'hot' | 'ocean' | 'inferno' | 'magma' | 'plasma' | 'fire' | 'radio' | 'sdr';
 
-export type UITheme = 'default' | 'crt' | 'vfd';
+export type UITheme = 'default' | 'crt' | 'vfd' | 'military' | 'neon';
 
 export interface WaterfallSettings {
   colorTheme: WaterfallColorTheme | 'sdr';

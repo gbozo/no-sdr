@@ -431,6 +431,8 @@ function createStore() {
   // ---- UI State ----
   const [sidebarOpen, setSidebarOpen] = persist<boolean>('sidebarOpen', true);
   const [rightSidebarOpen, setRightSidebarOpen] = persist<boolean>('rightSidebarOpen', true);
+  const [tuningHudVisible, setTuningHudVisible] = persist<boolean>('tuningHudVisible', true);
+  const [signalHudVisible, setSignalHudVisible] = persist<boolean>('signalHudVisible', true);
   const [decoderPanelOpen, setDecoderPanelOpen] = createSignal(false);
   const [analysisPanelOpen, setAnalysisPanelOpen] = createSignal(false);
   const [sttPanelOpen, setSttPanelOpen] = createSignal(false);
@@ -1492,6 +1494,8 @@ function createStore() {
     audioRunning, setAudioRunning,
     sidebarOpen, setSidebarOpen,
     rightSidebarOpen, setRightSidebarOpen,
+    tuningHudVisible, setTuningHudVisible,
+    signalHudVisible, setSignalHudVisible,
     isPanelOpen, setPanelOpen,
     decoderPanelOpen, setDecoderPanelOpen,
     analysisPanelOpen, setAnalysisPanelOpen,

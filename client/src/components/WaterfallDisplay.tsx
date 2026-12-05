@@ -1677,9 +1677,9 @@ const RdsOverlay: Component = () => {
 
   return (
     <Show when={isWfm()}>
-      <div class="absolute bottom-2 left-2 pointer-events-none z-10
+      <div class={`absolute bottom-2 left-2 pointer-events-none z-10
                   bg-black/40 border border-white/10 rounded px-2 py-1.5
-                  max-w-[340px] flex items-start gap-2">
+                  max-w-[340px] flex items-start gap-2 ${!store.sidebarOpen() ? 'md:hidden' : ''}`}>
         <div class={`text-[12px] font-bold font-mono leading-none mt-px select-none shrink-0
                      ${synced() ? 'text-white opacity-90' : 'text-text-muted opacity-40'}`}
              style={{ "letter-spacing": "0.5px" }}>
