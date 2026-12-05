@@ -89,13 +89,18 @@ export function assignRows<T extends RowItem>(items: T[], occupied: RowItem[] = 
     rows[r].splice(seek(rows[r], o.x), 0, { x: o.x, width: o.width });
   }
 
-  // Local bookmarks claim their space first. They are yours and there are a
-  // handful; a published bookmark 3 px away should be the one that gives way.
+  // Local bookmarks and the live satellite marker claim their space first.
+  // They are yours and there are a handful; a published bookmark 3 px away
+  // should be the one that gives way.
+  const priority = (item: T) => {
+    const source = (item as any).item?.source;
+    return source === 'local' || source === 'satellite';
+  };
   for (const item of items) {
-    if ((item as any).item?.source === 'local') place(item);
+    if (priority(item)) place(item);
   }
   for (const item of items) {
-    if (!((item as any).item?.source === 'local')) place(item);
+    if (!priority(item)) place(item);
   }
 
   // Restore x order — callers draw in list order.
@@ -110,7 +115,10 @@ export function assignRows<T extends RowItem>(items: T[], occupied: RowItem[] = 
 export function capDensity<T extends { x: number }>(items: T[], max = MAX_MARKERS): T[] {
   if (items.length <= max) return items;
 
-  const isLocal = (it: T) => (it as any).item?.source === 'local';
+  const isLocal = (it: T) => {
+    const source = (it as any).item?.source;
+    return source === 'local' || source === 'satellite';
+  };
   const local = items.filter(isLocal);
   const server = local.length ? items.filter((it) => !isLocal(it)) : items;
   const slots = Math.max(0, max - local.length);

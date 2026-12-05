@@ -14,6 +14,7 @@
     "leaflet": "^1.9.4",
     "opus-decoder": "^0.7.11",
     "parakeet.js": "^1.4.4",
+    "satellite.js": "^7.2.0",
     "solid-js": "^1.9.5",
     "vite-plugin-pwa": "^1.2.0",
     "workbox-window": "^7.4.0"

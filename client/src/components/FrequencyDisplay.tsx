@@ -268,6 +268,34 @@ const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
               </Show>
             </span>
           </div>
+
+          <Show when={store.satelliteTrack()}>
+            <div
+              class={`mt-1 inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5
+                      text-[8px] font-mono uppercase tracking-wider ${
+                store.satelliteFollow()
+                  ? 'border-cyan/45 text-cyan bg-cyan/5'
+                  : 'border-amber/35 text-amber bg-amber/5'
+              }`}
+              title={store.satelliteFollow()
+                ? 'Doppler lock active — the dial follows the satellite'
+                : 'Satellite selected — manual tuning has released the lock'}
+            >
+              <svg class="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2.2" y="5.4" width="7.6" height="5.3" rx="1" />
+                <Show
+                  when={store.satelliteFollow()}
+                  fallback={<path d="M6 5.4V3.9a2 2 0 0 1 3.5-1.2" />}
+                >
+                  <path d="M4 5.4V3.9a2 2 0 0 1 4 0v1.5" />
+                </Show>
+              </svg>
+              <span>{store.satelliteFollow() ? 'Lock' : 'Manual'}</span>
+              <span class="max-w-[120px] truncate normal-case tracking-normal text-text-secondary">
+                {store.satelliteTrack()?.name}
+              </span>
+            </div>
+          </Show>
         </div>
 
         <MobileTuningDial />

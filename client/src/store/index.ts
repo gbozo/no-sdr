@@ -55,6 +55,7 @@ import type {
   Js8Status,
   DecoderCatalog,
   DecoderFrequency,
+  SatelliteSelection,
 } from '~/shared';
 import {
   decoderFrequencies,
@@ -104,6 +105,8 @@ export type PanelId =
   | 'waterfall'
   | 'bookmarks'
   | 'markers'
+  | 'satelliteTrack'
+  | 'satellitePasses'
   | 'signal'
   | 'audio'
   | 'compression'
@@ -139,6 +142,17 @@ function persist<T>(key: string, defaultValue: T): [() => T, (v: T) => void] {
     setRaw(() => v);
     try { localStorage.setItem(NS + key, JSON.stringify(v)); } catch { /* quota exceeded etc */ }
   };
+  // Keep signals in sync when the same setting is changed in another tab.
+  // Without this, satellite tracking set from the dedicated page only appears
+  // in the main SDR tab after a reload reads localStorage again.
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', (event) => {
+      if (event.key !== NS + key) return;
+      try {
+        setRaw(() => event.newValue === null ? defaultValue : JSON.parse(event.newValue) as T);
+      } catch { /* malformed foreign value */ }
+    });
+  }
   return [get, set];
 }
 
@@ -487,6 +501,8 @@ function createStore() {
     waterfall: false,
     bookmarks: false,
     markers: false,
+    satelliteTrack: true,
+    satellitePasses: false,
     signal: true,
     audio: false,
     compression: false,
@@ -511,6 +527,16 @@ function createStore() {
   const [spectrumRangeSelect, setSpectrumRangeSelect] = createSignal(false);
   // Signal markers: array of absolute Hz frequencies
   const [signalMarkers, setSignalMarkers] = createSignal<number[]>([]);
+
+  // ---- Satellite tracker on the waterfall ribbon ----
+  const [satelliteTrack, setSatelliteTrack] = persist<SatelliteSelection | null>(
+    'satellite.track',
+    null,
+  );
+  const [satelliteFollow, setSatelliteFollow] = persist<boolean>(
+    'satellite.follow',
+    true,
+  );
 
   // ---- Frequency Bookmarks (localStorage-persisted) ----
   const [bookmarksRaw, setBookmarksRaw] = persist<Bookmark[]>('bookmarks', []);
@@ -1549,6 +1575,8 @@ function createStore() {
     spectrumZoom, setSpectrumZoom,
     spectrumRangeSelect, setSpectrumRangeSelect,
     signalMarkers, setSignalMarkers,
+    satelliteTrack, setSatelliteTrack,
+    satelliteFollow, setSatelliteFollow,
     bookmarks, setBookmarks,
     markerFilters, setMarkerFilters,
     adminBookmarks, setAdminBookmarks,

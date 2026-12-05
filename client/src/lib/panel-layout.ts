@@ -12,6 +12,8 @@ export type PanelId =
   | 'noiseReduction'
   | 'waterfall'
   | 'bookmarks'
+  | 'satelliteTrack'
+  | 'satellitePasses'
   | 'markers'
   | 'signal'
   | 'audio'
@@ -33,6 +35,8 @@ export const PANEL_LABELS: Record<PanelId, string> = {
   noiseReduction: 'Noise Reduction',
   waterfall: 'Waterfall',
   bookmarks: 'Bookmarks',
+  satelliteTrack: 'Satellite Lock',
+  satellitePasses: 'Satellite Passes',
   markers: 'Markers',
   signal: 'Signal',
   audio: 'Audio',
@@ -53,6 +57,8 @@ const DEFAULT_SIDE: Record<PanelId, PanelSide> = {
   noiseReduction: 'left',
   waterfall: 'left',
   bookmarks: 'left',
+  satelliteTrack: 'left',
+  satellitePasses: 'left',
   markers: 'left',
   signal: 'right',
   audio: 'right',
@@ -68,7 +74,7 @@ const STORAGE_KEY = 'node-sdr:panelLayout';
 
 function defaults(): PanelLayout {
   return {
-    left: ['receiver', 'profile', 'noiseReduction', 'waterfall', 'bookmarks', 'markers'],
+    left: ['receiver', 'profile', 'noiseReduction', 'waterfall', 'bookmarks', 'satelliteTrack', 'satellitePasses', 'markers'],
     right: ['signal', 'audio', 'audioScope', 'compression', 'worldClocks', 'gaiaWeather'],
   };
 }

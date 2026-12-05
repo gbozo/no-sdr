@@ -19,7 +19,8 @@ import { engine } from '../engine/sdr-engine.js';
 import { store, type AdminBookmark, type Bookmark } from '../store/index.js';
 import { bands as bandPlan, type BandEntry } from '../store/bandplan.js';
 import { isDecoderMode, normalizeBookmarkMode, DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
-import type { DemodMode, UserLocation } from '~/shared';
+import type { DemodMode, SatelliteLiveState, SatelliteSelection, UserLocation } from '~/shared';
+import { makeSatrec, satelliteDemodMode, trackSatellite } from '../satellite/satellite-tracking.js';
 import {
   bandColors,
   bandLabelPositions,
@@ -56,6 +57,8 @@ const SERVER_PILL = 'rgba(255, 215, 0, 1)';
 const SERVER_INK = '#000000';
 const LOCAL_PILL = 'rgba(52, 152, 219, 1)';
 const LOCAL_INK = '#ffffff';
+const SAT_PILL = 'rgba(0, 229, 255, 0.96)';
+const SAT_INK = '#041018';
 
 // Listeners are the one layer that is not a pill and never takes a row. A
 // single listener is a round dot; several sharing a frequency become a capsule
@@ -78,12 +81,14 @@ interface Mark {
   name: string;
   mode: string;
   bandwidth: number;
-  source: 'server' | 'local';
+  source: 'server' | 'local' | 'satellite';
   /** True for read-only decoder calling frequencies. */
   decoder: boolean;
   implemented: boolean;
   admin?: AdminBookmark;
   local?: Bookmark;
+  satellite?: SatelliteSelection;
+  satelliteLive?: SatelliteLiveState;
 }
 
 interface BandInput {
@@ -180,6 +185,26 @@ const clipText = (
   c.fillText(s + '…', x, y);
 };
 
+/** Tiny vector satellite glyph drawn inside the moving bookmark. */
+const drawSatelliteGlyph = (c: CanvasRenderingContext2D, x: number, y: number): void => {
+  c.save();
+  c.translate(x, y);
+  c.fillStyle = SAT_INK;
+  c.strokeStyle = SAT_INK;
+  c.lineWidth = 0.8;
+  c.fillRect(-2, -1.2, 4, 2.4);
+  c.fillRect(-6, -1, 2.4, 2);
+  c.fillRect(3.6, -1, 2.4, 2);
+  c.beginPath();
+  c.moveTo(0, -1.2);
+  c.lineTo(0, -4.2);
+  c.stroke();
+  c.beginPath();
+  c.arc(0, -4.5, 1.1, 0, Math.PI * 2);
+  c.fill();
+  c.restore();
+};
+
 const drawArrow = (
   c: CanvasRenderingContext2D,
   x: number,
@@ -253,6 +278,50 @@ const MarkerBar: Component = () => {
     listeners: [],
   };
 
+  // Live satellite bookmark — follows the Doppler-corrected downlink while
+  // the satellite is above the local horizon.
+  const [satTick, setSatTick] = createSignal(0);
+  onMount(() => {
+    const id = setInterval(() => setSatTick((v) => v + 1), 1000);
+    onCleanup(() => clearInterval(id));
+  });
+
+  const satelliteMark = createMemo<Mark | null>(() => {
+    satTick();
+    const selection = store.satelliteTrack();
+    if (!selection) return null;
+    const satrec = makeSatrec({
+      tle1: selection.tle1,
+      tle2: selection.tle2,
+    });
+    if (!satrec) return null;
+    const live = trackSatellite(
+      satrec,
+      {
+        callsign: '',
+        location: '',
+        lat: selection.stationLat,
+        lon: selection.stationLon,
+        altKm: selection.stationAltKm,
+      },
+      new Date(),
+      selection.downlinkHz,
+      selection.uplinkHz,
+    );
+    if (!live || !(live.correctedDownlinkHz > 0)) return null;
+    return {
+      frequency: live.correctedDownlinkHz,
+      name: `${selection.name} ${Math.round(live.rangeKm)} km`,
+      mode: satelliteDemodMode(selection.mode),
+      bandwidth: selection.bandwidthHz,
+      source: 'satellite',
+      decoder: false,
+      implemented: true,
+      satellite: selection,
+      satelliteLive: live,
+    };
+  });
+
   // Server + local bookmarks in one frequency-sorted list.
   const marks = createMemo<Mark[]>(() => {
     const admin: Mark[] = store.adminBookmarks().map((b) => ({
@@ -275,7 +344,10 @@ const MarkerBar: Component = () => {
       implemented: true,
       local: b,
     }));
-    return admin.concat(local).sort((a, b) => a.frequency - b.frequency);
+    const sat = satelliteMark();
+    const all = admin.concat(local);
+    if (sat) all.push(sat);
+    return all.sort((a, b) => a.frequency - b.frequency);
   });
 
   // Listeners on this profile, never yourself: the dial already says where you
@@ -306,6 +378,9 @@ const MarkerBar: Component = () => {
 
     // Read the theme signal so a theme switch repaints the canvas.
     void store.uiTheme();
+    // Read the tracking signal explicitly: a satellite added from the dedicated
+    // page (possibly in another tab) must appear without a page reload.
+    void store.satelliteTrack();
 
     const [zs, ze] = store.spectrumZoom();
     const sampleRate = store.sampleRate();
@@ -442,7 +517,7 @@ const MarkerBar: Component = () => {
     const measure = (b: Mark): number => {
       let mw = cache.get(b.name);
       if (mw === undefined) {
-        mw = Math.min(140, c.measureText(b.name).width + 10);
+        mw = Math.min(160, c.measureText(b.name).width + 10 + (b.source === 'satellite' ? 12 : 0));
         cache.set(b.name, mw);
       }
       return mw;
@@ -462,7 +537,8 @@ const MarkerBar: Component = () => {
       const y = BAND_H + ROW_TOP_GAP + (ROWS - 1 - (p.row ?? 0)) * ROW_H;
       const x = p.x;
       const bw = p.width;
-      const isTuned = Math.abs(p.item.frequency - tunedFreq) < 1;
+      const isSatellite = p.item.source === 'satellite';
+      const isTuned = Math.abs(p.item.frequency - tunedFreq) < (isSatellite ? 500 : 1);
       const unimplemented = !p.item.implemented;
 
       // Stem down to the common baseline so a pill on the upper row still
@@ -476,20 +552,30 @@ const MarkerBar: Component = () => {
 
       c.save();
       if (unimplemented) c.globalAlpha = 0.45;
+      else if (isSatellite && !p.item.satelliteLive?.visible) c.globalAlpha = 0.58;
       c.fillStyle = isTuned
         ? accent
-        : p.item.source === 'local'
-          ? LOCAL_PILL
-          : SERVER_PILL;
+        : isSatellite
+          ? SAT_PILL
+          : p.item.source === 'local'
+            ? LOCAL_PILL
+            : SERVER_PILL;
       roundRect(c, x - bw / 2, y, bw, PILL_H, 3);
       c.fill();
       if (!isTuned) {
-        c.strokeStyle = 'rgba(255,255,255,0.55)';
+        c.strokeStyle = isSatellite ? 'rgba(255,43,214,0.9)' : 'rgba(255,255,255,0.55)';
         c.stroke();
       }
 
-      c.fillStyle = isTuned ? '#04141a' : p.item.source === 'local' ? LOCAL_INK : SERVER_INK;
-      clipText(c, p.item.name, x, y + PILL_H / 2, bw - 6);
+      c.fillStyle = isTuned ? '#04141a' : isSatellite ? SAT_INK : p.item.source === 'local' ? LOCAL_INK : SERVER_INK;
+      if (isSatellite) {
+        c.textAlign = 'left';
+        drawSatelliteGlyph(c, x - bw / 2 + 6, y + PILL_H / 2);
+        clipText(c, p.item.name, x - bw / 2 + 14, y + PILL_H / 2, bw - 18);
+        c.textAlign = 'center';
+      } else {
+        clipText(c, p.item.name, x, y + PILL_H / 2, bw - 6);
+      }
       c.restore();
 
       hits.bookmarks.push({
@@ -585,6 +671,17 @@ const MarkerBar: Component = () => {
       return `${hit.band.name} · ${formatBandRange(hit.band.start, hit.band.end)}`;
     }
     const b = hit.mark;
+    if (b.satellite) {
+      const live = b.satelliteLive;
+      return [
+        `${b.satellite.name} · NORAD ${b.satellite.norad}`,
+        `${formatFreq(b.frequency)} corrected downlink · ${b.mode.toUpperCase()}`,
+        live ? `Range ${Math.round(live.rangeKm)} km · Az ${live.azimuth.toFixed(0)}° El ${live.elevation.toFixed(0)}°${live.visible ? '' : ' · below horizon'}` : '',
+        live ? `Doppler ${(live.dopplerHz / 1000).toFixed(3)} kHz · ${live.dopplerRateHzPerSec.toFixed(1)} Hz/s` : '',
+        b.satellite.transmitterDescription || b.satellite.transmitterUuid,
+        'click to tune to the current Doppler-corrected downlink',
+      ].filter(Boolean).join('\n');
+    }
     const parts = [
       b.name,
       formatFreq(b.frequency),
@@ -746,6 +843,14 @@ const MarkerBar: Component = () => {
 
     const b = hit.mark;
     if (!b.implemented) return;
+    if (b.source === 'satellite') {
+      engine.setDecoder('');
+      engine.setMode(b.mode as DemodMode);
+      if (b.bandwidth) engine.setBandwidth(b.bandwidth);
+      store.setSatelliteFollow(true);
+      engine.tune(Math.round(b.frequency - centerFrequency), true);
+      return;
+    }
     if (b.source === 'local' && b.local) {
       await engine.recallBookmark(b.local);
       return;

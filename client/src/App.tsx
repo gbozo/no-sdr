@@ -19,6 +19,7 @@ import SidePanelList from './components/SidePanelList.js';
 import PanelDragManager from './components/PanelDragManager.js';
 import SidebarShell from './components/SidebarShell.js';
 import ConnectionOverlay from './components/ConnectionOverlay.js';
+import SatelliteFollowController from './satellite/SatelliteFollowController.js';
 
 const App: Component = () => {
   const navigate = useNavigate();
@@ -586,6 +587,42 @@ const App: Component = () => {
           </svg>
         </a>
 
+        {/* Satellite tracker button */}
+        <a
+          href="/satellites"
+          class="p-1.5 border border-border rounded-sm
+                 text-text-dim hover:text-cyan hover:border-cyan
+                 transition-colors inline-flex items-center"
+          title="Satellite tracking, passes and Doppler"
+          aria-label="Satellite tracking, passes and Doppler"
+          onClick={(e) => {
+            if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.button === 0) {
+              e.preventDefault();
+              navigate('/satellites');
+            }
+          }}
+        >
+          <svg class="w-[18px] h-[18px] drop-shadow-[0_0_4px_rgba(255,43,214,0.35)]" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <defs>
+              <linearGradient id="sat-panels" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#00e5ff" />
+                <stop offset="1" stop-color="#ff2bd6" />
+              </linearGradient>
+            </defs>
+            <ellipse cx="12" cy="12" rx="10" ry="5.2" transform="rotate(-28 12 12)" stroke="#00e5ff" stroke-width="0.8" opacity="0.6" />
+            <g transform="rotate(-28 12 12)">
+              <rect x="8" y="10.1" width="8" height="3.8" rx="0.8" fill="#07131c" stroke="#b9f6ff" stroke-width="0.8" />
+              <rect x="3.2" y="10.7" width="4" height="2.6" rx="0.4" fill="url(#sat-panels)" opacity="0.9" />
+              <rect x="16.8" y="10.7" width="4" height="2.6" rx="0.4" fill="url(#sat-panels)" opacity="0.9" />
+              <path d="M12 10V7.2" stroke="#b9f6ff" stroke-width="0.8" stroke-linecap="round" />
+              <circle cx="12" cy="6.5" r="1.2" fill="#00e5ff" />
+              <circle cx="12" cy="12" r="0.9" fill="#ff2bd6" />
+            </g>
+            <circle cx="4.4" cy="6.4" r="0.8" fill="#00e5ff" />
+            <circle cx="20.2" cy="17.5" r="0.8" fill="#ff2bd6" />
+          </svg>
+        </a>
+
         <ThemeMenu />
         </div>
         </div>
@@ -601,6 +638,7 @@ const App: Component = () => {
       <div class="flex-1 flex flex-col md:flex-row md:min-h-0 relative">
         {/* Connection state overlay */}
         <ConnectionOverlay />
+        <SatelliteFollowController />
 
         {/* ── Left sidebar ── */}
         <SidebarShell

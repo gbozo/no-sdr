@@ -11,6 +11,7 @@ const AdminPage = lazy(() => import('./admin/AdminPage.js'));
 const MapPage = lazy(() => import('./map/MapPage.js'));
 const AnalyticsPage = lazy(() => import('./analytics/AnalyticsPage.js'));
 const PropagationPage = lazy(() => import('./propagation/PropagationPage.js'));
+const SatellitePage = lazy(() => import('./satellite/SatellitePage.js'));
 
 // Register service worker — autoUpdate silently updates in background
 registerSW({
@@ -33,6 +34,7 @@ render(
       <Route path="/map" component={MapPage} />
       <Route path="/analytics" component={AnalyticsPage} />
       <Route path="/propagation" component={PropagationPage} />
+      <Route path="/satellites" component={SatellitePage} />
     </Router>
   ),
   root,

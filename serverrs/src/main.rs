@@ -185,6 +185,9 @@ async fn async_main() -> Result<()> {
     let propagation = serverrs::api::PropagationService::new();
     propagation.start();
 
+    let satellites = serverrs::api::SatellitesService::new();
+    satellites.start();
+
     let aviation_dir = cfg_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -228,6 +231,7 @@ async fn async_main() -> Result<()> {
         decoder_catalog,
         gaia_weather,
         propagation,
+        satellites,
         aviation,
         aircraft_db,
         identify,

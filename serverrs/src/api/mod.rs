@@ -14,6 +14,7 @@ pub mod map;
 pub mod propagation;
 pub mod recognizer;
 pub mod router;
+pub mod satellites;
 pub mod system;
 
 use std::path::PathBuf;
@@ -36,6 +37,7 @@ pub use gaiaweather::GaiaWeatherService;
 pub use identify::IdentifyService;
 pub use propagation::PropagationService;
 pub use router::build_router;
+pub use satellites::SatellitesService;
 
 /// Shared state for all HTTP handlers.
 #[derive(Clone)]
@@ -50,6 +52,7 @@ pub struct AppState {
     pub decoder_catalog: Arc<DecoderCatalogService>,
     pub gaia_weather: Arc<GaiaWeatherService>,
     pub propagation: Arc<PropagationService>,
+    pub satellites: Arc<SatellitesService>,
     pub aviation: Arc<AviationService>,
     pub aircraft_db: Arc<AircraftDb>,
     pub identify: Arc<IdentifyService>,

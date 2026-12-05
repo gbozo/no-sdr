@@ -18,6 +18,8 @@ import AudioScope from './AudioScope.js';
 import WorldClocks from './WorldClocks.js';
 import MarkersPanel from './MarkersPanel.js';
 import GaiaWeatherPanel from './GaiaWeatherPanel.js';
+import SatelliteTrackPanel from '../satellite/SatelliteTrackPanel.js';
+import SatellitePassPanel from '../satellite/SatellitePassPanel.js';
 
 const PANEL_COMPONENTS: Record<PanelId, Component> = {
   receiver: ReceiverPanel,
@@ -25,6 +27,8 @@ const PANEL_COMPONENTS: Record<PanelId, Component> = {
   noiseReduction: NoiseReduction,
   waterfall: WaterfallSettings,
   bookmarks: Bookmarks,
+  satelliteTrack: SatelliteTrackPanel,
+  satellitePasses: SatellitePassPanel,
   markers: MarkersPanel,
   signal: SignalPanel,
   audio: AudioControls,

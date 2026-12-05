@@ -2268,8 +2268,17 @@ export class SdrEngine {
     return true;
   }
 
-  tune(offsetHz: number): void {
+  tune(offsetHz: number, fromSatellite = false): void {
     const previous = store.tuneOffset();
+    if (
+      !fromSatellite
+      && Math.abs(offsetHz - previous) >= 1
+      && store.satelliteTrack()
+      && store.satelliteFollow()
+    ) {
+      // A user or bookmark tune takes the dial off the satellite lock.
+      store.setSatelliteFollow(false);
+    }
     store.setTuneOffset(offsetHz);
     // Do NOT reset the demodulator, ADPCM predictor or audio IIR filters here.
     // Those resets zeroed state and produced an audible transient on every
@@ -2301,6 +2310,19 @@ export class SdrEngine {
     // Arm the identify cooldown for ADPCM/none — the client ring buffer is
     // still refilling after a trim before recognition is reliable.
     this.armIdentifyCooldown();
+  }
+
+  /**
+   * Small Doppler step while a satellite is locked. The change is only a few
+   * tens/hundreds of Hz, so avoid the jitter-buffer trim and audio crossfade
+   * used for a deliberate user tune.
+   */
+  followTune(offsetHz: number): void {
+    if (!store.satelliteTrack() || !store.satelliteFollow()) return;
+    if (Math.abs(offsetHz - store.tuneOffset()) < 1) return;
+    store.setTuneOffset(offsetHz);
+    this.send({ cmd: 'tune', offset: offsetHz });
+    this.updateMediaSession();
   }
 
   setMode(mode: string): void {
