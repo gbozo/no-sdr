@@ -16,7 +16,7 @@ use super::wefax_rx::{Ioc, Lpm, WefaxEvent, WefaxRx};
 use super::LinearResampler;
 use crate::config::DecoderConfig;
 use crate::demod::{Demodulator, SsbDemod, SsbMode};
-use crate::dsp::{IqExtractor, IqExtractorConfig};
+use crate::dsp::{IqExtractor, IqExtractorConfig, Sideband};
 
 const AUDIO_RATE: u32 = 12_000;
 
@@ -97,7 +97,11 @@ impl WefaxChannel {
             dc_offset_removal: true,
         })
         .map_err(|e| format!("WEFAX channel extractor: {e}"))?;
-        extractor.set_bandwidth(6_000);
+        // Radiofax is a USB mode: the 1900 Hz subcarrier sits above the
+        // suppressed carrier. Select the upper sideband so the extractor does
+        // not fold the lower-sideband noise onto the fax subcarrier.
+        extractor.set_sideband(Sideband::Upper);
+        extractor.set_bandwidth(3_000);
 
         let actual_rate = extractor.output_sample_rate() as f64;
         let mut demod = SsbDemod::new(SsbMode::Usb);
@@ -268,6 +272,119 @@ mod tests {
             settings: Default::default(),
         };
         WefaxChannel::build(&cfg, 0.0, 48_000).expect("wefax channel")
+    }
+
+    #[test]
+    fn start_tone_survives_the_iq_extractor_and_usb_demod_chain() {
+        use std::f64::consts::TAU;
+
+        let cfg = DecoderConfig {
+            id: "wefax-chain".into(),
+            enabled: true,
+            dongle_id: "d".into(),
+            mode: "wefax".into(),
+            frequency_hz: 0,
+            bandwidth_hz: 3_000,
+            retention_days: 0,
+            settings: Default::default(),
+        };
+        let mut channel = WefaxChannel::build(&cfg, 0.0, 48_000).expect("wefax channel");
+
+        // Five seconds of the 300 Hz start signal, as a phase-continuous
+        // complex tone: 1500 Hz black, 2300 Hz white, at 48 kS/s.
+        let fs = 48_000.0;
+        let n = (fs * 5.0) as usize;
+        let mut phase = 0.0f64;
+        let mut raw = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let t = i as f64 / fs;
+            let level = if (t * 300.0).fract() < 0.5 { 1.0 } else { 0.0 };
+            let hz = 1_500.0 + 800.0 * level;
+            phase += TAU * hz / fs;
+            if phase > TAU {
+                phase -= TAU;
+            }
+            raw.push((127.5 + 100.0 * phase.cos()) as u8);
+            raw.push((127.5 + 100.0 * phase.sin()) as u8);
+        }
+
+        for chunk in raw.chunks(9_600 * 2) {
+            channel.process_chunk(chunk, 0);
+        }
+
+        let events = channel.take_results();
+        let starts = events
+            .iter()
+            .filter(|event| event["kind"] == "start")
+            .count();
+        assert_eq!(
+            starts, 1,
+            "the five-second start tone was decoded as {starts} starts: {events:?}",
+        );
+    }
+
+    #[test]
+    fn full_chain_phases_and_emits_picture_rows() {
+        use std::f64::consts::TAU;
+
+        let cfg = DecoderConfig {
+            id: "wefax-chain".into(),
+            enabled: true,
+            dongle_id: "d".into(),
+            mode: "wefax".into(),
+            frequency_hz: 0,
+            bandwidth_hz: 3_000,
+            retention_days: 0,
+            settings: Default::default(),
+        };
+        let mut channel = WefaxChannel::build(&cfg, 0.0, 48_000).expect("wefax channel");
+
+        let fs = 48_000.0;
+        let per_line = (fs * 0.5) as usize; // 120 LPM
+        let pulse = (per_line as f64 * 0.05) as usize;
+        let mut levels: Vec<f32> = Vec::new();
+
+        // Two seconds of 300 Hz start signal.
+        for i in 0..(fs * 2.0) as usize {
+            let t = i as f64 / fs;
+            levels.push(if (t * 300.0).fract() < 0.5 { 1.0 } else { 0.0 });
+        }
+        // Six phasing lines: black with a white pulse in the last 5 %.
+        for _ in 0..6 {
+            levels.extend(std::iter::repeat_n(0.0f32, per_line - pulse));
+            levels.extend(std::iter::repeat_n(1.0f32, pulse));
+        }
+        // Four picture lines: a horizontal ramp.
+        for _ in 0..4 {
+            for i in 0..per_line {
+                levels.push(i as f32 / per_line as f32);
+            }
+        }
+
+        let mut phase = 0.0f64;
+        let mut raw = Vec::with_capacity(levels.len() * 2);
+        for level in levels {
+            let hz = 1_500.0 + 800.0 * level as f64;
+            phase += TAU * hz / fs;
+            if phase > TAU {
+                phase -= TAU;
+            }
+            raw.push((127.5 + 100.0 * phase.cos()) as u8);
+            raw.push((127.5 + 100.0 * phase.sin()) as u8);
+        }
+
+        for chunk in raw.chunks(9_600 * 2) {
+            channel.process_chunk(chunk, 0);
+        }
+
+        let events = channel.take_results();
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"start"), "no start: {kinds:?}");
+        assert!(kinds.contains(&"phased"), "no phasing: {kinds:?}");
+        assert!(kinds.contains(&"line"), "no picture rows: {kinds:?}");
     }
 
     #[test]

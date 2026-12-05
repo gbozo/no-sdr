@@ -279,6 +279,10 @@ pub struct WefaxRx {
     stop_run: u32,
     /// Which IOC the start tone that armed us implied.
     start_ioc: Ioc,
+    /// Ignore start-tone detections until this sample index. The tail of the
+    /// five-second start tone that armed the receiver would otherwise be heard
+    /// as another start and restart the picture before phasing can finish.
+    start_guard_until: u64,
 }
 
 /// How long a tone-detector window is, in seconds. Long enough that a chart's
@@ -304,6 +308,10 @@ const START_RUN_RECEIVING: u32 = 6;
 const STOP_RUN: u32 = 7;
 /// How far a measured crossing rate may be from the nominal one, as a fraction.
 const TONE_TOL: f64 = 0.18;
+/// Ignore start-tone detections for this long after arming. The real START
+/// signal is five seconds long; without this the tail of that same signal is
+/// detected again while receiving and restarts the picture.
+const START_GUARD_S: f64 = 8.0;
 /// Give up looking for the phasing pulse after this long and start the picture
 /// anyway — a misaligned chart beats no chart.
 const PHASE_TIMEOUT_S: f64 = 35.0;
@@ -365,6 +373,7 @@ impl WefaxRx {
             start_run: 0,
             stop_run: 0,
             start_ioc: Ioc::default(),
+            start_guard_until: 0,
         }
     }
 
@@ -476,6 +485,9 @@ impl WefaxRx {
         self.rephase_lines = 0;
         self.start_det.reset();
         self.start_run = 0;
+        self.start_guard_until = self
+            .sample_idx
+            .saturating_add((self.rate * START_GUARD_S) as u64);
         self.stop_det.reset();
         self.stop_run = 0;
         out.push(WefaxEvent::Start {
@@ -628,7 +640,7 @@ impl WefaxRx {
         // the *next* chart to the old page on the old line phase, which is a
         // picture that can never come out straight (issue #276). Finish the
         // page here instead and phase the new one properly.
-        if self.auto_start {
+        if self.auto_start && self.sample_idx >= self.start_guard_until {
             if let Some(ioc) = self.start_tone(level, START_RUN_RECEIVING) {
                 self.finish(false, out);
                 self.begin(ioc, true, out);

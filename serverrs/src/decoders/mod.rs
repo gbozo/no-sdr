@@ -926,11 +926,11 @@ fn is_als162(mode: &str) -> bool {
 
 /// A decoder mode that makes sense as a background worker.
 ///
-/// Background decoding is only useful when the mode emits discrete,
-/// timestamped messages that can be stored and reviewed later. Continuous
-/// text modes (RTTY, PSK31, Olivia, THOR, FSQ) and image modes (WEFAX, SSTV,
-/// HELL) are still available as foreground decoders but are deliberately not
-/// listed here.
+/// Message modes emit discrete, timestamped rows that can be stored and
+/// reviewed later. WEFAX is a live-only image decoder: it streams raster rows
+/// to the workspace but has no message history. Continuous text modes (RTTY,
+/// PSK31, Olivia, THOR, FSQ) and the remaining image modes (SSTV, HELL) stay
+/// foreground-only.
 pub struct BackgroundDecoderMode {
     pub mode: &'static str,
     pub label: &'static str,
@@ -1108,6 +1108,14 @@ const BACKGROUND_MODES: &[BackgroundDecoderMode] = &[
         description: "ISM-band device reports and bursts.",
         default_frequency_hz: 433_920_000,
         default_bandwidth_hz: 2_400_000,
+    },
+    BackgroundDecoderMode {
+        mode: "wefax",
+        label: "Weather Fax",
+        category: "Image",
+        description: "HF radiofax charts; live image only, not stored in message history.",
+        default_frequency_hz: 7_880_000,
+        default_bandwidth_hz: 3_000,
     },
     BackgroundDecoderMode {
         mode: "dcf77",
@@ -1971,6 +1979,13 @@ pub(crate) fn persist_result(
     mode: &str,
     data: &serde_json::Value,
 ) {
+    // Image modes stream raster rows straight to the live workspace. They are
+    // not message history, and storing a row per scan line would fill the
+    // decoder database with huge, empty-text records.
+    if matches!(mode, "wefax" | "sstv" | "hell") {
+        return;
+    }
+
     // ADS-B/AIS snapshots are entity tables, not messages: keep one upserted
     // row per ICAO/MMSI instead of thousands of rows a day.
     if let Some(aircraft) = data.get("aircraft").and_then(|v| v.as_array()) {
@@ -2284,6 +2299,39 @@ mod tests {
         assert_eq!(rows[0]["text"], "message two");
         assert_eq!(rows[1]["text"], "message one");
         assert_eq!(rows[0]["decoderId"], "vdl2-136");
+    }
+
+    #[test]
+    fn image_mode_events_are_live_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::DecoderStore::open(dir.path().join("decoders.sqlite"));
+        let mut seen = SnapshotSeen::default();
+        let line = json!({
+            "kind": "line",
+            "width": 1809,
+            "y": 0,
+            "gray": "AA==",
+        });
+        for mode in ["wefax", "sstv", "hell"] {
+            persist_result(&store, &mut seen, "image-test", "d1", mode, &line);
+            assert!(
+                store.recent(Some(mode), 0, 10).is_empty(),
+                "{mode} raster rows must not be stored as message history",
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "wefax")]
+    fn wefax_is_available_as_a_live_background_decoder() {
+        assert!(is_background_mode("wefax"));
+        let modes = background_modes();
+        let wefax = modes
+            .iter()
+            .find(|mode| mode["mode"] == "wefax")
+            .expect("WEFAX in background mode catalog");
+        assert_eq!(wefax["category"], "Image");
+        assert_eq!(wefax["defaultFrequencyHz"], 7_880_000);
     }
 
     #[test]
