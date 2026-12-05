@@ -57,22 +57,29 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
             git -C "$repo" submodule update --init --recursive vendor/rade_c || true; \
         fi; \
     done; \
-    # Build for the container's native musl host. Dropping --target makes
-    # RUSTFLAGS apply to build scripts too; sdroxide-rade's bindgen build
-    # script needs a dynamically linked libclang, which statically linked musl
-    # build scripts cannot dlopen.
+    # Build for the native musl target. Keep build scripts on baseline flags:
+    # sdroxide-rade's bindgen build script needs a dynamically linked libclang,
+    # and a build script compiled for x86-64-v4 crashes with SIGILL on build
+    # runners that do not themselves support AVX-512. Target-specific flags
+    # let dependencies use the requested ISA while host build scripts stay
+    # baseline/dynamic.
+    export RUSTFLAGS="-C target-feature=-crt-static"; \
     if [ "$TARGETARCH" = "amd64" ]; then \
+        target_triple="x86_64-unknown-linux-musl"; \
         for level in v1 v2 v3 v4; do \
             if [ "$level" = "v1" ]; then target_cpu="x86-64"; else target_cpu="x86-64-$level"; fi; \
-            RUSTFLAGS="-C target-cpu=$target_cpu -C target-feature=-crt-static" \
-                cargo build --release --features rade --bin serverrs; \
-            cp target/release/serverrs "/serverrs-$level"; \
+            echo "building $level for $target_cpu"; \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=$target_cpu -C target-feature=-crt-static" \
+                cargo build --release --target "$target_triple" --features rade --bin serverrs; \
+            cp "target/$target_triple/release/serverrs" "/serverrs-$level"; \
         done; \
     elif [ "$TARGETARCH" = "arm64" ]; then \
+        target_triple="aarch64-unknown-linux-musl"; \
         for cpu in cortex-a53 cortex-a72 cortex-a76; do \
-            RUSTFLAGS="-C target-cpu=$cpu -C target-feature=-crt-static" \
-                cargo build --release --features rade --bin serverrs; \
-            cp target/release/serverrs "/serverrs-$cpu"; \
+            echo "building $cpu"; \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=$cpu -C target-feature=-crt-static" \
+                cargo build --release --target "$target_triple" --features rade --bin serverrs; \
+            cp "target/$target_triple/release/serverrs" "/serverrs-$cpu"; \
         done; \
     else \
         echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1; \
