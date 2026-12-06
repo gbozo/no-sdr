@@ -2667,6 +2667,31 @@ impl Manager {
         };
     }
 
+    /// Retune the signal-analysis secondary FFT in place when only the tune
+    /// point changed. This keeps its extractor/FFT history and emit cadence
+    /// alive during Doppler tracking instead of restarting the pane.
+    #[cfg(feature = "decoders")]
+    fn retune_analysis_scope(client_id: &str, cp: &mut ClientPipeline) {
+        if !cp.analysis_scope_enabled {
+            cp.analysis_scope = None;
+            return;
+        }
+        let range = crate::decoders::scope::analysis_range(
+            cp.analysis_center,
+            cp.analysis_rate,
+            cp.tune_offset,
+            &cp.mode,
+            cp.extractor.bandwidth(),
+        );
+        if let Some(scope) = cp.analysis_scope.as_mut() {
+            if (scope.requested_span_hz() - range.bandwidth_hz()).abs() < 0.5 {
+                scope.retune(cp.analysis_center, &range);
+                return;
+            }
+        }
+        Self::rebuild_analysis_scope(client_id, cp);
+    }
+
     fn update_chunk_size(cp: &mut ClientPipeline, rate: i32) {
         let size = (rate as f64 * 2.0 * 0.020) as usize;
         if size > 0 && size != cp.chunk_size {
@@ -3131,7 +3156,7 @@ impl Manager {
                 cp.foreground = None;
                 cp.foreground_window = None;
                 cp.scope = None;
-                Self::rebuild_analysis_scope(client_id, &mut cp);
+                Self::retune_analysis_scope(client_id, &mut cp);
             }
         }
         if let Some(client) = self.ws.get_client(client_id) {

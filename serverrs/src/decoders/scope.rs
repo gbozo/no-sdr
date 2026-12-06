@@ -200,6 +200,7 @@ pub(crate) struct ScopeProcessor {
     analysis: bool,
     start_hz: f64,
     hz_per_bin: f32,
+    requested_span_hz: f64,
     interval: Duration,
     last_emit: Option<Instant>,
 }
@@ -261,9 +262,28 @@ impl ScopeProcessor {
             analysis,
             start_hz: base_start + first_bin as f64 * hz_per_bin,
             hz_per_bin: hz_per_bin as f32,
+            requested_span_hz: requested,
             interval: Duration::from_millis(1_000 / fps.clamp(1, 24) as u64),
             last_emit: None,
         })
+    }
+
+    /// Requested RF span this processor was built for. Used to distinguish a
+    /// tune-only change (same span, retune in place) from a bandwidth/mode
+    /// change (new extractor/FFT, rebuild).
+    pub(crate) fn requested_span_hz(&self) -> f64 {
+        self.requested_span_hz
+    }
+
+    /// Move the analysis window to a new absolute tune point without touching
+    /// the extractor history, FFT buffers or emit timer. Only valid when the
+    /// requested span is unchanged.
+    pub(crate) fn retune(&mut self, center_hz: f64, display: &RangeSpec) {
+        let offset = (display.center_hz() - center_hz).round() as i32;
+        self.extractor.set_tune_offset_smooth(offset, 8.0);
+        let actual_rate = self.hz_per_bin as f64 * self.fft_size as f64;
+        let base_start = display.center_hz() - actual_rate * 0.5;
+        self.start_hz = base_start + self.first_bin as f64 * self.hz_per_bin as f64;
     }
 
     /// Feed one raw Cu8 chunk. Returns a packed scope frame only when the
@@ -364,5 +384,22 @@ mod tests {
     fn analysis_range_is_clamped_to_dongle_span() {
         let r = analysis_range(14_000_000.0, 2_400_000, 1_199_000, "usb", 3_000);
         assert_eq!(r.end_hz, 14_000_000.0 + 1_200_000.0);
+    }
+
+    #[test]
+    fn retune_moves_window_without_rebuilding() {
+        let first = RangeSpec {
+            start_hz: 14_001_000.0,
+            end_hz: 14_004_000.0,
+        };
+        let mut scope = ScopeProcessor::new(14_000_000.0, 2_400_000, &first, 16, true).unwrap();
+        let before = scope.start_hz;
+        let moved = RangeSpec {
+            start_hz: 14_001_500.0,
+            end_hz: 14_004_500.0,
+        };
+        scope.retune(14_000_000.0, &moved);
+        assert!((scope.start_hz - (before + 500.0)).abs() < 0.1);
+        assert_eq!(scope.requested_span_hz(), 3_000.0);
     }
 }

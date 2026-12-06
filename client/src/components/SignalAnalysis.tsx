@@ -538,7 +538,7 @@ const SignalAnalysis: Component = () => {
     const ch = canvas.height;
     const ctx = canvas.getContext('2d');
     if (!ctx || cw < 1 || ch < 1) return;
-    const key = `${s.winLowHz.toFixed(2)}|${s.spanHz.toFixed(2)}|${cw}|${ch}|${wfMin}|${wfMax}`;
+    const key = `${s.spanHz.toFixed(2)}|${cw}|${ch}|${wfMin}|${wfMax}`;
     const bins = s.bins.length;
 
     const range = Math.max(1, wfMax - wfMin);
@@ -1064,10 +1064,8 @@ const SignalAnalysis: Component = () => {
       }
       lastFrame = frame;
       lastCoverage = coverage;
-      const geo = coverage
-        ? `${coverage.lowHz.toFixed(2)}|${coverage.spanHz.toFixed(2)}`
-        : 'main';
-      const key = `${store.tunedFrequency()}|${store.centerFrequency()}|${store.sampleRate()}|${frame.length}|${geo}`;
+      const spanKey = coverage ? Math.round(coverage.spanHz) : 'main';
+      const key = `${store.centerFrequency()}|${store.sampleRate()}|${frame.length}|${spanKey}`;
       if (lastKey && key !== lastKey) {
         history = [];
         levelHistory = [];

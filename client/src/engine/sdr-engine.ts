@@ -2309,7 +2309,9 @@ export class SdrEngine {
     this.audio.resetCapture();
     // Bypass squelch briefly so the new signal level has time to settle.
     this.squelchBypassUntil = now + 300;
-    this.clearAnalysisScope();
+    // Do not clear the signal-analysis frames here: satellite Doppler tracking
+    // retunes continuously. The server moves the secondary FFT in place and the
+    // analysis pane keeps its history.
     this.send({ cmd: 'tune', offset: offsetHz });
     this.updateMediaSession();
     // Arm the identify cooldown for ADPCM/none — the client ring buffer is
