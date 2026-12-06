@@ -413,7 +413,7 @@ pub(crate) fn window_spec(
     }
     #[cfg(feature = "ism")]
     if is_ism(mode) {
-        return raw_window(center_hz, rate_hz, "receiver window (ISM)", period_s);
+        return ism::plan_window(dial_hz, center_hz, rate_hz, period_s);
     }
     #[cfg(feature = "hfdl")]
     if is_hfdl(mode) {

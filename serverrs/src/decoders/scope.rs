@@ -215,7 +215,11 @@ impl ScopeProcessor {
         fps: u32,
         analysis: bool,
     ) -> Result<Self, String> {
-        let max_span = (sample_rate as f64 * 0.9).clamp(200.0, 250_000.0);
+        // Analysis scopes stay narrow; a decoder scope may legitimately cover
+        // a multi-channel raw decoder (ISM) whose window is the union of
+        // several 300 kHz channels.
+        let cap = if analysis { 250_000.0 } else { 2_000_000.0 };
+        let max_span = (sample_rate as f64 * 0.9).clamp(200.0, cap);
         let requested = display.bandwidth_hz().clamp(200.0, max_span);
         // Ask for a little more than the requested span: the integer
         // decimator rounds to the nearest factor and must not land under it.

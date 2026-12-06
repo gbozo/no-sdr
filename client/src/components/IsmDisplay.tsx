@@ -118,10 +118,9 @@ const IsmDisplay: Component = () => {
 
           <Show when={devices().length === 0}>
             <div class="px-2 py-3 text-[9px] font-mono text-text-dim">
-              Waiting for an ISM device. Tune the receiver near 868.95 MHz with
-              a window wide enough to cover the 868 MHz sensor and meter
-              channels. Weather sensors, wireless M-Bus meters, Z-Wave and
-              Homematic frames are reported as they repeat.
+              Waiting for an ISM device. Tune near 433.92 MHz or 868.3 MHz with
+              a window wide enough to cover the sensor band. Weather sensors,
+              meters, remotes and TPMS frames are reported as they repeat.
             </div>
           </Show>
         </div>

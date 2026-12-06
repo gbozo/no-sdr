@@ -804,15 +804,31 @@ entities are a later refinement.
 
 ## ISM
 
-The **868 MHz** licence-free band carries weather/soil sensors, wireless M-Bus
-utility meters, Z-Wave and Homematic. Unlike the narrowband decoders this one
-needs a wide raw-IQ window: the native channel plan spans roughly 868.18–869.59
-MHz, so a 2.4 MSPS front end is the practical minimum. Tune near **868.95 MHz**
-or **868.30 MHz** and leave the profile wide.
+The ISM decoder covers the licence-free sensor bands at **315, 433.92, 868 and
+915 MHz**. It is a native Rust port of the parts of
+[rtl_433](https://github.com/merbanan/rtl_433) that a receive-only WebSDR
+needs: OOK envelope and pulse detection, the PPM/PWM/PCM/Manchester pulse
+slicers, a bit buffer, CRC/checksum helpers, and a registry of device
+decoders. There is no C and no external ISM crate.
 
-The server feeds the raw Cu8 window to `sdroxide-ism`'s `IsmController`. The
-native decoders are pure Rust; the embedded rtl_433 lane is not compiled in
-this build. Reports are a device table, not a chronological burst log:
+The 868 MHz lane keeps the native 2-FSK decoders (LaCrosse IT+, Fine Offset,
+Bresser, Homematic, Z-Wave). The 315/433/915 MHz lane uses the rtl_433-style
+OOK path and covers Nexus, Rubicson/Solight/EMOS, Auriol AFW2A1, Acurite
+tower/606, Fine Offset WH2/WH5, Prologue, Bresser 3CH, Oregon Scientific v2.1,
+Somfy RTS, Intertechno, PT2262/EV1527 remotes, Schrader TPMS, and
+Efergy/CurrentCost energy monitors. The registry is being expanded toward full
+upstream parity in `serverrs/src/decoders/ism/proto/devices/`; the per-protocol
+status is tracked in [`ism-rtl433-port.md`](./ism-rtl433-port.md). Adding a
+protocol there is one decoder function plus one entry in its batch module.
+
+Each ISM centre that fits the receiver window is downconverted to a 300 kHz
+channel (`serverrs/src/decoders/ism/ddc.rs`) and gated independently. That is
+what keeps a strong out-of-channel carrier from holding the gate open and
+hiding a short sensor burst, and it gives each channel its own noise floor.
+
+A wide raw-IQ window is still required: 2.4 MSPS around 433.92 MHz or 868.3
+MHz is the practical setting. Reports are a device table, not a chronological
+burst log:
 
 ```json
 {

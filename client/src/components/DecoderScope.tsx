@@ -578,7 +578,7 @@ const DecoderScope: Component<{ fullWidth?: boolean }> = (props) => {
           onPointerLeave={() => { setHover(null); dragging = false; }}
           onWheel={onWheel}
           onKeyDown={onKeyDown}
-          title="Click to tune, drag to sweep, wheel for the micro step"
+          title={info().tunable ? "Click to tune, drag to sweep, wheel for the micro step" : "Fixed decoder window"}
         />
         <Show when={hover()}>
           {(hv) => (
@@ -601,38 +601,47 @@ const DecoderScope: Component<{ fullWidth?: boolean }> = (props) => {
       </div>
 
       <div class="flex items-center gap-1 px-1.5 py-1 border-t border-border/30 shrink-0 overflow-x-auto">
-        <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(-step() * 10)} title="−10 steps">
-          ≪
-        </button>
-        <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(-step())} title="−1 step">
-          ‹
-        </button>
-        <select
-          class="bg-sdr-base border border-border/50 rounded-sm text-[10px] font-mono text-text-secondary px-0.5 py-0.5"
-          value={step()}
-          onChange={(e) => setStep(Number(e.currentTarget.value) || 10)}
-          title="Micro tuning step"
-        >
-          <option value={1}>1 Hz</option>
-          <option value={10}>10 Hz</option>
-          <option value={100}>100 Hz</option>
-          <option value={1000}>1 kHz</option>
-        </select>
-        <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(step())} title="+1 step">
-          ›
-        </button>
-        <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(step() * 10)} title="+10 steps">
-          ≫
-        </button>
+        <Show when={info().tunable}>
+          <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(-step() * 10)} title="−10 steps">
+            ≪
+          </button>
+          <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(-step())} title="−1 step">
+            ‹
+          </button>
+          <select
+            class="bg-sdr-base border border-border/50 rounded-sm text-[10px] font-mono text-text-secondary px-0.5 py-0.5"
+            value={step()}
+            onChange={(e) => setStep(Number(e.currentTarget.value) || 10)}
+            title="Micro tuning step"
+          >
+            <option value={1}>1 Hz</option>
+            <option value={10}>10 Hz</option>
+            <option value={100}>100 Hz</option>
+            <option value={1000}>1 kHz</option>
+          </select>
+          <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(step())} title="+1 step">
+            ›
+          </button>
+          <button class="mil-btn text-[10px] px-1.5 py-0.5" onClick={() => tuneBy(step() * 10)} title="+10 steps">
+            ≫
+          </button>
+        </Show>
         <span class="px-1 text-[10px] font-mono text-cyan tabular-nums whitespace-nowrap">
           {fmtMHz(store.tunedFrequency())}
         </span>
-        <button class="mil-btn text-[9px] px-1.5 py-0.5 ml-auto shrink-0" onClick={bestSignal} title="Tune the strongest signal to the decoder's audio offset">
-          BEST
-        </button>
-        <button class="mil-btn text-[9px] px-1.5 py-0.5 shrink-0" onClick={centerDial} title="Put the current tune at the centre of the handled window">
-          CENTER
-        </button>
+        <Show when={info().tunable}>
+          <button class="mil-btn text-[9px] px-1.5 py-0.5 ml-auto shrink-0" onClick={bestSignal} title="Tune the strongest signal to the decoder's audio offset">
+            BEST
+          </button>
+          <button class="mil-btn text-[9px] px-1.5 py-0.5 shrink-0" onClick={centerDial} title="Put the current tune at the centre of the handled window">
+            CENTER
+          </button>
+        </Show>
+        <Show when={!info().tunable}>
+          <span class="ml-auto text-[9px] font-mono uppercase tracking-wider text-text-dim">
+            fixed window
+          </span>
+        </Show>
       </div>
     </div>
   );

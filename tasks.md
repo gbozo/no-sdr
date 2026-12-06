@@ -60,7 +60,7 @@ See `docs/decoders.md` for the current architecture and config format.
 
 ## Utility and packet modes
 
-- [x] **ISM** — `sdroxide-ism` native lane over raw IQ; device table with
+- [x] **ISM** — native rtl_433-style lane over raw IQ (in-tree, pure Rust); device table with
       readings, channel plan and foreground/background operation.
 - [x] **PACKET** — AX.25 1200/9600 baud; reuse `sdroxide-ax25`/TNC modem
       primitives; packet table and raw hex view.

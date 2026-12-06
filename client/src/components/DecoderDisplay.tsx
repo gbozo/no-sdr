@@ -567,7 +567,10 @@ const DecoderDisplay: Component = () => {
         <PacketDisplay />
       </Show>
       <Show when={isIsm()}>
-        <IsmDisplay />
+        <div class="flex-1 min-h-0 flex flex-col">
+          <DecoderScope fullWidth />
+          <IsmDisplay />
+        </div>
       </Show>
       <Show when={isWefax()}>
         <WefaxDisplay />

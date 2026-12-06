@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -251,6 +252,44 @@ struct ActiveDongle {
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Runs a foreground ISM channel on its own thread so a long decode never
+/// stalls the dongle's FFT/waterfall loop.
+#[cfg(feature = "decoders")]
+struct IsmWorker {
+    tx: SyncSender<(Vec<u8>, i64)>,
+    rx: Receiver<Vec<serde_json::Value>>,
+}
+
+#[cfg(feature = "decoders")]
+impl IsmWorker {
+    fn new(mut channel: crate::decoders::Channel) -> IsmWorker {
+        let (tx, input) = sync_channel::<(Vec<u8>, i64)>(512);
+        let (result_tx, rx) = std::sync::mpsc::channel::<Vec<serde_json::Value>>();
+        let _ = std::thread::Builder::new()
+            .name("ism-decode".into())
+            .spawn(move || {
+                while let Ok((chunk, now)) = input.recv() {
+                    channel.process_chunk(&chunk, now);
+                    let results = channel.take_results();
+                    if !results.is_empty() && result_tx.send(results).is_err() {
+                        break;
+                    }
+                }
+            });
+        IsmWorker { tx, rx }
+    }
+
+    fn push(&self, chunk: &[u8], now: i64) {
+        // Never block the dongle loop. If the decoder is behind, dropping the
+        // newest chunk is better than stalling FFT for every listener.
+        let _ = self.tx.try_send((chunk.to_vec(), now));
+    }
+
+    fn drain(&self) -> Vec<serde_json::Value> {
+        self.rx.try_iter().flatten().collect()
+    }
+}
+
 /// Per-client IQ extraction + encoding pipeline.
 struct ClientPipeline {
     extractor: IqExtractor,
@@ -294,6 +333,8 @@ struct ClientPipeline {
     /// Per-client foreground decoder, built from the client's tune offset.
     #[cfg(feature = "decoders")]
     foreground: Option<crate::decoders::Channel>,
+    #[cfg(feature = "decoders")]
+    ism_worker: Option<IsmWorker>,
     /// The exact RF window the foreground decoder consumes. Sent to the
     /// client so it never has to guess from the demod bandwidth.
     #[cfg(feature = "decoders")]
@@ -1951,7 +1992,32 @@ impl Manager {
         }
 
         #[cfg(feature = "decoders")]
-        if !cp.foreground_mode.is_empty() {
+        if let Some(worker) = cp.ism_worker.as_ref() {
+            worker.push(chunk, crate::decoders::now_ns());
+            let results = worker.drain();
+            if !results.is_empty() {
+                let foreground_dongle_id = cp.dongle_id.clone();
+                let foreground_mode = cp.foreground_mode.clone();
+                let foreground_id = format!("client-{client_id}");
+                for data in results {
+                    crate::decoders::persist_result(
+                        &self.decoder_store,
+                        &mut cp.snapshot_seen,
+                        &foreground_id,
+                        &foreground_dongle_id,
+                        &foreground_mode,
+                        &data,
+                    );
+                    self.ws.send_to(
+                        client_id,
+                        crate::ws::pack_decoder_message(&foreground_mode, data),
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "decoders")]
+        if cp.ism_worker.is_none() && !cp.foreground_mode.is_empty() {
             if cp.foreground.is_none()
                 || cp.foreground_rate != sample_rate
                 || cp.foreground_center != center_hz as i64
@@ -2068,17 +2134,20 @@ impl Manager {
                 }
             }
 
-            if let Some(frame) = cp
-                .foreground
-                .as_mut()
-                .and_then(|channel| channel.take_scope())
-            {
+        }
+
+        #[cfg(feature = "decoders")]
+        if let Some(frame) = cp
+            .foreground
+            .as_mut()
+            .and_then(|channel| channel.take_scope())
+        {
+            self.ws.send_to(client_id, frame);
+        }
+        #[cfg(feature = "decoders")]
+        if let Some(scope) = cp.scope.as_mut() {
+            if let Some(frame) = scope.process(chunk) {
                 self.ws.send_to(client_id, frame);
-            }
-            if let Some(scope) = cp.scope.as_mut() {
-                if let Some(frame) = scope.process(chunk) {
-                    self.ws.send_to(client_id, frame);
-                }
             }
         }
 
@@ -2355,6 +2424,12 @@ impl Manager {
         let server_agc_enabled = client.server_agc_enabled();
         let audio_enabled = client.audio_enabled();
 
+        #[cfg(feature = "decoders")]
+        let ism_worker = if decoder_mode == "ism" {
+            foreground.take().map(IsmWorker::new)
+        } else {
+            None
+        };
         let mut cp = ClientPipeline {
             extractor,
             adpcm_enc: ImaAdpcmEncoder::new(),
@@ -2381,6 +2456,8 @@ impl Manager {
             pending_tune: None,
             #[cfg(feature = "decoders")]
             foreground,
+            #[cfg(feature = "decoders")]
+            ism_worker,
             #[cfg(feature = "decoders")]
             foreground_window,
             #[cfg(feature = "decoders")]

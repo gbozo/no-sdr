@@ -2206,21 +2206,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sdroxide-ism"
-version = "1.7.2"
-source = "git+https://github.com/dividebysandwich/sdroxide?rev=6f0994e72850a15d2a7440d1fde742934a38aea0#6f0994e72850a15d2a7440d1fde742934a38aea0"
-dependencies = [
- "bindgen",
- "cc",
- "cmake",
- "crossbeam-channel",
- "num-complex",
- "sdroxide-dsp",
- "sdroxide-types",
- "tracing",
-]
-
-[[package]]
 name = "sdroxide-lime"
 version = "1.7.2"
 source = "git+https://github.com/dividebysandwich/sdroxide?rev=6f0994e72850a15d2a7440d1fde742934a38aea0#6f0994e72850a15d2a7440d1fde742934a38aea0"
@@ -2475,7 +2460,6 @@ dependencies = [
  "sdroxide-hackrf",
  "sdroxide-hfdl",
  "sdroxide-hydrasdr",
- "sdroxide-ism",
  "sdroxide-lime",
  "sdroxide-pluto",
  "sdroxide-rade",
