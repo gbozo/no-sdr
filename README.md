@@ -39,6 +39,9 @@
   <a href="#quick-start">Quick Start</a> &bull;
   <a href="#features">Features</a> &bull;
   <a href="#native-decoder-suite">Decoders</a> &bull;
+  <a href="#decoder-analytics">Analytics</a> &bull;
+  <a href="#satellite-tracking">Satellites</a> &bull;
+  <a href="#propagation-and-space-weather">Propagation</a> &bull;
   <a href="#live-operations-map">Map</a> &bull;
   <a href="#configuration">Configuration</a> &bull;
   <a href="#deployment">Deployment</a> &bull;
@@ -72,10 +75,12 @@ decoders are part of the Rust server, not a pile of external binaries.
 |------|--------------|
 | **SDR sources** | RTL-SDR, HackRF, Airspy R2/Mini, Airspy HF+, HydraSDR, ELAD, RX-888, PlutoSDR, SDRplay, LimeSDR, Fobos, `rtl_tcp`/`airspy_tcp`/`hfp_tcp`/`rsp_tcp`, demo simulator |
 | **Analog modes** | WFM stereo + RDS, NFM, AM, C-QUAM AM stereo, SAM, USB, LSB, CW, Raw IQ |
-| **Digital decoders** | 31 native decoders: weak-signal, aircraft, marine, APRS/packet, image/text and time signals |
+| **Digital decoders** | 31 native decoders: weak-signal, aircraft, marine, APRS/packet, ISM (alpha), image/text and time signals |
 | **Map** | Live ADS-B, AIS, APRS/HFDL and FT8/FT4/FT2/WSPR grid spots; station marker; airports/navaids; Maidenhead grid; OpenSeaMap seamarks; weather; trails |
+| **Satellite tracking** | SatNOGS catalogue and TLEs, pass predictions, sky plot, transponder list, Doppler follow/lock and ground-track map |
+| **Propagation** | NOAA SWPC space weather: solar flux, Kp/A index, Bz, day/night band conditions and R/S/G forecasts |
 | **Admin** | Dongle/profile management, device scanning, bookmarks, decoder workers, feature flags, monitoring, music ID |
-| **Analytics** | User sessions, live/history maps, country/region stats, top modes/frequencies, retention and purge |
+| **Analytics** | Decoder message analytics (per-mode/decoder counts, storage summary, filtered history, purge), user sessions, live/history maps, country/region stats, top modes/frequencies and retention |
 | **Compression** | Per-client FFT codecs and IQ codecs, including server-side Opus and stereo FM |
 | **Platforms** | Linux, Docker, Raspberry Pi ARM64, Windows/macOS/Linux desktop builds |
 
@@ -94,6 +99,7 @@ decoders are part of the Rust server, not a pile of external binaries.
 - **Waterfall history and rewind** — scroll back through recent spectrum history.
 - **Signal analysis** — secondary FFT, signal level/SNR analysis and a client-side signal identifier that ranks likely decoder modes.
 - **Music identification** — identify the currently tuned song with AudD or ACRCloud from the admin-configured provider.
+- **Audio output routing** — send receiver audio to the system default or a chosen speaker/headset/device from the audio side panel; the selection is remembered across reloads. Output labels appear after the browser grants device-name permission, and browsers without `AudioContext.setSinkId` fall back to the system default.
 
 ### Native SDR drivers
 
@@ -115,19 +121,64 @@ All 31 decoders below are implemented in Rust and run inside the server. No `jt9
 | **Weak signal / HF** | FT8, FT4, FT2, FST4, Q65, JT65, JT9, JS8, WSPR, PI4, MSK144, FSK441 |
 | **Aircraft** | ADS-B (1090 MHz), ACARS, VDL2, HFDL |
 | **Marine** | AIS, NAVTEX |
-| **Terrestrial / utility** | APRS, AX.25 packet, ISM |
+| **Terrestrial / utility** | APRS, AX.25 packet, ISM (alpha) |
 | **Image / text** | WEFAX, SSTV, Hellschreiber, Olivia, THOR, FSQ, PSK31, RTTY |
 | **Time signals** | DCF77, ALS162 |
+
+#### ISM decoding (alpha)
+
+The ISM mode is a native Rust port of the `rtl_433` device library, covering
+315, 390, 433.42, 433.92, 868.3, 868.95 and 915 MHz sensors, meters, remotes and
+tyre-pressure sensors. It handles OOK and FSK devices with per-channel
+downconversion, an adaptive burst gate, PPM/PWM/PCM/Manchester and the other
+rtl_433 line codes, and it runs foreground decoding on a worker thread so long
+transmissions do not stall the waterfall.
+
+Current parity against the upstream device list is **385 of 397 protocols fully
+ported**, with 7 partial family parsers and 5 unsupported entries (three LoRa
+decoders, the runtime `flex` decoder and the upstream template). The
+per-protocol status is tracked in
+[`docs/ism-rtl433-port.md`](docs/ism-rtl433-port.md).
+
+**Alpha:** device coverage, sensitivity and duplicate suppression are still
+changing. Reports from real sensors and remotes — especially the partial model
+families — are welcome.
 
 Each decoder supports:
 
 - **Foreground operation** for the tuned client (FT8-family, vocal/data modes and raw-IQ modes)
 - **Background operation** per dongle, independent of what the current listener is doing
 - **Persistent history** in SQLite with retention, message search and statistics
+- **Decoder analytics** — per-mode and per-decoder message counts, oldest/latest activity, entity counts, storage summary, filtered history and purge controls
 - **Live decoder workspace** with slots, SNR/DT/confidence, FEC information, secondary waterfall and mode-specific details
 - **Decoder calling-frequency catalogue** — server-owned and periodically refreshed, used by hints, quick-tune links and the bookmark ribbon
 - **Signal-aware tuning overlays** showing the exact decoder passband and dial position
 - **Map spotting** for grid-bearing modes and position reports
+
+### Decoder analytics
+
+The admin decoder view summarises persisted activity rather than just listing
+workers: total messages, rows by mode and by decoder, oldest/latest timestamps,
+entity counts (aircraft, vessels, stations, devices) and the current storage
+summary. History can be filtered, searched and purged by mode or age, with a
+configurable retention period.
+
+### Satellite tracking
+
+A dedicated satellite page uses the SatNOGS catalogue, transmitter list and TLE
+snapshot cached by the server. The browser runs SGP4 locally to show the current
+sky position, pass predictions, a polar sky plot, transponder frequencies and a
+station-centred ground-track map with the satellite footprint and day/night
+shading. Selecting a transmitter arms **Doppler follow/lock**, which moves the
+dial as the satellite passes and releases on manual tuning.
+
+### Propagation and space weather
+
+The Gaia Weather panel presents a receiver-weighted HF propagation summary fed
+by NOAA SWPC data refreshed every five minutes: solar flux, Kp/A index, solar
+wind Bz, observed R/S/G scales, day and night band conditions, and the current
+space-weather forecast. The server caches the snapshot at `/api/gaiaweather.json`
+so clients poll only while the panel is open.
 
 ### Live operations map
 
@@ -144,6 +195,7 @@ Layers include:
 - **Maidenhead grid** — field, 4-character square and 6-character subsquare overlay.
 - **OpenSeaMap** — seamarks, buoys, lights, and nautical symbols.
 - **Cloud cover** — OpenWeatherMap tiles fetched directly by the browser.
+- **Satellite track** — the satellite page adds the selected satellite's sub-point, footprint and ground track on a station-centred world map.
 - Airport and navaid reference data courtesy of [OurAirports](https://ourairports.com/) (public domain). Airport and navaid ranges are admin-configurable in km from the receiver location; `0` disables the limit.
 - Aircraft/vessel trails are simplified server-side and stored with the entity: 5% line tolerance, 500 ft altitude tolerance, up to 240 significant points.
 
