@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{ConnectInfo, Multipart, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode, Uri};
@@ -9,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::ws::UpgradeQuery;
@@ -67,6 +69,7 @@ pub fn build_router(state: AppState) -> Router {
             "/server/config",
             get(admin::get_server_config).put(admin::update_server_config),
         )
+        .route("/location-elevation", get(admin::location_elevation))
         .route("/recordings", get(admin::recordings))
         .route(
             "/dongles/{id}/record",
@@ -109,17 +112,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/status", get(status))
         .route("/dongles", get(public_dongles))
         .route("/dongles/{id}/profiles", get(public_profiles))
+        .route("/dongles/{id}/profiles.json", get(public_profiles))
         .route("/capabilities", get(capabilities))
         .route("/edge", get(edge_info))
+        .route("/edge.json", get(edge_info))
         .route("/bookmarks", get(public_bookmarks))
+        .route("/bookmarks.json", get(public_bookmarks))
         .route("/bandplan", get(bandplan))
+        .route("/bandplan.json", get(bandplan))
         .route("/gaiaweather", get(gaiaweather))
+        .route("/gaiaweather.json", get(gaiaweather))
         .route("/propagation", get(propagation))
+        .route("/propagation.json", get(propagation))
         .route("/satellites", get(satellites))
+        .route("/satellites.json", get(satellites))
+        .route("/time", get(server_time))
         .route(
             "/decoder/catalog",
             get(super::decoder_catalog::catalog_json),
         )
+        .route(
+            "/decoder/catalog.json",
+            get(super::decoder_catalog::catalog_json),
+        )
+        .route("/catalog", get(super::decoder_catalog::catalog_json))
+        .route("/catalog.json", get(super::decoder_catalog::catalog_json))
         .route("/map/checkpoint", get(super::map::checkpoint))
         .route("/map/aviation", get(super::aviation::aviation))
         .route("/identify", get(identify).post(identify))
@@ -149,6 +166,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api", api_router)
         .fallback(spa_handler)
         .layer(cors)
+        .layer(CompressionLayer::new())
         .with_state(state)
 }
 
@@ -174,6 +192,22 @@ async fn health() -> Response {
         StatusCode::OK,
         [("content-type", "application/json")],
         r#"{"status":"ok"}"#,
+    )
+        .into_response()
+}
+
+/// Browser clock calibration. Satellite tracking runs from the receiver's
+/// location on the server, so its position and pass calculations need the
+/// server's UTC clock rather than the client's local clock.
+async fn server_time() -> Response {
+    let server_time_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "serverTimeMs": server_time_ms })),
     )
         .into_response()
 }
@@ -211,7 +245,11 @@ async fn public_dongles(State(state): State<AppState>) -> Response {
     admin::json_response(StatusCode::OK, json!(out), None)
 }
 
-async fn public_profiles(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn public_profiles(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let cfg = state.cfg.read();
     let Some(d) = cfg.dongles.iter().find(|d| d.id == id) else {
         return admin::json_response(
@@ -245,7 +283,9 @@ async fn public_profiles(State(state): State<AppState>, Path(id): Path<String>) 
             })
         })
         .collect();
-    admin::json_response(StatusCode::OK, json!(profiles), None)
+    let version = state.cfg_version.get();
+    drop(cfg);
+    config_cached_json(&headers, version, json!(profiles))
 }
 
 async fn capabilities(State(state): State<AppState>) -> Response {
@@ -266,13 +306,16 @@ async fn gaiaweather(State(state): State<AppState>) -> Response {
     match state.gaia_weather.get() {
         Some(data) => (
             StatusCode::OK,
-            [(header::CACHE_CONTROL, "public, max-age=300")],
+            [(
+                header::CACHE_CONTROL,
+                "public, max-age=300, s-maxage=300",
+            )],
             Json(data),
         )
             .into_response(),
         None => (
             StatusCode::NO_CONTENT,
-            [(header::CACHE_CONTROL, "public, max-age=30")],
+            [(header::CACHE_CONTROL, "public, max-age=30, s-maxage=30")],
         )
             .into_response(),
     }
@@ -291,7 +334,10 @@ async fn propagation(State(state): State<AppState>) -> Response {
     match state.propagation.get() {
         Some(data) => (
             StatusCode::OK,
-            [(header::CACHE_CONTROL, "public, max-age=600")],
+            [(
+                header::CACHE_CONTROL,
+                "public, max-age=600, s-maxage=600",
+            )],
             Json(json!({
                 "generatedAtMs": data.generated_at_ms,
                 "stations": data.stations,
@@ -308,26 +354,30 @@ async fn propagation(State(state): State<AppState>) -> Response {
             .into_response(),
         None => (
             StatusCode::NO_CONTENT,
-            [(header::CACHE_CONTROL, "public, max-age=30")],
+            [(header::CACHE_CONTROL, "public, max-age=30, s-maxage=30")],
         )
             .into_response(),
     }
 }
 
 async fn satellites(State(state): State<AppState>) -> Response {
-    let (callsign, location, lat, lon) = {
+    let (callsign, location, lat, lon, alt_m) = {
         let cfg = state.cfg.read();
         (
             cfg.server.callsign.clone(),
             cfg.server.location.clone(),
             cfg.server.receiver_latitude,
             cfg.server.receiver_longitude,
+            cfg.server.receiver_altitude_m,
         )
     };
     match state.satellites.get() {
         Some(data) => (
             StatusCode::OK,
-            [(header::CACHE_CONTROL, "public, max-age=600")],
+            [(
+                header::CACHE_CONTROL,
+                "public, max-age=600, s-maxage=600",
+            )],
             Json(json!({
                 "generatedAtMs": data.generated_at_ms,
                 "satellites": data.satellites,
@@ -338,34 +388,73 @@ async fn satellites(State(state): State<AppState>) -> Response {
                     "location": location,
                     "lat": lat,
                     "lon": lon,
-                    "altKm": 0.0,
+                    "altKm": alt_m / 1000.0,
                 },
             })),
         )
             .into_response(),
         None => (
             StatusCode::NO_CONTENT,
-            [(header::CACHE_CONTROL, "public, max-age=30")],
+            [(header::CACHE_CONTROL, "public, max-age=30, s-maxage=30")],
         )
             .into_response(),
     }
 }
 
-async fn edge_info(State(state): State<AppState>) -> Response {
+/// Short revalidation for config-backed public JSON. The ETag follows the
+/// in-memory config revision, so a changed dongle/edge setting is visible on
+/// the next conditional request instead of waiting for the cache to expire.
+fn config_cached_json(
+    headers: &HeaderMap,
+    version: u64,
+    body: serde_json::Value,
+) -> Response {
+    const CACHE_CONTROL: &str = "public, max-age=30, s-maxage=30, must-revalidate";
+    let etag = format!("\"{version}\"");
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .any(|candidate| candidate.trim().trim_start_matches("W/") == etag)
+        })
+        .unwrap_or(false);
+    if not_modified {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::CACHE_CONTROL, CACHE_CONTROL),
+                (header::ETAG, etag.as_str()),
+            ],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, CACHE_CONTROL),
+            (header::ETAG, etag.as_str()),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+async fn edge_info(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let cfg = state.cfg.read();
     let edge = &cfg.edge;
-    admin::json_response(
-        StatusCode::OK,
-        json!({
-            "enabled": edge.enabled,
-            "url": edge.url,
-            "instanceId": edge.instance_id,
-            "codec": edge.codec,
-            "defaultTransport": edge.client_default_transport,
-            "historyBins": edge.history.bins,
-        }),
-        None,
-    )
+    let body = json!({
+        "enabled": edge.enabled,
+        "url": edge.url,
+        "instanceId": edge.instance_id,
+        "codec": edge.codec,
+        "defaultTransport": edge.client_default_transport,
+        "historyBins": edge.history.bins,
+    });
+    let version = state.cfg_version.get();
+    drop(cfg);
+    config_cached_json(&headers, version, body)
 }
 
 async fn public_bookmarks(State(state): State<AppState>) -> Response {
@@ -397,17 +486,24 @@ async fn public_bookmarks(State(state): State<AppState>) -> Response {
             bookmark.mode.trim().to_ascii_lowercase(),
         ))
     });
-    admin::json_response(
-        StatusCode::OK,
-        serde_json::to_value(result).unwrap_or_else(|_| json!([])),
-        None,
+    (
+        [(
+            header::CACHE_CONTROL,
+            "public, max-age=600, s-maxage=600",
+        )],
+        admin::json_response(
+            StatusCode::OK,
+            serde_json::to_value(result).unwrap_or_else(|_| json!([])),
+            None,
+        ),
     )
+        .into_response()
 }
 
 async fn bandplan(
     State(state): State<AppState>,
     Query(mut q): Query<BandPlanQuery>,
-) -> Json<serde_json::Value> {
+) -> Response {
     // No explicit client region: use the admin-configured default.
     if q.region.as_deref().unwrap_or("").is_empty() {
         let configured = state.cfg.read().server.bandplan_region.clone();
@@ -415,7 +511,14 @@ async fn bandplan(
             q.region = Some(configured);
         }
     }
-    state.bandplan.clone().handler(Query(q))
+    (
+        [(
+            header::CACHE_CONTROL,
+            "public, max-age=600, s-maxage=600",
+        )],
+        state.bandplan.clone().handler(Query(q)),
+    )
+        .into_response()
 }
 
 async fn identify_status(State(state): State<AppState>) -> Response {
@@ -542,7 +645,16 @@ async fn serve_file(path: &std::path::Path) -> Response {
     match tokio::fs::read(path).await {
         Ok(bytes) => {
             let mime = mime_for(path);
-            (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
+            let cache = cache_control_for(path);
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, cache),
+                ],
+                bytes,
+            )
+                .into_response()
         }
         Err(_) => (
             StatusCode::NOT_FOUND,
@@ -550,6 +662,57 @@ async fn serve_file(path: &std::path::Path) -> Response {
             "not found",
         )
             .into_response(),
+    }
+}
+
+/// Cache policy for the built client assets.
+///
+/// Vite emits content-hashed bundles under `assets/`, so those can live forever.
+/// Stable-name files that participate in app updates (the HTML shell, service
+/// worker, Workbox runtime, Whisper worker/weights) must revalidate.
+fn cache_control_for(path: &std::path::Path) -> &'static str {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let in_assets = path
+        .components()
+        .any(|component| component.as_os_str() == "assets");
+    let in_whisper = path
+        .components()
+        .any(|component| component.as_os_str() == "whisper");
+
+    if name == "index.html"
+        || ext == "html"
+        || name == "sw.js"
+        || name.starts_with("workbox-")
+        || name == "_headers"
+    {
+        return "no-store, no-cache, must-revalidate";
+    }
+
+    // Stable-name scripts that are part of the update path. Caching these
+    // immutably would keep old Whisper workers/weights after a release.
+    if in_whisper || name == "whisper-worker.js" {
+        return "no-cache";
+    }
+
+    // Vite's content-hashed bundles: filename changes when content changes.
+    if in_assets {
+        return "public, max-age=31536000, immutable";
+    }
+
+    match ext.as_str() {
+        "js" | "mjs" | "css" | "map" => "public, max-age=31536000, immutable",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "webp" | "avif" | "woff" | "woff2"
+        | "ttf" | "otf" | "wasm" => "public, max-age=31536000",
+        "webmanifest" => "public, max-age=604800, stale-while-revalidate=86400",
+        _ => "no-cache",
     }
 }
 

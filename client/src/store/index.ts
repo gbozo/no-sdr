@@ -223,6 +223,9 @@ function createStore() {
   const [pushDongles, setPushDongles] = createSignal<PushDongleInfo[]>([]);
   const [pushServerConfig, setPushServerConfig] = createSignal<PushServerConfig | null>(null);
   const [configVersion, setConfigVersion] = createSignal(0);
+  /** Bumped whenever a profile/wildcard config push changes the profile set. */
+  const [profileRevision, setProfileRevision] = createSignal(0);
+  const bumpProfileRevision = () => setProfileRevision((value) => value + 1);
   // Connection state: 'connecting' | 'connected' | 'disconnected' | 'unconfigured'
   const [connectionState, setConnectionState] = createSignal<'connecting' | 'connected' | 'disconnected' | 'unconfigured'>('disconnected');
 
@@ -555,7 +558,7 @@ function createStore() {
     ['bookmarks', 'local', 'decoder', 'band'],
   );
 
-  // ---- Admin Bookmarks (fetched from /api/bookmarks after connect) ----
+  // ---- Admin Bookmarks (fetched from /api/bookmarks.json after connect) ----
   const [adminBookmarks, setAdminBookmarks] = createSignal<AdminBookmark[]>([]);
   // ---- Read-only decoder calling-frequency catalogue ----
   const [decoderCatalog, setDecoderCatalog] = createSignal<DecoderCatalog | null>(null);
@@ -564,7 +567,7 @@ function createStore() {
   async function loadDecoderCatalog(): Promise<void> {
     setDecoderCatalogLoading(true);
     try {
-      const res = await fetch('/api/decoder/catalog');
+      const res = await fetch('/api/decoder/catalog.json');
       if (res.ok) {
         const data = (await res.json()) as DecoderCatalog;
         if (Array.isArray(data.modes)) setDecoderCatalog(data);
@@ -666,6 +669,7 @@ function createStore() {
     pushServerConfig, setPushServerConfig,
     userLocations, setUserLocations,
     configVersion, setConfigVersion,
+    profileRevision, bumpProfileRevision,
     connectionState, setConnectionState,
     edgeInfo, setEdgeInfo,
     edgeStatus, setEdgeStatus,

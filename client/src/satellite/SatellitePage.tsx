@@ -6,14 +6,23 @@ import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup
 import { useNavigate } from '@solidjs/router';
 import { store } from '../store/index.js';
 import {
+  groundTrack,
   makeSatrec,
   passTrack,
   predictPasses,
+  SATELLITE_BANDS,
   trackSatellite,
   transmitterBandwidth,
   transmitterLabel,
 } from './satellite-tracking.js';
 import SatelliteSkyPlot from './SatelliteSkyPlot.js';
+import SatelliteMap from './SatelliteMap.js';
+import { setPageTitle } from '../lib/page-title.js';
+import {
+  serverNowMs,
+  startServerClockSync,
+  syncServerClock,
+} from '../lib/server-clock.js';
 import type {
   SatelliteCatalogue,
   SatelliteInfo,
@@ -73,14 +82,27 @@ function fmtUtc(ms: number): string {
   return `${d.toISOString().slice(11, 19)} UTC`;
 }
 
+function fmtLocalClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], {
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+}
+
 function fmtDuration(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
   const m = Math.floor(s / 60);
   return `${m}:${String(s % 60).padStart(2, '0')}`;
 }
 
+function fmtBandRange(lo: number, hi: number): string {
+  if (lo >= 1e9) {
+    return `${Number((lo / 1e9).toFixed(3))}–${Number((hi / 1e9).toFixed(3))} GHz`;
+  }
+  return `${Number((lo / 1e6).toFixed(3))}–${Number((hi / 1e6).toFixed(3))} MHz`;
+}
+
 function relative(ms: number): string {
-  const d = ms - Date.now();
+  const d = ms - serverNowMs();
   const a = Math.abs(d);
   if (a < 60_000) return d >= 0 ? `${Math.round(a / 1000)}s` : `${Math.round(a / 1000)}s ago`;
   if (a < 3600_000) return d >= 0 ? `${Math.round(a / 60_000)}m` : `${Math.round(a / 60_000)}m ago`;
@@ -137,9 +159,12 @@ const SatellitePage: Component = () => {
   const [error, setError] = createSignal('');
   const [query, setQuery] = createSignal('');
   const [group, setGroup] = createSignal<GroupId>('all');
+  const [freqBand, setFreqBand] = createSignal('all');
+  const [freqMinText, setFreqMinText] = createSignal('');
+  const [freqMaxText, setFreqMaxText] = createSignal('');
   const [selectedNorad, setSelectedNorad] = createSignal(Number(read(NORAD_KEY)) || 25544);
   const [selectedTxUuid, setSelectedTxUuid] = createSignal(read(TX_KEY));
-  const [now, setNow] = createSignal(Date.now());
+  const [now, setNow] = createSignal(serverNowMs());
   const [passTick, setPassTick] = createSignal(0);
   const [selectedPassStart, setSelectedPassStart] = createSignal<number | null>(null);
 
@@ -149,6 +174,10 @@ const SatellitePage: Component = () => {
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
 
   const station = createMemo<SatelliteStation | null>(() => catalogue()?.station ?? null);
+
+  createEffect(() =>
+    setPageTitle('Satellite Tracker', station()?.callsign),
+  );
 
   const tleByNorad = createMemo(() => {
     const map = new Map<number, SatelliteTle>();
@@ -183,11 +212,35 @@ const SatellitePage: Component = () => {
   const filtered = createMemo(() => {
     const q = query().trim().toLowerCase();
     const g = group();
+    const bandId = freqBand();
+    let freqLo = 0;
+    let freqHi = Infinity;
+    if (bandId === 'custom') {
+      const min = Number.parseFloat(freqMinText());
+      const max = Number.parseFloat(freqMaxText());
+      if (Number.isFinite(min)) freqLo = min * 1e6;
+      if (Number.isFinite(max)) freqHi = max * 1e6;
+      if (freqHi < freqLo) [freqLo, freqHi] = [freqHi, freqLo];
+    } else if (bandId !== 'all') {
+      const band = SATELLITE_BANDS.find((candidate) => candidate.id === bandId);
+      if (band) {
+        freqLo = band.lo;
+        freqHi = band.hi;
+      }
+    }
     const rows = satellites().filter(({ sat, txs }) => {
       if (g === 'iss' && sat.norad !== 25544) return false;
       if (g === 'amateur' && !isAmateur(txs)) return false;
       if (g === 'weather' && !isWeather(sat, txs)) return false;
       if (g === 'fm' && !txs.some((tx) => /fm/i.test(tx.mode ?? ''))) return false;
+      if (bandId !== 'all') {
+        const inRange = txs.some((tx) => {
+          const lo = Number(tx.downlinkLow) || 0;
+          const hi = Number(tx.downlinkHigh) || lo;
+          return lo > 0 && hi >= freqLo && lo <= freqHi;
+        });
+        if (!inRange) return false;
+      }
       if (!q) return true;
       const hay = [
         sat.name, sat.names, sat.norad, sat.countries, sat.operator,
@@ -244,7 +297,7 @@ const SatellitePage: Component = () => {
     const rec = satrec();
     const st = station();
     if (!rec || !st) return [];
-    return predictPasses(rec, st, Date.now());
+    return predictPasses(rec, st, serverNowMs());
   });
 
   const nextPass = createMemo(() => {
@@ -266,6 +319,16 @@ const SatellitePage: Component = () => {
     const st = station();
     const pass = selectedPass();
     return rec && st && pass ? passTrack(rec, st, pass) : [];
+  });
+
+  // Ground track around the current instant. Refresh once a minute like passes
+  // rather than every second; the whole track is used as the map trajectory.
+  const groundTrackPoints = createMemo(() => {
+    void passTick();
+    const rec = satrec();
+    if (!rec) return [];
+    const anchor = serverNowMs();
+    return groundTrack(rec, anchor - 45 * 60_000, anchor + 45 * 60_000, 30_000);
   });
 
   createEffect(() => {
@@ -291,7 +354,10 @@ const SatellitePage: Component = () => {
     setLoading(true);
     setError('');
     try {
-      const response = await fetch('/api/satellites', { cache: 'no-store' });
+      await syncServerClock();
+      if (!disposed) setNow(serverNowMs());
+      // Let the browser/CDN honor the endpoint's max-age and s-maxage.
+      const response = await fetch('/api/satellites.json');
       if (!response.ok) {
         throw new Error(response.status === 204
           ? 'Satellite catalogue is still warming up. Try Refresh in a moment.'
@@ -351,7 +417,7 @@ const SatellitePage: Component = () => {
       stationLat: st.lat,
       stationLon: st.lon,
       stationAltKm: st.altKm ?? 0,
-      updatedAtMs: Date.now(),
+      updatedAtMs: serverNowMs(),
     });
   };
 
@@ -363,8 +429,9 @@ const SatellitePage: Component = () => {
   };
 
   onMount(() => {
+    startServerClockSync();
     void load();
-    liveTimer = setInterval(() => setNow(Date.now()), 1000);
+    liveTimer = setInterval(() => setNow(serverNowMs()), 1000);
     passTimer = setInterval(() => setPassTick((v) => v + 1), 60_000);
     refreshTimer = setInterval(() => { void load(); }, REFRESH_MS);
     onCleanup(() => {
@@ -399,6 +466,16 @@ const SatellitePage: Component = () => {
             {station()?.callsign || 'NO-SDR'} · {station()?.location || 'receiver location'} · SGP4 live tracking and pass schedule
           </div>
         </div>
+        <div class="flex items-center gap-3 ml-2 pl-3 border-l border-border/40">
+          <div>
+            <div class="text-[7px] uppercase tracking-[0.18em] text-text-muted">UTC</div>
+            <div class="text-[10px] text-cyan whitespace-nowrap">{fmtUtc(now())}</div>
+          </div>
+          <div>
+            <div class="text-[7px] uppercase tracking-[0.18em] text-text-muted">Local</div>
+            <div class="text-[10px] text-text-secondary whitespace-nowrap">{fmtLocalClock(now())}</div>
+          </div>
+        </div>
         <div class="ml-auto flex items-center gap-2">
           <span class="hidden sm:block text-[9px] text-text-dim">
             {catalogue() ? `${satellites().length} satellites · ${catalogue()!.transmitters.length} schedules` : 'loading catalogue'}
@@ -427,6 +504,56 @@ const SatellitePage: Component = () => {
                 )}
               </For>
             </div>
+            <div class="flex items-center gap-1.5">
+              <label
+                for="sat-freq-band"
+                class="shrink-0 text-[8px] uppercase tracking-wider text-text-muted"
+              >Freq</label>
+              <select
+                id="sat-freq-band"
+                class="h-7 min-w-0 flex-1 bg-sdr-base border border-border rounded-sm px-1.5 text-[9px] text-text-primary focus:outline-none focus:border-[var(--sdr-accent)]"
+                value={freqBand()}
+                onChange={(e) => setFreqBand(e.currentTarget.value)}
+                aria-label="Satellite frequency filter"
+              >
+                <option value="all">All frequencies</option>
+                <For each={SATELLITE_BANDS}>
+                  {(band) => (
+                    <option value={band.id}>
+                      {band.label} · {fmtBandRange(band.lo, band.hi)}
+                    </option>
+                  )}
+                </For>
+                <option value="custom">Custom MHz…</option>
+              </select>
+            </div>
+            <Show when={freqBand() === 'custom'}>
+              <div class="flex items-center gap-1">
+                <input
+                  type="number"
+                  inputmode="decimal"
+                  min="0"
+                  step="any"
+                  placeholder="From MHz"
+                  aria-label="Minimum downlink frequency in MHz"
+                  class="h-7 min-w-0 flex-1 bg-sdr-base border border-border rounded-sm px-1.5 text-[9px] text-text-primary placeholder-text-dim focus:outline-none focus:border-[var(--sdr-accent)]"
+                  value={freqMinText()}
+                  onInput={(e) => setFreqMinText(e.currentTarget.value)}
+                />
+                <span class="shrink-0 text-[9px] text-text-dim">–</span>
+                <input
+                  type="number"
+                  inputmode="decimal"
+                  min="0"
+                  step="any"
+                  placeholder="To MHz"
+                  aria-label="Maximum downlink frequency in MHz"
+                  class="h-7 min-w-0 flex-1 bg-sdr-base border border-border rounded-sm px-1.5 text-[9px] text-text-primary placeholder-text-dim focus:outline-none focus:border-[var(--sdr-accent)]"
+                  value={freqMaxText()}
+                  onInput={(e) => setFreqMaxText(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
           </div>
           <div class="flex-1 min-h-0 overflow-y-auto">
             <Show when={!loading() && filtered().length === 0}>
@@ -519,6 +646,31 @@ const SatellitePage: Component = () => {
                       live={live()}
                       pass={selectedPass()}
                       track={selectedTrack()}
+                      name={row().sat.name}
+                    />
+                  </div>
+                </div>
+
+                <div class="sdr-panel p-3 min-h-[32rem] flex flex-col">
+                  <div class="flex items-center justify-between mb-2">
+                    <div>
+                      <div class="text-[10px] font-mono uppercase tracking-wider text-text-secondary">Ground map</div>
+                      <div class="text-[8px] text-text-dim">receiver centred · target sub-point · 90 min track · day / night</div>
+                    </div>
+                    <div class="flex items-center gap-2.5 text-[8px] text-text-dim">
+                      <span class="inline-flex items-center gap-1">
+                        <span class="w-2 h-2 rounded-full bg-[#38e8ff]"></span>RX
+                      </span>
+                      <span class="inline-flex items-center gap-1">
+                        <span class="w-2 h-2 rotate-45 bg-[#ff2bd6]"></span>TARGET
+                      </span>
+                    </div>
+                  </div>
+                  <div class="flex-1 min-h-[29rem] rounded-sm border border-border/40 overflow-hidden">
+                    <SatelliteMap
+                      station={station()}
+                      live={live()}
+                      track={groundTrackPoints()}
                       name={row().sat.name}
                     />
                   </div>

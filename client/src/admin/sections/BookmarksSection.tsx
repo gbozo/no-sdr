@@ -343,7 +343,7 @@ const RegionPanel: Component = () => {
         <div class="flex-1">
           <label class="text-[10px] font-mono uppercase tracking-wider text-text-dim">Band plan region</label>
           <p class="text-[9px] font-mono text-text-dim/60 mt-0.5">
-            Default band overlay served to clients by /api/bandplan.
+            Default band overlay served to clients by /api/bandplan.json.
           </p>
         </div>
         <select

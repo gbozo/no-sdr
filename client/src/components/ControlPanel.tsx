@@ -409,10 +409,14 @@ export const DongleProfileSelector: Component = () => {
   const [profileMap, setProfileMap] = createSignal<Record<string, DongleProfile[]>>({});
   const activeDongle = () => store.dongles().find((dongle) => dongle.id === store.activeDongleId());
 
-  // Fetch profiles for a dongle and merge into the map
-  const fetchProfiles = async (dongleId: string) => {
+  // Fetch profiles for a dongle and merge into the map. `force` bypasses the
+  // short HTTP cache when a profile change has just been pushed over WS.
+  const fetchProfiles = async (dongleId: string, force = false) => {
     try {
-      const res = await fetch(`/api/dongles/${dongleId}/profiles`);
+      const res = await fetch(
+        `/api/dongles/${dongleId}/profiles.json`,
+        force ? { cache: 'no-store' } : undefined,
+      );
       if (res.ok) {
         const data: DongleProfile[] = await res.json();
         setProfileMap(prev => ({ ...prev, [dongleId]: data }));
@@ -430,11 +434,20 @@ export const DongleProfileSelector: Component = () => {
     }
   });
 
+  // A pushed profile change must not wait for the 30 s cache to expire.
+  createEffect(() => {
+    const revision = store.profileRevision();
+    const dongleId = store.activeDongleId();
+    if (revision > 0 && dongleId) {
+      fetchProfiles(dongleId, true);
+    }
+  });
+
   // Load profiles for all dongles when dropdown opens (always refresh)
   createEffect(() => {
     if (open()) {
       for (const dongle of store.dongles()) {
-        fetchProfiles(dongle.id);
+        fetchProfiles(dongle.id, true);
       }
     }
   });
@@ -3558,7 +3571,10 @@ const AdminPanel: Component = () => {
 
   const loadProfiles = async (dongleId: string) => {
     try {
-      const res = await fetch(`${apiBase()}/api/dongles/${dongleId}/profiles`);
+      const res = await fetch(
+        `${apiBase()}/api/dongles/${dongleId}/profiles.json`,
+        { cache: 'no-store' },
+      );
       if (res.ok) {
         const data = await res.json();
         setProfiles(data);

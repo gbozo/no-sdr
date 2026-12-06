@@ -782,7 +782,7 @@ export class SdrEngine {
   private async fetchEdgeInfo(): Promise<void> {
     this.edgeInfoLoaded = false;
     try {
-      const res = await fetch('/api/edge', { credentials: 'same-origin' });
+      const res = await fetch('/api/edge.json', { credentials: 'same-origin' });
       if (!res.ok) {
         store.setEdgeInfo(null);
         store.setEdgeStatus('disabled');
@@ -1960,6 +1960,7 @@ export class SdrEngine {
           } : d)
         );
         if (meta.version) store.setConfigVersion(meta.version);
+        store.bumpProfileRevision();
         break;
       }
 
@@ -2057,6 +2058,7 @@ export class SdrEngine {
           })
         );
         if (meta.version) store.setConfigVersion(meta.version);
+        store.bumpProfileRevision();
         break;
       }
 
@@ -2071,6 +2073,7 @@ export class SdrEngine {
           })
         );
         if (meta.version) store.setConfigVersion(meta.version);
+        store.bumpProfileRevision();
         break;
       }
 
@@ -2082,6 +2085,7 @@ export class SdrEngine {
           })
         );
         if (meta.version) store.setConfigVersion(meta.version);
+        store.bumpProfileRevision();
         break;
       }
 
@@ -2093,6 +2097,7 @@ export class SdrEngine {
           })
         );
         if (meta.version) store.setConfigVersion(meta.version);
+        store.bumpProfileRevision();
         break;
       }
 
@@ -3177,7 +3182,7 @@ export class SdrEngine {
   /** Fetch admin-configured bookmarks from the public API and populate the store. */
   async fetchAdminBookmarks(): Promise<void> {
     try {
-      const res = await fetch('/api/bookmarks');
+      const res = await fetch('/api/bookmarks.json');
       if (!res.ok) return;
       const data = await res.json() as { id: string; name: string; frequency: number; mode: string; bandwidth?: number; description?: string; source?: 'config' | 'file' | 'decoder'; implemented?: boolean }[];
       store.setAdminBookmarks(Array.isArray(data) ? data : []);

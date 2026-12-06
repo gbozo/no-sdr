@@ -109,17 +109,50 @@ const SatelliteSkyPlot: Component<Props> = (props) => {
       }
       ctx.stroke();
 
-      // AOS / culmination / LOS dots.
-      const drawDot = (p: PassTrackPoint | undefined, color: string, r: number) => {
+      // AOS / LOS dots, annotated with the slant range at each horizon point.
+      const drawEndpoint = (
+        p: PassTrackPoint | undefined,
+        label: string,
+        color: string,
+        r: number,
+      ) => {
         if (!p || p.elevation < 0) return;
         const q = point(p.azimuth, p.elevation, cx, cy, radius);
         ctx.fillStyle = color;
         ctx.beginPath();
         ctx.arc(q.x, q.y, r, 0, Math.PI * 2);
         ctx.fill();
+
+        const clock = new Date(p.ms).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        });
+        const lines = [
+          `${label} ${clock} local`,
+          `${p.azimuth.toFixed(0)}°/${p.elevation.toFixed(0)}° · ${Math.round(p.rangeKm).toLocaleString()} km`,
+        ];
+        const vx = cx - q.x;
+        const vy = cy - q.y;
+        const len = Math.hypot(vx, vy) || 1;
+        const lx = q.x + (vx / len) * 9;
+        const ly = q.y + (vy / len) * 9;
+        ctx.font = '700 8px ui-monospace, monospace';
+        ctx.textAlign = vx >= 0 ? 'left' : 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = color;
+        lines.forEach((line, index) => {
+          ctx.fillText(line, lx, ly + (index - (lines.length - 1) / 2) * 10);
+        });
       };
-      drawDot(props.track[0], 'rgba(0,229,255,0.9)', 3);
-      drawDot(props.track[props.track.length - 1], 'rgba(255,120,220,0.9)', 3);
+      drawEndpoint(props.track[0], 'AOS', 'rgba(0,229,255,0.95)', 3);
+      drawEndpoint(
+        props.track[props.track.length - 1],
+        'LOS',
+        'rgba(255,120,220,0.95)',
+        3,
+      );
     }
 
     // Current satellite.

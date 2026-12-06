@@ -8,7 +8,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::response::Json;
+use axum::http::header;
+use axum::response::{IntoResponse, Json, Response};
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -226,8 +227,15 @@ fn parse_catalog(bytes: &[u8]) -> Result<DecoderCatalog, String> {
 
 pub async fn catalog_json(
     axum::extract::State(state): axum::extract::State<super::AppState>,
-) -> Json<Value> {
-    Json(state.decoder_catalog.public_json())
+) -> Response {
+    (
+        [(
+            header::CACHE_CONTROL,
+            "public, max-age=600, s-maxage=600",
+        )],
+        Json(state.decoder_catalog.public_json()),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

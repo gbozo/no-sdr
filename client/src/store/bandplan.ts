@@ -1,5 +1,5 @@
 /**
- * Band plan store — fetches from GET /api/bandplan and exposes reactive signals.
+ * Band plan store — fetches from GET /api/bandplan.json and exposes reactive signals.
  * Region defaults to '' (global). Consumers can call setRegion('r1'|'r2'|'r3').
  */
 import { createSignal } from 'solid-js';
@@ -51,7 +51,8 @@ export function setRegion(r: string): void {
 
 export async function fetchBandPlan(r: string = ''): Promise<void> {
   try {
-    const url = r ? `/api/bandplan?region=${encodeURIComponent(r)}` : '/api/bandplan';
+    const base = '/api/bandplan.json';
+    const url = r ? `${base}?region=${encodeURIComponent(r)}` : base;
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data: BandPlanResponse = await res.json();

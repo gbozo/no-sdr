@@ -12,7 +12,11 @@ import 'leaflet/dist/leaflet.css';
 interface ReceiverLocationMapProps {
   latitude: number;
   longitude: number;
+  /** Current stored elevation in metres, or null when unknown. */
+  elevationM: number | null;
   onChange: (latitude: number, longitude: number) => void;
+  /** Called with a resolved elevation, or null when the lookup fails. */
+  onElevationChange: (elevationM: number | null) => void;
 }
 
 interface NominatimResult {
@@ -67,6 +71,49 @@ const ReceiverLocationMap: Component<ReceiverLocationMapProps> = (props) => {
   const [results, setResults] = createSignal<NominatimResult[]>([]);
   const [searching, setSearching] = createSignal(false);
   const [error, setError] = createSignal('');
+  const [elevationLoading, setElevationLoading] = createSignal(false);
+  const [elevationFailed, setElevationFailed] = createSignal(false);
+  const [elevationName, setElevationName] = createSignal('');
+  let elevationRequest = 0;
+
+  /**
+   * Looks up the station elevation through the authenticated backend proxy.
+   * Only user placement actions call this; parent re-renders and marker
+   * creation feedback must not trigger another request.
+   */
+  const requestElevation = async (latitude: number, longitude: number): Promise<void> => {
+    const request = ++elevationRequest;
+    setElevationLoading(true);
+    setElevationFailed(false);
+    setElevationName('');
+    props.onElevationChange(null);
+    try {
+      const url = `/api/admin/location-elevation?lat=${encodeURIComponent(
+        String(latitude),
+      )}&lon=${encodeURIComponent(String(longitude))}`;
+      const response = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) throw new Error(`elevation lookup returned ${response.status}`);
+      const data = (await response.json()) as {
+        elevationM?: number;
+        displayName?: string | null;
+      };
+      if (request !== elevationRequest) return;
+      const value = Number(data?.elevationM);
+      if (Number.isFinite(value)) {
+        props.onElevationChange(Math.round(value));
+        if (typeof data.displayName === 'string') setElevationName(data.displayName);
+      } else {
+        setElevationFailed(true);
+      }
+    } catch {
+      if (request === elevationRequest) setElevationFailed(true);
+    } finally {
+      if (request === elevationRequest) setElevationLoading(false);
+    }
+  };
 
   const position = (): [number, number] | null => {
     const lat = Number(props.latitude);
@@ -82,7 +129,10 @@ const ReceiverLocationMap: Component<ReceiverLocationMapProps> = (props) => {
       marker.on('dragend', () => {
         const point = marker?.getLatLng();
         if (!point) return;
-        props.onChange(roundCoord(point.lat), roundCoord(point.lng));
+        const latitude = roundCoord(point.lat);
+        const longitude = roundCoord(point.lng);
+        props.onChange(latitude, longitude);
+        void requestElevation(latitude, longitude);
       });
     } else {
       marker.setLatLng(next);
@@ -101,7 +151,12 @@ const ReceiverLocationMap: Component<ReceiverLocationMapProps> = (props) => {
     setQuery('');
     setResults([]);
     setError('');
+    setElevationLoading(false);
+    setElevationFailed(false);
+    setElevationName('');
+    elevationRequest++;
     props.onChange(0, 0);
+    props.onElevationChange(null);
     map?.setView(DEFAULT_CENTER, 2);
   };
 
@@ -145,6 +200,7 @@ const ReceiverLocationMap: Component<ReceiverLocationMapProps> = (props) => {
     setError('');
     props.onChange(roundCoord(latitude), roundCoord(longitude));
     placeMarker(latitude, longitude, true);
+    void requestElevation(roundCoord(latitude), roundCoord(longitude));
     fitted = true;
   };
 
@@ -168,6 +224,7 @@ const ReceiverLocationMap: Component<ReceiverLocationMapProps> = (props) => {
       const longitude = roundCoord(event.latlng.lng);
       props.onChange(latitude, longitude);
       placeMarker(latitude, longitude, false);
+      void requestElevation(latitude, longitude);
       fitted = true;
     });
 
@@ -266,11 +323,33 @@ const ReceiverLocationMap: Component<ReceiverLocationMapProps> = (props) => {
           {position()
             ? `PINNED ${props.latitude.toFixed(6)}, ${props.longitude.toFixed(6)}`
             : 'NO RECEIVER PIN SET'}
+          <Show when={position()}>
+            <Show
+              when={!elevationLoading()}
+              fallback={<span class="text-text-muted"> · ELEV …</span>}
+            >
+              <Show
+                when={props.elevationM != null}
+                fallback={
+                  <Show when={elevationFailed()}>
+                    <span class="text-amber/80"> · ELEV unavailable</span>
+                  </Show>
+                }
+              >
+                <span class="text-cyan"> · ELEV {Math.round(Number(props.elevationM))} m</span>
+              </Show>
+            </Show>
+          </Show>
         </span>
         <span class="text-text-muted">
           Click the map or drag the pin to set the receiver position.
         </span>
       </div>
+      <Show when={elevationName()}>
+        <p class="text-[9px] font-mono text-text-muted truncate" title={elevationName()}>
+          {elevationName()}
+        </p>
+      </Show>
     </div>
   );
 };

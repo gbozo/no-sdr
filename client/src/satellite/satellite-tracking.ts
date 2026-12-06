@@ -22,6 +22,7 @@ import type {
   SatelliteTle,
   SatelliteTransmitter,
 } from '~/shared';
+import { serverNowMs } from '../lib/server-clock.js';
 
 const C_KM_S = 299792.458;
 const EARTH_KM = 6371;
@@ -30,6 +31,27 @@ const MAX_PASS_HOURS = 24;
 const MAX_PASSES = 12;
 const FINE_STEP_MS = 10_000;
 const MAX_PASS_SPAN_MS = 30 * 60_000;
+
+/** Downlink bands shared by the pass list and the satellite search filter. */
+export interface SatelliteBand {
+  id: string;
+  label: string;
+  lo: number;
+  hi: number;
+}
+
+export const SATELLITE_BANDS: SatelliteBand[] = [
+  { id: '10m', label: '10m', lo: 28_000_000, hi: 29_700_000 },
+  { id: '6m', label: '6m', lo: 50_000_000, hi: 54_000_000 },
+  { id: 'weather', label: 'Weather', lo: 137_000_000, hi: 138_000_000 },
+  { id: '2m', label: '2m', lo: 144_000_000, hi: 148_000_000 },
+  { id: '70cm', label: '70cm', lo: 430_000_000, hi: 440_000_000 },
+  { id: '23cm', label: '23cm', lo: 1_240_000_000, hi: 1_300_000_000 },
+  { id: '13cm', label: '13cm', lo: 2_300_000_000, hi: 2_450_000_000 },
+  { id: '5cm', label: '5cm', lo: 5_725_000_000, hi: 5_850_000_000 },
+  { id: '3cm', label: '3cm', lo: 10_400_000_000, hi: 10_500_000_000 },
+  { id: 'ku', label: 'Ku', lo: 10_700_000_000, hi: 12_750_000_000 },
+];
 
 interface LookAt {
   azimuth: number;
@@ -41,6 +63,8 @@ export interface PassTrackPoint {
   ms: number;
   azimuth: number;
   elevation: number;
+  /** Slant range to the satellite at this sample, km. */
+  rangeKm: number;
 }
 
 /** A cheap next-horizon summary for side-panel lists. */
@@ -119,7 +143,7 @@ function refineHorizon(
 export function nextHorizonPass(
   satrec: SatRec,
   station: SatelliteStation,
-  startMs = Date.now(),
+  startMs = serverNowMs(),
   windowMs = 3 * 60 * 60_000,
   stepMs = 120_000,
 ): SatelliteHorizonPass | null {
@@ -246,7 +270,7 @@ export function trackSatellite(
 export function predictPasses(
   satrec: SatRec,
   station: SatelliteStation,
-  startMs = Date.now(),
+  startMs = serverNowMs(),
   hours = MAX_PASS_HOURS,
 ): SatellitePass[] {
   const endMs = startMs + hours * 3600_000;
@@ -347,7 +371,41 @@ export function passTrack(
       ms,
       azimuth: look.azimuth * (180 / Math.PI),
       elevation: look.elevation * (180 / Math.PI),
+      rangeKm: look.range,
     });
+  }
+  return out;
+}
+
+/** Sub-satellite point for the ground map. */
+export interface GroundTrackPoint {
+  ms: number;
+  lat: number;
+  lon: number;
+}
+
+/** Sub-satellite ground track between two instants. */
+export function groundTrack(
+  satrec: SatRec,
+  startMs: number,
+  endMs: number,
+  stepMs = 30_000,
+): GroundTrackPoint[] {
+  const out: GroundTrackPoint[] = [];
+  if (!(endMs > startMs) || !(stepMs > 0)) return out;
+  for (let ms = startMs; ms <= endMs; ms += stepMs) {
+    try {
+      const pv = propagate(satrec, new Date(ms));
+      if (!pv) continue;
+      const geodetic = eciToGeodetic(pv.position, gstime(new Date(ms)));
+      out.push({
+        ms,
+        lat: degreesLat(geodetic.latitude),
+        lon: degreesLong(geodetic.longitude),
+      });
+    } catch {
+      // Skip bad samples; the map simply draws a shorter track.
+    }
   }
   return out;
 }

@@ -2,12 +2,13 @@
 // node-sdr — Decode & activity analytics
 // ============================================================
 
-import { Component, For, Show, createSignal, onCleanup, onMount } from 'solid-js';
+import { Component, For, Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { gridCenter } from '~/shared';
 import DecodeGlobe from './DecodeGlobe.js';
+import { setPageTitle } from '../lib/page-title.js';
 
 interface DecoderRow { mode: string; decoderId: string; count: number; latestMs: number }
 interface ModeRow { mode: string; count: number; latestMs?: number }
@@ -126,6 +127,10 @@ const AnalyticsPage: Component = () => {
   const [data, setData] = createSignal<AnalyticsData | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal('');
+
+  createEffect(() =>
+    setPageTitle('Decode Analytics', data()?.station?.callsign),
+  );
 
   let mapEl: HTMLDivElement | undefined;
   let map: L.Map | undefined;

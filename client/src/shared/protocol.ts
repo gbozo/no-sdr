@@ -186,6 +186,8 @@ export interface PushServerConfig {
   /** Receiver map position for future overlays (0,0 = unset). */
   receiverLatitude?: number;
   receiverLongitude?: number;
+  /** Receiver altitude in metres. */
+  receiverAltitudeM?: number;
   demoMode: boolean;
   identifyEnabled: boolean;
   usersRibbon: 'off' | 'users' | 'ip';

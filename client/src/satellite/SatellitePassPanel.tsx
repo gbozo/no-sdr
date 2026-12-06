@@ -29,39 +29,27 @@ import {
   makeSatrec,
   nextHorizonPass,
   satelliteDemodMode,
+  SATELLITE_BANDS,
   trackSatellite,
   transmitterBandwidth,
   transmitterLabel,
   type SatelliteHorizonPass,
 } from './satellite-tracking.js';
 import type { SatRec } from 'satellite.js';
+import {
+  serverNowMs,
+  startServerClockSync,
+  syncServerClock,
+} from '../lib/server-clock.js';
 
 const REFRESH_MS = 10 * 60 * 1000;
 const PASS_WINDOW_MS = 3 * 60 * 60 * 1000;
 const PASS_STEP_MS = 120_000;
 const MAX_ROWS = 12;
 
-const SAT_BANDS: Array<[name: string, lo: number, hi: number]> = [
-  ['10m', 28_000_000, 29_700_000],
-  ['6m', 50_000_000, 54_000_000],
-  ['Weather', 137_000_000, 138_000_000],
-  ['2m', 144_000_000, 148_000_000],
-  ['70cm', 430_000_000, 440_000_000],
-  ['23cm', 1_240_000_000, 1_300_000_000],
-  ['13cm', 2_300_000_000, 2_450_000_000],
-  ['5cm', 5_725_000_000, 5_850_000_000],
-  ['3cm', 10_400_000_000, 10_500_000_000],
-  ['Ku', 10_700_000_000, 12_750_000_000],
-];
-
-const AMATEUR_RANGES: Array<[number, number]> = [
-  [1.8e6, 30e6],
-  [50e6, 54e6],
-  [144e6, 148e6],
-  [430e6, 440e6],
-  [1240e6, 1300e6],
-  [2300e6, 2450e6],
-];
+const SAT_BANDS: Array<[name: string, lo: number, hi: number]> = SATELLITE_BANDS.map(
+  (band) => [band.label, band.lo, band.hi],
+);
 
 interface BaseRow {
   sat: SatelliteInfo;
@@ -74,7 +62,6 @@ interface BaseRow {
 interface DisplayRow extends BaseRow {
   tx: SatelliteTransmitter;
   band: string;
-  inBand: boolean;
 }
 
 interface CatalogueCache {
@@ -86,16 +73,16 @@ let catalogueCache: CatalogueCache | null = null;
 let catalogueInflight: Promise<SatelliteCatalogue> | null = null;
 
 async function loadCatalogue(force: boolean): Promise<SatelliteCatalogue> {
-  if (!force && catalogueCache && Date.now() - catalogueCache.fetchedAt < REFRESH_MS) {
+  if (!force && catalogueCache && serverNowMs() - catalogueCache.fetchedAt < REFRESH_MS) {
     return catalogueCache.data;
   }
   if (catalogueInflight) return catalogueInflight;
-  catalogueInflight = fetch('/api/satellites')
+  catalogueInflight = fetch('/api/satellites.json')
     .then(async (r) => {
       if (r.status === 204) throw new Error('Satellite catalogue is still warming.');
       if (!r.ok) throw new Error(`Satellite catalogue returned HTTP ${r.status}.`);
       const data = (await r.json()) as SatelliteCatalogue;
-      catalogueCache = { data, fetchedAt: Date.now() };
+      catalogueCache = { data, fetchedAt: serverNowMs() };
       return data;
     })
     .finally(() => { catalogueInflight = null; });
@@ -138,14 +125,18 @@ function usableTx(tx: SatelliteTransmitter): boolean {
   return hz >= 100_000;
 }
 
-function preferredTx(list: SatelliteTransmitter[]): SatelliteTransmitter | null {
-  const usable = list.filter(usableTx);
-  const amateur = usable.find((tx) => {
-    const hz = Number(tx.downlinkLow) || 0;
-    return /fm|usb|lsb|cw/i.test(tx.mode ?? '')
-      && AMATEUR_RANGES.some(([lo, hi]) => hz >= lo && hz <= hi);
-  });
-  return amateur ?? usable[0] ?? list[0] ?? null;
+/** Prefer a voice/CW entry within the current band, then any usable one. */
+function preferredBandTx(
+  list: SatelliteTransmitter[],
+  band: string,
+): SatelliteTransmitter | null {
+  const usable = list.filter(
+    (tx) =>
+      usableTx(tx) &&
+      bandOf(Number(tx.downlinkLow) || 0) === band,
+  );
+  const voice = usable.find((tx) => /fm|usb|lsb|cw/i.test(tx.mode ?? ''));
+  return voice ?? usable[0] ?? null;
 }
 
 function selectionFor(
@@ -168,7 +159,7 @@ function selectionFor(
     stationLat: station.lat,
     stationLon: station.lon,
     stationAltKm: station.altKm ?? 0,
-    updatedAtMs: Date.now(),
+    updatedAtMs: serverNowMs(),
   };
 }
 
@@ -208,7 +199,7 @@ const SatellitePassPanel: Component = () => {
   const [catalogue, setCatalogue] = createSignal<SatelliteCatalogue | null>(catalogueCache?.data ?? null);
   const [rows, setRows] = createSignal<BaseRow[]>([]);
   const [passTick, setPassTick] = createSignal(0);
-  const [now, setNow] = createSignal(Date.now());
+  const [now, setNow] = createSignal(serverNowMs());
   const [loading, setLoading] = createSignal(false);
   const [computing, setComputing] = createSignal(false);
   const [error, setError] = createSignal('');
@@ -224,12 +215,11 @@ const SatellitePassPanel: Component = () => {
     const band = currentBand();
     const mapped = rows()
       .map((row) => {
-        const inBand = row.txs.some((tx) => usableTx(tx) && bandOf(Number(tx.downlinkLow) || 0) === band);
-        const tx = (inBand
-          ? row.txs.find((candidate) => usableTx(candidate) && bandOf(Number(candidate.downlinkLow) || 0) === band)
-          : preferredTx(row.txs));
+        // Strictly band-limited: only passes whose schedule includes a usable
+        // downlink in the currently tuned band are shown.
+        const tx = preferredBandTx(row.txs, band);
         if (!tx) return null;
-        return { ...row, tx, band: bandOf(Number(tx.downlinkLow) || 0), inBand };
+        return { ...row, tx, band };
       })
       .filter((row): row is DisplayRow => row !== null);
     const visible = mapped.filter((row) => row.pass.visibleNow);
@@ -249,6 +239,8 @@ const SatellitePassPanel: Component = () => {
     setLoading(true);
     setError('');
     try {
+      await syncServerClock();
+      setNow(serverNowMs());
       const data = await loadCatalogue(force);
       if (!disposed) setCatalogue(data);
     } catch (e) {
@@ -272,7 +264,7 @@ const SatellitePassPanel: Component = () => {
     setComputing(true);
     timer = setTimeout(() => {
       if (disposed) return;
-      const next = computeRows(data, Date.now());
+      const next = computeRows(data, serverNowMs());
       if (!disposed) {
         setRows(next);
         setComputing(false);
@@ -286,7 +278,7 @@ const SatellitePassPanel: Component = () => {
   const track = (row: DisplayRow) => {
     const station = catalogue()?.station;
     if (!station) return;
-    const targetMs = row.pass.visibleNow ? Date.now() : row.pass.aosMs;
+    const targetMs = row.pass.visibleNow ? serverNowMs() : row.pass.aosMs;
     const live = trackSatellite(
       row.rec,
       station,
@@ -316,10 +308,12 @@ const SatellitePassPanel: Component = () => {
   };
 
   onMount(() => {
+    startServerClockSync();
+    void syncServerClock();
     refreshTimer = setInterval(() => {
       if (open()) void load(true);
     }, REFRESH_MS);
-    tickTimer = setInterval(() => setNow(Date.now()), 1000);
+    tickTimer = setInterval(() => setNow(serverNowMs()), 1000);
     const passTimer = setInterval(() => setPassTick((v) => v + 1), 60_000);
     onCleanup(() => {
       disposed = true;
@@ -352,7 +346,7 @@ const SatellitePassPanel: Component = () => {
         <span>Satellite Passes</span>
         <Show when={!open()}>
           <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
-            {displayRows().length ? `${displayRows().length} · ${currentBand()}` : 'next 3h'}
+            {displayRows().length} · {currentBand()}
           </span>
         </Show>
         <span class={`ml-auto text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
@@ -387,9 +381,7 @@ const SatellitePassPanel: Component = () => {
                   class={`w-full text-left rounded-sm border px-2 py-1.5 transition-colors ${
                     tracked()
                       ? 'border-cyan/60 bg-cyan/10'
-                      : row.inBand
-                        ? 'border-cyan/35 bg-cyan/5'
-                        : 'border-border/50 bg-sdr-base/40 hover:border-border-light'
+                      : 'border-cyan/35 bg-cyan/5 hover:border-cyan/60'
                   }`}
                   onClick={() => track(row)}
                   title={[
@@ -414,9 +406,7 @@ const SatellitePassPanel: Component = () => {
                     </span>
                   </div>
                   <div class="mt-1 flex items-center gap-1.5 text-[8px] font-mono">
-                    <span class={`shrink-0 rounded-[1px] px-1 py-[1px] ${
-                      row.inBand ? 'bg-cyan/20 text-cyan' : 'bg-sdr-elevated text-text-muted'
-                    }`}>{row.band}</span>
+                    <span class="shrink-0 rounded-[1px] px-1 py-[1px] bg-cyan/20 text-cyan">{row.band}</span>
                     <span class="text-text-secondary">{fmtFreq(Number(row.tx.downlinkLow) || 0)}</span>
                     <span class="ml-auto shrink-0 uppercase text-text-dim">{row.tx.mode || '—'}</span>
                   </div>
@@ -430,7 +420,7 @@ const SatellitePassPanel: Component = () => {
 
           <Show when={!loading() && !error() && !computing() && displayRows().length === 0}>
             <div class="text-[9px] font-mono text-text-dim">
-              No catalogue passes in the next 3 hours.
+              No {currentBand()} satellite passes in the next 3 hours.
             </div>
           </Show>
 
@@ -456,7 +446,7 @@ const SatellitePassPanel: Component = () => {
             <div class="text-[8px] font-mono text-text-muted">{action()}</div>
           </Show>
           <div class="text-[8px] font-mono text-text-dim">
-            Highlighted passes are in the current {currentBand()} band. Click a pass to set Doppler-corrected tuning and demod.
+            Showing only passes with a usable downlink in the current {currentBand()} band. Click a pass to set Doppler-corrected tuning and demod.
           </div>
         </div>
       </Show>

@@ -21,6 +21,7 @@ import { bands as bandPlan, type BandEntry } from '../store/bandplan.js';
 import { isDecoderMode, normalizeBookmarkMode, DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
 import type { DemodMode, SatelliteLiveState, SatelliteSelection, UserLocation } from '~/shared';
 import { makeSatrec, satelliteDemodMode, trackSatellite } from '../satellite/satellite-tracking.js';
+import { serverNowMs } from '../lib/server-clock.js';
 import {
   bandColors,
   bandLabelPositions,
@@ -304,7 +305,7 @@ const MarkerBar: Component = () => {
         lon: selection.stationLon,
         altKm: selection.stationAltKm,
       },
-      new Date(),
+      new Date(serverNowMs()),
       selection.downlinkHz,
       selection.uplinkHz,
     );

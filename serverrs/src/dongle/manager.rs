@@ -181,6 +181,9 @@ pub struct ServerConfigInfo {
     /// Receiver position for future map overlays (0,0 = unset).
     pub receiver_latitude: f64,
     pub receiver_longitude: f64,
+    /// Receiver altitude in metres.
+    #[serde(default)]
+    pub receiver_altitude_m: f64,
     pub demo_mode: bool,
     pub identify_enabled: bool,
     pub users_ribbon: String,
@@ -4040,6 +4043,7 @@ impl Manager {
             location: cfg.server.location.clone(),
             receiver_latitude: cfg.server.receiver_latitude,
             receiver_longitude: cfg.server.receiver_longitude,
+            receiver_altitude_m: cfg.server.receiver_altitude_m,
             demo_mode: cfg.server.demo_mode,
             identify_enabled: cfg.server.identify_enabled,
             users_ribbon: cfg.server.users_ribbon.clone(),

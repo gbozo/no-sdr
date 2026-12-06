@@ -11,6 +11,7 @@ import 'leaflet/dist/leaflet.css';
 import { inflateSync } from 'fflate';
 import { gridCenter, extractGridFromText } from '~/shared';
 import type { DecoderEntity, DecoderHistoryMessage } from '../engine/decoder-history.js';
+import { setPageTitle } from '../lib/page-title.js';
 
 interface MapStation {
   callsign: string;
@@ -1087,6 +1088,8 @@ const MapPage: Component = () => {
   const [styleId, setStyleId] = createSignal<StyleId>(readStyle());
   const [airportRows, setAirportRows] = createSignal<MapAirport[]>([]);
   const [navaidRows, setNavaidRows] = createSignal<MapNavaid[]>([]);
+
+  createEffect(() => setPageTitle('Map', station()?.callsign));
 
   let socket: WebSocket | null = null;
   let reconnectTimer: number | null = null;

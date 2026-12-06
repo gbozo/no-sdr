@@ -930,6 +930,7 @@ pub async fn get_server_config(State(state): State<AppState>) -> Response {
             "location": cfg.server.location,
             "receiverLatitude": cfg.server.receiver_latitude,
             "receiverLongitude": cfg.server.receiver_longitude,
+            "receiverAltitudeM": cfg.server.receiver_altitude_m,
             "adminPassword": cfg.server.admin_password,
             "demoMode": cfg.server.demo_mode,
             "identifyEnabled": cfg.server.identify_enabled,
@@ -1022,6 +1023,9 @@ pub async fn update_server_config(State(state): State<AppState>, body: Bytes) ->
         }
         if let Some(v) = map.get("receiverLongitude").and_then(|v| v.as_f64()) {
             s.receiver_longitude = v.clamp(-180.0, 180.0);
+        }
+        if let Some(v) = map.get("receiverAltitudeM").and_then(|v| v.as_f64()) {
+            s.receiver_altitude_m = v.clamp(-500.0, 9000.0);
         }
         set_string!("host", host);
         set_string!("adminPassword", admin_password);
@@ -1678,10 +1682,205 @@ pub fn needs_runtime_apply(old: &DongleConfig, new: &DongleConfig) -> bool {
         || old.source.settings != new.source.settings
 }
 
+/// Resolved elevation for a receiver map position.
+#[derive(Clone)]
+struct ElevationLookup {
+    elevation_m: f64,
+    source: &'static str,
+    display_name: Option<String>,
+}
+
+struct CachedElevation {
+    lookup: ElevationLookup,
+    fetched: Instant,
+}
+
+const ELEVATION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn elevation_cache() -> &'static Mutex<HashMap<String, CachedElevation>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, CachedElevation>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Parses an OSM `ele` tag such as `"139"`, `"139 m"` or `"139;150"`.
+fn parse_osm_elevation(raw: &str) -> Option<f64> {
+    let first = raw.split(';').next()?.trim();
+    let token = first.split_whitespace().next()?;
+    token
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && (-500.0..=9000.0).contains(value))
+}
+
+fn elevation_response(lookup: &ElevationLookup) -> Response {
+    json_response(
+        StatusCode::OK,
+        json!({
+            "elevationM": lookup.elevation_m,
+            "source": lookup.source,
+            "displayName": lookup.display_name,
+        }),
+        None,
+    )
+}
+
+/// Reverse-geocodes a point through Nominatim and, when the OSM tag is absent,
+/// falls back to the Open-Meteo elevation DEM. Admin-only and cached because
+/// both upstreams enforce usage policies.
+pub async fn location_elevation(Query(params): Query<HashMap<String, String>>) -> Response {
+    let lat = match params.get("lat").and_then(|v| v.parse::<f64>().ok()) {
+        Some(v) => v,
+        None => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "lat must be a number"}),
+                None,
+            )
+        }
+    };
+    let lon = match params.get("lon").and_then(|v| v.parse::<f64>().ok()) {
+        Some(v) => v,
+        None => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "lon must be a number"}),
+                None,
+            )
+        }
+    };
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "coordinates out of range"}),
+            None,
+        );
+    }
+
+    // ~11 m buckets keep neighbouring clicks on the same cache entry.
+    let key = format!("{lat:.4},{lon:.4}");
+    if let Some(cached) = elevation_cache().lock().get(&key) {
+        if cached.fetched.elapsed() < ELEVATION_CACHE_TTL {
+            return elevation_response(&cached.lookup);
+        }
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent(concat!(
+            "no-sdr-receiver-location/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/gbozo/no-sdr)"
+        ))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": err.to_string()}),
+                None,
+            )
+        }
+    };
+
+    let mut display_name: Option<String> = None;
+    let mut osm_elevation: Option<f64> = None;
+
+    let nominatim_url = format!(
+        "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat}&lon={lon}&zoom=18&addressdetails=1&extratags=1"
+    );
+    match client.get(&nominatim_url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(value) = resp.json::<Value>().await {
+                display_name = value
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.to_string());
+                osm_elevation = value
+                    .get("extratags")
+                    .and_then(|v| v.get("ele"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(parse_osm_elevation)
+                            .or_else(|| v.as_f64())
+                    })
+                    .filter(|value| value.is_finite() && (-500.0..=9000.0).contains(value));
+            }
+        }
+        Ok(_) | Err(_) => {
+            // Nominatim is best-effort: the DEM fallback still resolves height.
+        }
+    }
+
+    let lookup = if let Some(elevation_m) = osm_elevation {
+        ElevationLookup {
+            elevation_m,
+            source: "openstreetmap",
+            display_name,
+        }
+    } else {
+        let meteo_url =
+            format!("https://api.open-meteo.com/v1/elevation?latitude={lat}&longitude={lon}");
+        let elevation_m = match client.get(&meteo_url).send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("elevation")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|v| v.as_f64())
+                })
+                .filter(|value| value.is_finite() && (-500.0..=9000.0).contains(value)),
+            Ok(_) | Err(_) => None,
+        };
+        match elevation_m {
+            Some(elevation_m) => ElevationLookup {
+                elevation_m,
+                source: "open-meteo",
+                display_name,
+            },
+            None => {
+                return json_response(
+                    StatusCode::BAD_GATEWAY,
+                    json!({"error": "elevation lookup failed"}),
+                    None,
+                )
+            }
+        }
+    };
+
+    elevation_cache().lock().insert(
+        key,
+        CachedElevation {
+            lookup: lookup.clone(),
+            fetched: Instant::now(),
+        },
+    );
+    elevation_response(&lookup)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_osm_elevation_tags() {
+        assert_eq!(parse_osm_elevation("139"), Some(139.0));
+        assert_eq!(parse_osm_elevation("139 m"), Some(139.0));
+        assert_eq!(parse_osm_elevation("139;150"), Some(139.0));
+        assert_eq!(parse_osm_elevation("-12.5"), Some(-12.5));
+        assert_eq!(parse_osm_elevation("unknown"), None);
+        assert_eq!(parse_osm_elevation("10000"), None);
+    }
 
     #[test]
     fn open_time_source_settings_trigger_reinit() {

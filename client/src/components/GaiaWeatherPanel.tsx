@@ -2,7 +2,7 @@
 // node-sdr — Gaia Weather panel
 // ============================================================
 // NOAA SWPC space weather, fetched by the server every five minutes and
-// cached at /api/gaiaweather. This panel only polls while it is open.
+// cached at /api/gaiaweather.json. This panel only polls while it is open.
 // Layout and grade colours follow ka9q_ubersdr's SpaceWeatherPanel.
 
 import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
@@ -177,7 +177,7 @@ const GaiaWeatherPanel: Component = () => {
       controller?.abort();
       controller = new AbortController();
       try {
-        const response = await fetch('/api/gaiaweather', {
+        const response = await fetch('/api/gaiaweather.json', {
           signal: controller.signal,
         });
         if (response.status === 204) {

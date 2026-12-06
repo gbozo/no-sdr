@@ -378,6 +378,10 @@ pub struct ServerConfig {
     /// Receiver longitude for map-based features (0,0 = unset).
     #[serde(default)]
     pub receiver_longitude: f64,
+    /// Receiver altitude in metres. Used as the observer height for satellite
+    /// look angles (0.0 = sea level/unset).
+    #[serde(default)]
+    pub receiver_altitude_m: f64,
     #[serde(default)]
     pub demo_mode: bool,
     /// Allow clients to run the client-side signal identifier. Disabled hides
@@ -474,6 +478,7 @@ impl Default for ServerConfig {
             location: String::new(),
             receiver_latitude: 0.0,
             receiver_longitude: 0.0,
+            receiver_altitude_m: 0.0,
             demo_mode: false,
             identify_enabled: true,
             users_ribbon: default_users_ribbon(),
@@ -899,6 +904,14 @@ pub fn validate(cfg: &Config) -> Result<()> {
         bail!(
             "config: server.receiverLongitude must be finite and between -180 and 180, got {}",
             cfg.server.receiver_longitude
+        );
+    }
+    if !cfg.server.receiver_altitude_m.is_finite()
+        || !(-500.0..=9000.0).contains(&cfg.server.receiver_altitude_m)
+    {
+        bail!(
+            "config: server.receiverAltitudeM must be finite and between -500 and 9000, got {}",
+            cfg.server.receiver_altitude_m
         );
     }
     if cfg.database.retention_days < 0 {
@@ -1344,19 +1357,37 @@ mod tests {
     #[test]
     fn receiver_location_round_trip_and_validation() {
         let cfg = parse(
-            "server:\n  receiverLatitude: 37.975565\n  receiverLongitude: 23.734832\ndongles:\n  - id: d1\n    sampleRate: 2400000\n    profiles:\n      - id: p1\n        sampleRate: 2400000\n        defaultMode: usb\n",
+            "server:\n  receiverLatitude: 37.975565\n  receiverLongitude: 23.734832\n  receiverAltitudeM: 139.0\ndongles:\n  - id: d1\n    sampleRate: 2400000\n    profiles:\n      - id: p1\n        sampleRate: 2400000\n        defaultMode: usb\n",
         );
         assert_eq!(cfg.server.receiver_latitude, 37.975565);
         assert_eq!(cfg.server.receiver_longitude, 23.734832);
+        assert_eq!(cfg.server.receiver_altitude_m, 139.0);
         // The display-only location text is a separate field.
         assert_eq!(cfg.server.location, "");
 
         let yaml = to_yaml_string(&cfg).unwrap();
         assert!(yaml.contains("receiverLatitude: 37.975565"), "{yaml}");
         assert!(yaml.contains("receiverLongitude: 23.734832"), "{yaml}");
+        assert!(yaml.contains("receiverAltitudeM: 139.0"), "{yaml}");
+
+        // Missing altitude falls back to sea level.
+        let no_alt = parse(
+            "server:\n  receiverLatitude: 37.975565\n  receiverLongitude: 23.734832\ndongles:\n  - id: d1\n    sampleRate: 2400000\n    profiles:\n      - id: p1\n        sampleRate: 2400000\n        defaultMode: usb\n",
+        );
+        assert_eq!(no_alt.server.receiver_altitude_m, 0.0);
 
         let value: serde_yaml::Value = serde_yaml::from_str(
             "server:\n  receiverLatitude: 100\ndongles:\n  - id: d1\n    profiles:\n      - id: p1\n        sampleRate: 2400000\n        defaultMode: usb\n",
+        )
+        .unwrap();
+        let mut bad: Config = serde_yaml::from_value(yaml_keys_to_json(value)).unwrap();
+        apply_defaults(&mut bad);
+        apply_profile_defaults(&mut bad);
+        assert!(validate(&bad).is_err());
+
+        // Altitude outside the supported range is rejected too.
+        let value: serde_yaml::Value = serde_yaml::from_str(
+            "server:\n  receiverAltitudeM: 10000\ndongles:\n  - id: d1\n    profiles:\n      - id: p1\n        sampleRate: 2400000\n        defaultMode: usb\n",
         )
         .unwrap();
         let mut bad: Config = serde_yaml::from_value(yaml_keys_to_json(value)).unwrap();

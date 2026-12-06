@@ -15,6 +15,10 @@ import {
   trackSatellite,
 } from './satellite-tracking.js';
 import type { SatelliteSelection } from '~/shared';
+import {
+  serverNowMs,
+  startServerClockSync,
+} from '../lib/server-clock.js';
 
 function selectionKey(selection: SatelliteSelection | null): string {
   return selection ? `${selection.norad}:${selection.transmitterUuid}` : '';
@@ -63,7 +67,7 @@ const SatelliteFollowController: Component = () => {
     const live = trackSatellite(
       rec,
       station,
-      new Date(),
+      new Date(serverNowMs()),
       selection.downlinkHz,
       selection.uplinkHz,
     );
@@ -92,6 +96,7 @@ const SatelliteFollowController: Component = () => {
   };
 
   onMount(() => {
+    startServerClockSync();
     const timer = setInterval(tick, 500);
     onCleanup(() => clearInterval(timer));
     tick();

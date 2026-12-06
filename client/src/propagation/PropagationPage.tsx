@@ -2,9 +2,10 @@
 // node-sdr — planetary weather and HF propagation
 // ============================================================
 
-import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 import PropagationGlobe from './PropagationGlobe.js';
+import { setPageTitle } from '../lib/page-title.js';
 import {
   BANDS,
   RINGS,
@@ -113,6 +114,8 @@ const PropagationPage: Component = () => {
   const [data, setData] = createSignal<PreparedData | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal('');
+
+  createEffect(() => setPageTitle('Propagation', data()?.station.callsign));
   const [selectedBand, setSelectedBand] = createSignal(5);
   const [showNight, setShowNight] = createSignal(true);
   const [showMuf, setShowMuf] = createSignal(true);
@@ -128,8 +131,8 @@ const PropagationPage: Component = () => {
     setError('');
     try {
       const [propRes, gaiaRes] = await Promise.all([
-        fetch('/api/propagation', { cache: 'no-store' }),
-        fetch('/api/gaiaweather', { cache: 'no-store' }),
+        fetch('/api/propagation.json'),
+        fetch('/api/gaiaweather.json'),
       ]);
       if (!propRes.ok) {
         throw new Error(propRes.status === 204

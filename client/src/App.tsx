@@ -20,6 +20,7 @@ import PanelDragManager from './components/PanelDragManager.js';
 import SidebarShell from './components/SidebarShell.js';
 import ConnectionOverlay from './components/ConnectionOverlay.js';
 import SatelliteFollowController from './satellite/SatelliteFollowController.js';
+import { startServerClockSync } from './lib/server-clock.js';
 
 const App: Component = () => {
   const navigate = useNavigate();
@@ -87,6 +88,7 @@ const App: Component = () => {
   (globalThis as any).__sdrEngine = engine;
 
   onMount(() => {
+    startServerClockSync();
     // Foreground decoder results are pushed as MSG_DECODER and fed to the
     // reactive message store for the decoder panel.
     engine.onDecoderData = (type, data) => {

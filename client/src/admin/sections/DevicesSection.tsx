@@ -1407,7 +1407,7 @@ const ProfileEditor: Component<{
       try {
         const region = adminStore.serverConfig().bandplanRegion;
         const query = region ? `?region=${encodeURIComponent(region)}` : '';
-        const res = await fetch(`/api/bandplan${query}`);
+        const res = await fetch(`/api/bandplan.json${query}`);
         if (!res.ok) return;
         const data = await res.json();
         setBands(Array.isArray(data.bands) ? data.bands : []);

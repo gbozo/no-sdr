@@ -22,6 +22,11 @@ import {
   trackSatellite,
   type SatelliteHorizonPass,
 } from './satellite-tracking.js';
+import {
+  serverNowMs,
+  startServerClockSync,
+  syncServerClock,
+} from '../lib/server-clock.js';
 
 function fmtFreq(hz: number): string {
   if (!Number.isFinite(hz) || hz <= 0) return '—';
@@ -49,7 +54,7 @@ function modeName(mode: string): string {
 const SatelliteTrackPanel: Component = () => {
   const [open, setOpen] = usePanelState('satelliteTrack');
   const navigate = useNavigate();
-  const [now, setNow] = createSignal(Date.now());
+  const [now, setNow] = createSignal(serverNowMs());
   const [pass, setPass] = createSignal<SatelliteHorizonPass | null>(null);
 
   const selection = (): SatelliteSelection | null => store.satelliteTrack();
@@ -94,7 +99,7 @@ const SatelliteTrackPanel: Component = () => {
         lon: sel.stationLon,
         altKm: sel.stationAltKm,
       },
-      Date.now(),
+      serverNowMs(),
       3 * 60 * 60_000,
     ));
   };
@@ -107,7 +112,9 @@ const SatelliteTrackPanel: Component = () => {
   });
 
   onMount(() => {
-    const tick = setInterval(() => setNow(Date.now()), 1000);
+    startServerClockSync();
+    void syncServerClock().then(() => setNow(serverNowMs()));
+    const tick = setInterval(() => setNow(serverNowMs()), 1000);
     const passTimer = setInterval(refreshPass, 30_000);
     onCleanup(() => {
       clearInterval(tick);
@@ -137,9 +144,9 @@ const SatelliteTrackPanel: Component = () => {
         </svg>
         <span>Satellite Lock</span>
         <span class={`ml-auto text-[9px] font-mono uppercase tracking-wider ${
-          store.satelliteFollow() ? 'text-cyan' : 'text-amber'
+          !selection() ? 'text-text-dim' : store.satelliteFollow() ? 'text-cyan' : 'text-amber'
         }`}>
-          {store.satelliteFollow() ? 'auto' : 'manual'}
+          {!selection() ? 'idle' : store.satelliteFollow() ? 'auto' : 'manual'}
         </span>
         <span class={`ml-2 text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
       </div>

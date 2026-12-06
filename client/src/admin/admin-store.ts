@@ -207,6 +207,8 @@ export interface ServerConfig {
   /** Receiver map position (0,0 = unset). Separate from the display location. */
   receiverLatitude: number;
   receiverLongitude: number;
+  /** Receiver altitude in metres (0 = sea level). */
+  receiverAltitudeM: number;
   demoMode: boolean;
   identifyEnabled: boolean;
   usersRibbon: 'off' | 'users' | 'ip';
@@ -332,6 +334,7 @@ const DEFAULT_SERVER_CONFIG: ServerConfig = {  port: 3000,
   location: '',
   receiverLatitude: 0,
   receiverLongitude: 0,
+  receiverAltitudeM: 0,
   demoMode: false,
   identifyEnabled: true,
   usersRibbon: 'users',
@@ -506,6 +509,7 @@ function createAdminStore() {
           location: data.location ?? '',
           receiverLatitude: data.receiverLatitude ?? 0,
           receiverLongitude: data.receiverLongitude ?? 0,
+          receiverAltitudeM: data.receiverAltitudeM ?? 0,
           demoMode: data.demoMode ?? false,
           identifyEnabled: data.identifyEnabled ?? true,
           usersRibbon: data.usersRibbon ?? 'users',

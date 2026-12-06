@@ -66,17 +66,36 @@ const GeneralSection: Component = () => {
             <ReceiverLocationMap
               latitude={cfg().receiverLatitude}
               longitude={cfg().receiverLongitude}
+              elevationM={cfg().receiverAltitudeM}
               onChange={(latitude, longitude) => {
                 adminStore.updateServerConfigField('receiverLatitude', latitude);
                 adminStore.updateServerConfigField('receiverLongitude', longitude);
+              }}
+              onElevationChange={(elevationM) => {
+                adminStore.updateServerConfigField('receiverAltitudeM', elevationM ?? 0);
               }}
             />
             <Show when={receiverGrid()}>
               <div class="mt-2 text-[10px] font-mono text-text-secondary">
                 Maidenhead grid{' '}
                 <span class="text-cyan uppercase tracking-wider">{receiverGrid()}</span>
+                <span class="text-text-dim">
+                  {' '}· ELEV {Math.round(cfg().receiverAltitudeM)} m
+                </span>
               </div>
             </Show>
+            <FieldRow
+              label="Elevation (m)"
+              help="Station elevation in metres. Auto-filled when the pin moves; correct it manually if needed."
+            >
+              <FloatInput
+                value={cfg().receiverAltitudeM}
+                onChange={(v) => adminStore.updateServerConfigField('receiverAltitudeM', v)}
+                min={-500}
+                max={9000}
+                step={1}
+              />
+            </FieldRow>
           </SettingsGroup>
 
           {/* Weather overlay */}
