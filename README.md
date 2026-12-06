@@ -67,6 +67,17 @@ It is built as an open alternative to closed WebSDR services, with a strong focu
 weak-signal performance, low bandwidth, ARM compatibility and native decoding — the
 decoders are part of the Rust server, not a pile of external binaries.
 
+**To SDR hardware vendors:** no-sdr includes native, in-process drivers for RTL-SDR,
+HackRF, Airspy, HydraSDR, RX-888 and more, with no `librtlsdr`/`libusb` runtime
+dependency on the native USB path. At present, only RTL-SDR has been validated against
+real hardware; the other drivers are implemented but would benefit greatly from vendor
+validation. If your radio is not yet supported, or you would like to help us validate an
+existing driver, please open an issue or discussion at
+[github.com/gbozo/no-sdr](https://github.com/gbozo/no-sdr) with the model, protocol or SDK
+documentation, and a technical contact. Where practical, a loaned device for testing is
+enormously helpful and lets us verify real hardware rather than a datasheet. We welcome
+collaboration with vendors who value open, browser-based SDR.
+
 *Made with ❤️ and patience, your friend George*
 
 ## At a glance
