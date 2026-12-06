@@ -262,7 +262,10 @@ const App: Component = () => {
     }
 
     onCleanup(() => {
-      engine.destroy();
+      // The engine is a singleton shared by the SPA. Destroying it here breaks
+      // the FFT decode/analysis workers on an in-app navigation back to the
+      // SDR, leaving the waterfall frozen. Keep it connected; WaterfallDisplay
+      // reattaches canvases and workers on remount.
       releaseWakeLock();
       document.removeEventListener('visibilitychange', onVisibility);
       navigator.serviceWorker?.removeEventListener('controllerchange', onControllerChange);
