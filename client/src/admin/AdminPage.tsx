@@ -2,9 +2,10 @@
 // Admin Page — Full-page admin route with left nav + right content
 // ============================================================
 
-import { Component, Show, onMount, onCleanup, createSignal } from 'solid-js';
+import { Component, Show, onMount, onCleanup, createEffect, createSignal } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 import { adminStore, type AdminSection } from './admin-store';
+import { setPageTitle } from '../lib/page-title.js';
 import GeneralSection from './sections/GeneralSection';
 import DevicesSection from './sections/DevicesSection';
 import EdgeSection from './sections/EdgeSection';
@@ -28,6 +29,10 @@ const NAV_ITEMS: { id: AdminSection; label: string; icon: string }[] = [
 const AdminPage: Component = () => {
   const navigate = useNavigate();
   const [loginPassword, setLoginPassword] = createSignal('');
+
+  createEffect(() =>
+    setPageTitle('Admin', adminStore.serverConfig().callsign),
+  );
 
   onMount(async () => {
     await adminStore.checkSession();
