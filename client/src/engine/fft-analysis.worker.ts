@@ -48,13 +48,18 @@ function computeSignalLevel(
   if (sampleRate <= 0 || fftData.length === 0) return smoothedSignalLevel;
 
   const bins = fftData.length;
-  const centerBin = Math.round(((tuneOffset / sampleRate) + 0.5) * (bins - 1));
+  const centerBin = Math.max(
+    0,
+    Math.min(bins - 1, Math.round(((tuneOffset / sampleRate) + 0.5) * (bins - 1))),
+  );
   const halfBwBins = Math.round((bandwidth / sampleRate) * bins / 2);
 
   const startBin = Math.max(0, centerBin - halfBwBins);
   const endBin   = Math.min(bins - 1, centerBin + halfBwBins);
 
-  if (startBin >= endBin) return smoothedSignalLevel;
+  // Narrow modes (CW at 500 Hz, etc.) round to a zero-width window on a
+  // 2.4 MHz / 4096-bin FFT. Scan the centre bin instead of freezing the meter.
+  if (startBin > endBin) return smoothedSignalLevel;
 
   let peak = -Infinity;
   for (let i = startBin; i <= endBin; i++) {
@@ -85,12 +90,16 @@ function computeSnr(
   if (sampleRate <= 0 || fftData.length === 0) return smoothedSnr;
 
   const bins = fftData.length;
-  const centerBin = Math.round(((tuneOffset / sampleRate) + 0.5) * (bins - 1));
+  const centerBin = Math.max(
+    0,
+    Math.min(bins - 1, Math.round(((tuneOffset / sampleRate) + 0.5) * (bins - 1))),
+  );
   // Widen signal window slightly (1.5×) to catch sidebands
   const halfBwBins = Math.round((bandwidth / sampleRate) * bins / 2 * 1.5);
 
   const sigStart = Math.max(0, centerBin - halfBwBins);
   const sigEnd   = Math.min(bins - 1, centerBin + halfBwBins);
+  if (sigStart > sigEnd) return smoothedSnr;
 
   // Signal: peak dB in passband
   let sigPeak = -Infinity;

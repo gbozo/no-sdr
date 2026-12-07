@@ -20,7 +20,27 @@ import { store, type AdminBookmark, type Bookmark } from '../store/index.js';
 import { bands as bandPlan, type BandEntry } from '../store/bandplan.js';
 import { isDecoderMode, normalizeBookmarkMode, DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
 import type { DemodMode, SatelliteLiveState, SatelliteSelection, UserLocation } from '~/shared';
-import { makeSatrec, satelliteDemodMode, trackSatellite } from '../satellite/satellite-tracking.js';
+import {
+  makeSatrec,
+  nextHorizonPass,
+  satelliteDemodMode,
+  trackSatellite,
+  transmitterBandwidth,
+} from '../satellite/satellite-tracking.js';
+import {
+  PASS_STEP_MS,
+  PASS_WINDOW_MS,
+  bandOf,
+  preferredBandTx,
+  selectionFor,
+  type SatellitePassRow,
+} from '../satellite/satellite-pass-data.js';
+import {
+  ensureSatelliteRibbonRows,
+  satelliteRibbonRows,
+  satelliteRibbonStation,
+  seedSatelliteRibbonRows,
+} from '../satellite/satellite-ribbon.js';
 import { serverNowMs } from '../lib/server-clock.js';
 import {
   bandColors,
@@ -90,6 +110,8 @@ interface Mark {
   local?: Bookmark;
   satellite?: SatelliteSelection;
   satelliteLive?: SatelliteLiveState;
+  /** The actively tracked satellite — laid out before all other markers. */
+  tracked?: boolean;
 }
 
 interface BandInput {
@@ -145,6 +167,11 @@ const formatBandRange = (start: number, end: number): string => {
   if (start >= 1e3) return `${(start / 1e3).toFixed(1)}–${(end / 1e3).toFixed(1)} kHz`;
   return `${Math.round(start)}–${Math.round(end)} Hz`;
 };
+
+const formatAosClock = (ms: number): string =>
+  new Date(ms).toLocaleTimeString([], {
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  });
 
 const countryFlag = (code?: string): string => {
   const cc = (code ?? '').trim().toUpperCase();
@@ -296,23 +323,35 @@ const MarkerBar: Component = () => {
       tle2: selection.tle2,
     });
     if (!satrec) return null;
+    const station = {
+      callsign: '',
+      location: '',
+      lat: selection.stationLat,
+      lon: selection.stationLon,
+      altKm: selection.stationAltKm,
+    };
+    const nowMs = serverNowMs();
     const live = trackSatellite(
       satrec,
-      {
-        callsign: '',
-        location: '',
-        lat: selection.stationLat,
-        lon: selection.stationLon,
-        altKm: selection.stationAltKm,
-      },
-      new Date(serverNowMs()),
+      station,
+      new Date(nowMs),
       selection.downlinkHz,
       selection.uplinkHz,
     );
     if (!live || !(live.correctedDownlinkHz > 0)) return null;
+    // Above the horizon show the live range; while waiting for AOS show the
+    // next predicted rise time instead of a meaningless distance.
+    const pass = live.visible
+      ? null
+      : nextHorizonPass(satrec, station, nowMs, PASS_WINDOW_MS, PASS_STEP_MS);
+    const name = live.visible
+      ? `${selection.name} ${Math.round(live.rangeKm)} km`
+      : pass
+        ? `${selection.name} AOS ${formatAosClock(pass.aosMs)}`
+        : selection.name;
     return {
       frequency: live.correctedDownlinkHz,
-      name: `${selection.name} ${Math.round(live.rangeKm)} km`,
+      name,
       mode: satelliteDemodMode(selection.mode),
       bandwidth: selection.bandwidthHz,
       source: 'satellite',
@@ -320,7 +359,64 @@ const MarkerBar: Component = () => {
       implemented: true,
       satellite: selection,
       satelliteLive: live,
+      tracked: true,
     };
+  });
+
+  // Optional roster: every satellite currently in AOS/LOS, or every satellite
+  // in the Satellite Passes list, added to the ribbon alongside the tracked one.
+  createEffect(() => {
+    if (store.satelliteRibbonMode() === 'off') return;
+    seedSatelliteRibbonRows();
+    satTick();
+    void ensureSatelliteRibbonRows();
+  });
+
+  const satelliteRosterMarks = createMemo<Mark[]>(() => {
+    satTick();
+    const mode = store.satelliteRibbonMode();
+    if (mode === 'off') return [];
+    const station = satelliteRibbonStation();
+    if (!station) return [];
+
+    const trackedNorad = store.satelliteTrack()?.norad;
+    const band = bandOf(store.tunedFrequency());
+    const now = new Date(serverNowMs());
+    const rows: SatellitePassRow[] = satelliteRibbonRows();
+    const chosen = mode === 'aos' ? rows.filter((row) => row.pass.visibleNow) : rows;
+
+    const out: Mark[] = [];
+    const seen = new Set<number>();
+    for (const row of chosen) {
+      if (row.sat.norad === trackedNorad || seen.has(row.sat.norad)) continue;
+      seen.add(row.sat.norad);
+      const tx =
+        preferredBandTx(row.txs, band) ??
+        row.txs.find((candidate) => (Number(candidate.downlinkLow) || 0) >= 100_000);
+      if (!tx) continue;
+      const live = trackSatellite(
+        row.rec,
+        station,
+        now,
+        Number(tx.downlinkLow) || 0,
+        Number(tx.uplinkLow) || 0,
+      );
+      if (!live || !(live.correctedDownlinkHz > 0)) continue;
+      out.push({
+        frequency: live.correctedDownlinkHz,
+        name: live.visible
+          ? `${row.sat.name} ${Math.round(live.rangeKm)} km`
+          : `${row.sat.name} AOS ${formatAosClock(row.pass.aosMs)}`,
+        mode: satelliteDemodMode(tx.mode ?? ''),
+        bandwidth: transmitterBandwidth(tx),
+        source: 'satellite',
+        decoder: false,
+        implemented: true,
+        satellite: selectionFor({ ...row, tx, band }, station),
+        satelliteLive: live,
+      });
+    }
+    return out;
   });
 
   // Server + local bookmarks in one frequency-sorted list.
@@ -348,6 +444,7 @@ const MarkerBar: Component = () => {
     const sat = satelliteMark();
     const all = admin.concat(local);
     if (sat) all.push(sat);
+    all.push(...satelliteRosterMarks());
     return all.sort((a, b) => a.frequency - b.frequency);
   });
 
@@ -680,7 +777,6 @@ const MarkerBar: Component = () => {
         live ? `Range ${Math.round(live.rangeKm)} km · Az ${live.azimuth.toFixed(0)}° El ${live.elevation.toFixed(0)}°${live.visible ? '' : ' · below horizon'}` : '',
         live ? `Doppler ${(live.dopplerHz / 1000).toFixed(3)} kHz · ${live.dopplerRateHzPerSec.toFixed(1)} Hz/s` : '',
         b.satellite.transmitterDescription || b.satellite.transmitterUuid,
-        'click to tune to the current Doppler-corrected downlink',
       ].filter(Boolean).join('\n');
     }
     const parts = [
@@ -845,6 +941,7 @@ const MarkerBar: Component = () => {
     const b = hit.mark;
     if (!b.implemented) return;
     if (b.source === 'satellite') {
+      if (b.satellite) store.setSatelliteTrack(b.satellite);
       engine.setDecoder('');
       engine.setMode(b.mode as DemodMode);
       if (b.bandwidth) engine.setBandwidth(b.bandwidth);

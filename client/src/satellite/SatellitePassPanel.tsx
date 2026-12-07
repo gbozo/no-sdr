@@ -12,30 +12,27 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
-import { store } from '../store/index.js';
+import { store, type SatelliteRibbonMode } from '../store/index.js';
 import { engine } from '../engine/sdr-engine.js';
 import { usePanelState } from '../lib/panels.js';
 import PanelDragHandle from '../components/PanelDragHandle.js';
-import { FREQUENCY_BANDS } from '~/shared';
-import type {
-  SatelliteCatalogue,
-  SatelliteInfo,
-  SatelliteSelection,
-  SatelliteStation,
-  SatelliteTle,
-  SatelliteTransmitter,
-} from '~/shared';
+import type { SatelliteCatalogue } from '~/shared';
 import {
-  makeSatrec,
-  nextHorizonPass,
   satelliteDemodMode,
-  SATELLITE_BANDS,
   trackSatellite,
   transmitterBandwidth,
   transmitterLabel,
-  type SatelliteHorizonPass,
 } from './satellite-tracking.js';
-import type { SatRec } from 'satellite.js';
+import {
+  PASS_WINDOW_MS,
+  bandOf,
+  computeSatellitePassRows,
+  displaySatellitePassRows,
+  selectionFor,
+  type SatellitePassDisplayRow,
+  type SatellitePassRow,
+} from './satellite-pass-data.js';
+import { cachedSatelliteCatalogue, loadSatelliteCatalogue } from './satellite-catalogue.js';
 import {
   serverNowMs,
   startServerClockSync,
@@ -43,51 +40,12 @@ import {
 } from '../lib/server-clock.js';
 
 const REFRESH_MS = 10 * 60 * 1000;
-const PASS_WINDOW_MS = 3 * 60 * 60 * 1000;
-const PASS_STEP_MS = 120_000;
-const MAX_ROWS = 12;
 
-const SAT_BANDS: Array<[name: string, lo: number, hi: number]> = SATELLITE_BANDS.map(
-  (band) => [band.label, band.lo, band.hi],
-);
-
-interface BaseRow {
-  sat: SatelliteInfo;
-  tle: SatelliteTle;
-  rec: SatRec;
-  txs: SatelliteTransmitter[];
-  pass: SatelliteHorizonPass;
-}
-
-interface DisplayRow extends BaseRow {
-  tx: SatelliteTransmitter;
-  band: string;
-}
-
-interface CatalogueCache {
-  data: SatelliteCatalogue;
-  fetchedAt: number;
-}
-
-let catalogueCache: CatalogueCache | null = null;
-let catalogueInflight: Promise<SatelliteCatalogue> | null = null;
-
-async function loadCatalogue(force: boolean): Promise<SatelliteCatalogue> {
-  if (!force && catalogueCache && serverNowMs() - catalogueCache.fetchedAt < REFRESH_MS) {
-    return catalogueCache.data;
-  }
-  if (catalogueInflight) return catalogueInflight;
-  catalogueInflight = fetch('/api/satellites.json')
-    .then(async (r) => {
-      if (r.status === 204) throw new Error('Satellite catalogue is still warming.');
-      if (!r.ok) throw new Error(`Satellite catalogue returned HTTP ${r.status}.`);
-      const data = (await r.json()) as SatelliteCatalogue;
-      catalogueCache = { data, fetchedAt: serverNowMs() };
-      return data;
-    })
-    .finally(() => { catalogueInflight = null; });
-  return catalogueInflight;
-}
+const RIBBON_MODE_OPTIONS: Array<{ id: SatelliteRibbonMode; label: string; hint: string }> = [
+  { id: 'off', label: 'Off', hint: 'Only the tracked satellite appears in the bookmark ribbon' },
+  { id: 'aos', label: 'AOS/LOS', hint: 'Show every satellite currently above the horizon in the bookmark ribbon' },
+  { id: 'upcoming', label: 'All', hint: 'Show every satellite in this pass list in the bookmark ribbon' },
+];
 
 function fmtFreq(hz: number): string {
   if (!Number.isFinite(hz) || hz <= 0) return '—';
@@ -112,92 +70,10 @@ function fmtIn(ms: number, now: number): string {
   return `in ${(m / 60).toFixed(1)}h`;
 }
 
-function bandOf(hz: number): string {
-  for (const [name, lo, hi] of SAT_BANDS) {
-    if (hz >= lo && hz <= hi) return name;
-  }
-  const generic = FREQUENCY_BANDS.find((b) => hz >= b.startHz && hz <= b.endHz);
-  return generic?.name ?? `${(hz / 1e6).toFixed(0)} MHz`;
-}
-
-function usableTx(tx: SatelliteTransmitter): boolean {
-  const hz = Number(tx.downlinkLow) || 0;
-  return hz >= 100_000;
-}
-
-/** Prefer a voice/CW entry within the current band, then any usable one. */
-function preferredBandTx(
-  list: SatelliteTransmitter[],
-  band: string,
-): SatelliteTransmitter | null {
-  const usable = list.filter(
-    (tx) =>
-      usableTx(tx) &&
-      bandOf(Number(tx.downlinkLow) || 0) === band,
-  );
-  const voice = usable.find((tx) => /fm|usb|lsb|cw/i.test(tx.mode ?? ''));
-  return voice ?? usable[0] ?? null;
-}
-
-function selectionFor(
-  row: DisplayRow,
-  station: SatelliteStation,
-): SatelliteSelection {
-  return {
-    norad: row.sat.norad,
-    name: row.sat.name,
-    tle0: row.tle.tle0,
-    tle1: row.tle.tle1,
-    tle2: row.tle.tle2,
-    transmitterUuid: row.tx.uuid,
-    transmitterDescription: row.tx.description ?? '',
-    downlinkHz: Number(row.tx.downlinkLow) || 0,
-    uplinkHz: Number(row.tx.uplinkLow) || 0,
-    bandwidthHz: transmitterBandwidth(row.tx),
-    mode: row.tx.mode ?? '',
-    invert: !!row.tx.invert,
-    stationLat: station.lat,
-    stationLon: station.lon,
-    stationAltKm: station.altKm ?? 0,
-    updatedAtMs: serverNowMs(),
-  };
-}
-
-function computeRows(catalogue: SatelliteCatalogue, nowMs: number): BaseRow[] {
-  const station = catalogue.station;
-  if (!station) return [];
-  const satByNorad = new Map(catalogue.satellites.map((sat) => [sat.norad, sat]));
-  const txByNorad = new Map<number, SatelliteTransmitter[]>();
-  for (const tx of catalogue.transmitters) {
-    const list = txByNorad.get(tx.norad) ?? [];
-    list.push(tx);
-    txByNorad.set(tx.norad, list);
-  }
-
-  const rows: BaseRow[] = [];
-  for (const tle of catalogue.tles) {
-    const sat = satByNorad.get(tle.norad);
-    const txs = txByNorad.get(tle.norad) ?? [];
-    if (!sat || !txs.some(usableTx)) continue;
-    const rec = makeSatrec(tle);
-    if (!rec) continue;
-    const pass = nextHorizonPass(rec, station, nowMs, PASS_WINDOW_MS, PASS_STEP_MS);
-    if (!pass) continue;
-    if (!pass.visibleNow && pass.maxElevation < 4) continue;
-    rows.push({ sat, tle, rec, txs, pass });
-  }
-
-  rows.sort((a, b) => {
-    if (a.pass.visibleNow !== b.pass.visibleNow) return a.pass.visibleNow ? -1 : 1;
-    return a.pass.aosMs - b.pass.aosMs;
-  });
-  return rows;
-}
-
 const SatellitePassPanel: Component = () => {
   const [open, setOpen] = usePanelState('satellitePasses');
-  const [catalogue, setCatalogue] = createSignal<SatelliteCatalogue | null>(catalogueCache?.data ?? null);
-  const [rows, setRows] = createSignal<BaseRow[]>([]);
+  const [catalogue, setCatalogue] = createSignal<SatelliteCatalogue | null>(cachedSatelliteCatalogue());
+  const [rows, setRows] = createSignal<SatellitePassRow[]>([]);
   const [passTick, setPassTick] = createSignal(0);
   const [now, setNow] = createSignal(serverNowMs());
   const [loading, setLoading] = createSignal(false);
@@ -211,26 +87,9 @@ const SatellitePassPanel: Component = () => {
 
   const currentBand = createMemo(() => bandOf(store.tunedFrequency()));
 
-  const displayRows = createMemo<DisplayRow[]>(() => {
-    const band = currentBand();
-    const mapped = rows()
-      .map((row) => {
-        // Strictly band-limited: only passes whose schedule includes a usable
-        // downlink in the currently tuned band are shown.
-        const tx = preferredBandTx(row.txs, band);
-        if (!tx) return null;
-        return { ...row, tx, band };
-      })
-      .filter((row): row is DisplayRow => row !== null);
-    const visible = mapped.filter((row) => row.pass.visibleNow);
-    const upcoming = mapped.filter((row) => !row.pass.visibleNow);
-    const visibleCap = upcoming.length ? Math.min(6, MAX_ROWS - 1) : MAX_ROWS;
-    const takeVisible = Math.min(visible.length, visibleCap);
-    return [
-      ...visible.slice(0, takeVisible),
-      ...upcoming.slice(0, MAX_ROWS - takeVisible),
-    ];
-  });
+  const displayRows = createMemo<SatellitePassDisplayRow[]>(() =>
+    displaySatellitePassRows(rows(), currentBand()),
+  );
 
   const active = createMemo(() => store.satelliteTrack());
   const trackedName = createMemo(() => active()?.name ?? '');
@@ -241,7 +100,7 @@ const SatellitePassPanel: Component = () => {
     try {
       await syncServerClock();
       setNow(serverNowMs());
-      const data = await loadCatalogue(force);
+      const data = await loadSatelliteCatalogue(force);
       if (!disposed) setCatalogue(data);
     } catch (e) {
       if (!disposed) setError(e instanceof Error ? e.message : 'Could not load satellites.');
@@ -264,7 +123,7 @@ const SatellitePassPanel: Component = () => {
     setComputing(true);
     timer = setTimeout(() => {
       if (disposed) return;
-      const next = computeRows(data, serverNowMs());
+      const next = computeSatellitePassRows(data, serverNowMs());
       if (!disposed) {
         setRows(next);
         setComputing(false);
@@ -275,7 +134,7 @@ const SatellitePassPanel: Component = () => {
     });
   });
 
-  const track = (row: DisplayRow) => {
+  const track = (row: SatellitePassDisplayRow) => {
     const station = catalogue()?.station;
     if (!station) return;
     const targetMs = row.pass.visibleNow ? serverNowMs() : row.pass.aosMs;
@@ -360,6 +219,35 @@ const SatellitePassPanel: Component = () => {
             <span class="text-[9px] font-mono text-[var(--sdr-accent)] uppercase tracking-wider">
               {currentBand()} band
             </span>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[9px] font-mono uppercase tracking-wider text-text-muted">
+              Ribbon
+            </span>
+            <div
+              class="flex overflow-hidden rounded-sm border border-border"
+              role="group"
+              aria-label="Satellite bookmarks in the ribbon"
+            >
+              <For each={RIBBON_MODE_OPTIONS}>
+                {(option) => (
+                  <button
+                    type="button"
+                    class={`px-1.5 py-1 text-[8px] font-mono uppercase tracking-wider transition-colors ${
+                      store.satelliteRibbonMode() === option.id
+                        ? 'bg-cyan/15 text-cyan'
+                        : 'text-text-dim hover:bg-sdr-hover hover:text-text-primary'
+                    }`}
+                    title={option.hint}
+                    aria-pressed={store.satelliteRibbonMode() === option.id}
+                    onClick={() => store.setSatelliteRibbonMode(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                )}
+              </For>
+            </div>
           </div>
 
           <Show when={loading()}>

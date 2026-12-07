@@ -494,7 +494,7 @@ Canvas 2D implementation of a scrolling waterfall spectrogram.
 
 Canvas context created with `{ willReadFrequently: true }` for `getImageData` optimization.
 
-**Palette:** 256-entry `[r, g, b]` lookup table, pre-computed from gradient color stops. Five themes available (turbo, viridis, classic, grayscale, hot).
+**Palette:** 256-entry `[r, g, b]` lookup table, pre-computed from gradient color stops. Thirteen themes available (classic, sdr, neon, turbo, viridis, hot, fire, ocean, grayscale, inferno, magma, plasma, radio); Fire is the default.
 
 ### 6.3 SpectrumRenderer
 
@@ -1157,29 +1157,39 @@ When an admin switches a dongle's profile:
 
 ### 11.1 UI Themes
 
-Three themes switch via `data-theme` attribute on `<html>`:
+Five themes switch via `data-theme` attribute on `<html>`:
 
 | Theme | Attribute | Primary Accent | Aesthetic |
 |-------|-----------|---------------|-----------|
-| Default | `data-theme="default"` | `#4aa3ff` (cyan) | Modern LCD |
-| CRT | `data-theme="crt"` | `#33ff77` (phosphor green) | Retro terminal |
+| LCD | `data-theme="default"` | `#5bb4ff` (cyan) | Brighter, flatter, denser |
+| CRT | `data-theme="crt"` | `#46ff8a` (phosphor green) | Retro terminal with scanlines |
 | VFD | `data-theme="vfd"` | `#ffaa00` (amber) | Vacuum fluorescent |
+| Military | `data-theme="military"` | `#c7d36a` (olive) | F-16 cockpit |
+| Neon | `data-theme="neon"` | `#00e5ff` (electric cyan) | Flat black, crisp outlines, magenta frequency readout (**default**) |
 
-Themes use CSS custom properties (`--sdr-accent`, `--sdr-freq-color`, `--sdr-glow`) that are overridden per-theme. Tailwind `@custom-variant crt/vfd` enables theme-specific utility classes.
+Themes use CSS custom properties (`--sdr-accent`, `--sdr-freq-color`, `--sdr-glow`) that are overridden per-theme. Tailwind `@custom-variant crt/vfd/military/neon` enables theme-specific utility classes.
 
 ### 11.2 Waterfall Color Palettes
 
-Five palettes, independent of UI theme:
+Thirteen palettes, independent of UI theme:
 
 | Palette | Colors |
 |---------|--------|
+| Classic | Black → blue → cyan → yellow → red → white (traditional SDR) |
+| SDR | Black → blue → cyan → yellow → red |
+| Neon | Black → cyan detail → magenta/white peaks |
 | Turbo | Blue → cyan → green → yellow → red (matplotlib turbo) |
 | Viridis | Purple → blue → teal → green → yellow (matplotlib viridis) |
-| Classic | Black → blue → cyan → yellow → red → white (traditional SDR) |
-| Grayscale | Black → white |
 | Hot | Black → red → orange → yellow → white |
+| Fire | Black → dark red → orange → yellow → white (**default**) |
+| Ocean | Deep navy → blue → cyan → white |
+| Grayscale | Black → white |
+| Inferno | Black → purple → orange → pale yellow |
+| Magma | Black → purple → orange → white |
+| Plasma | Indigo → purple → coral → yellow |
+| Radio | Slate → teal → green → amber |
 
-Each palette is defined as gradient color stops in `client/src/engine/palettes.ts` and expanded to a 256-entry `[r, g, b]` lookup table via linear interpolation.
+Each palette is defined as gradient color stops in `client/src/engine/palettes.ts` and expanded to a 256-entry `[r, g, b]` lookup table via linear interpolation. The header exposes a quick-select menu with icons generated from each palette's actual LUT.
 
 ### 11.3 Tailwind CSS v4
 

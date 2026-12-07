@@ -6,9 +6,11 @@ import { Component, onMount, onCleanup, Show, createSignal, For, createMemo, cre
 import { useNavigate } from '@solidjs/router';
 import { store } from './store/index.js';
 import { engine } from './engine/sdr-engine.js';
-import type { DecoderSlot, DecoderStatus, DecoderWindowInfo } from '~/shared';
+import type { DecoderSlot, DecoderStatus, DecoderWindowInfo, WaterfallColorTheme } from '~/shared';
 import { gridFromLatLon } from '~/shared';
+import { getPaletteCssStops, getPaletteNames } from './engine/palettes.js';
 import WaterfallDisplay from './components/WaterfallDisplay.js';
+import SatelliteHud from './satellite/SatelliteHud.js';
 import SignalHud from './components/SignalHud.js';
 import TuningHud from './components/TuningHud.js';
 import DecoderDisplay from './components/DecoderDisplay.js';
@@ -628,7 +630,7 @@ const App: Component = () => {
           </svg>
         </a>
 
-        <ThemeMenu />
+        <AppearanceMenu />
         </div>
         </div>
 
@@ -666,10 +668,11 @@ const App: Component = () => {
                 store.decoderPanelOpen() || store.analysisPanelOpen() || store.sttPanelOpen() ? 'min-h-[240px]' : ''
               }`}>
                 <WaterfallDisplay />
+                <SatelliteHud />
                 <Show when={!store.sidebarOpen() && store.tuningHudVisible()}>
                   <TuningHud />
                 </Show>
-                <Show when={!store.rightSidebarOpen() && store.signalHudVisible()}>
+                <Show when={!store.rightSidebarOpen() && store.signalHudVisible() && !store.satelliteTrack()}>
                   <SignalHud />
                 </Show>
               </div>
@@ -1030,7 +1033,72 @@ const ServerStatsMeter: Component = () => {  const cpu = () => store.serverCpu()
   );
 };
 
-// Header theme menu — custom dropdown, no native select
+// Waterfall palette quick-select — icon tiles are generated from each
+// palette's real 256-entry LUT so the previews always match the waterfall.
+const WATERFALL_THEMES = getPaletteNames();
+const PALETTE_BARS = [0.42, 0.68, 0.34, 0.9, 0.58, 1.0, 0.5, 0.76, 0.38];
+
+const PaletteIcon: Component<{ theme: WaterfallColorTheme; size?: number }> = (props) => {
+  const stops = () => getPaletteCssStops(props.theme, 9);
+  const gid = `wfpal-${props.theme}`;
+  const size = () => props.size ?? 20;
+  return (
+    <svg
+      width={size()}
+      height={size()}
+      viewBox="0 0 24 24"
+      fill="none"
+      class="shrink-0"
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={gid} x1="0" y1="0" x2="1" y2="0">
+          <For each={stops()}>
+            {(color, index) => (
+              <stop
+                offset={`${(index() / (stops().length - 1)) * 100}%`}
+                stop-color={color}
+              />
+            )}
+          </For>
+        </linearGradient>
+        <linearGradient id={`${gid}-sheen`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#fff" stop-opacity="0.3" />
+          <stop offset="45%" stop-color="#fff" stop-opacity="0" />
+          <stop offset="100%" stop-color="#000" stop-opacity="0.38" />
+        </linearGradient>
+      </defs>
+      <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="4" fill={`url(#${gid})`} />
+      <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="4" fill={`url(#${gid}-sheen)`} />
+      <g fill="#fff" opacity="0.8">
+        <For each={PALETTE_BARS}>
+          {(height, index) => (
+            <rect
+              x={3 + index() * 2.1}
+              y={21 - height * 13}
+              width="1.3"
+              height={height * 13}
+              rx="0.4"
+            />
+          )}
+        </For>
+      </g>
+      <rect
+        x="0.75"
+        y="0.75"
+        width="22.5"
+        height="22.5"
+        rx="4"
+        stroke="#fff"
+        stroke-opacity="0.22"
+        stroke-width="0.75"
+      />
+    </svg>
+  );
+};
+
+// Combined appearance menu — UI theme and waterfall palette in one button,
+// shown as two segregated panels.
 const THEME_OPTIONS = [
   { id: 'default', label: 'LCD', hint: 'Clear cyan', swatch: ['#5bb4ff', '#0a101a', '#7cc6ff'] },
   { id: 'crt', label: 'CRT', hint: 'Green phosphor', swatch: ['#46ff8a', '#04110a', '#7dffad'] },
@@ -1039,38 +1107,51 @@ const THEME_OPTIONS = [
   { id: 'neon', label: 'NEON', hint: 'Futuristic', swatch: ['#00e5ff', '#05070b', '#ff2bd6'] },
 ] as const;
 
-const ThemeMenu: Component = () => {
+const AppearanceMenu: Component = () => {
   const [open, setOpen] = createSignal(false);
   let containerRef: HTMLDivElement | undefined;
 
-  const current = () => THEME_OPTIONS.find((option) => option.id === store.uiTheme()) ?? THEME_OPTIONS[0];
+  const currentUI = () => THEME_OPTIONS.find((option) => option.id === store.uiTheme()) ?? THEME_OPTIONS[0];
 
-  const selectTheme = (theme: string) => {
+  const selectUITheme = (theme: string) => {
     store.setUITheme(theme as any);
     document.documentElement.setAttribute('data-theme', theme);
     engine.setSpectrumAccentColor();
-    setOpen(false);
+  };
+
+  const selectWaterfallTheme = (theme: WaterfallColorTheme) => {
+    engine.setWaterfallTheme(theme);
   };
 
   const handleOutside = (event: MouseEvent) => {
     if (containerRef && !containerRef.contains(event.target as Node)) setOpen(false);
   };
 
-  onMount(() => document.addEventListener('mousedown', handleOutside));
-  onCleanup(() => document.removeEventListener('mousedown', handleOutside));
+  const handleKey = (event: KeyboardEvent) => {
+    if (event.key === 'Escape') setOpen(false);
+  };
+
+  onMount(() => {
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+  });
+  onCleanup(() => {
+    document.removeEventListener('mousedown', handleOutside);
+    document.removeEventListener('keydown', handleKey);
+  });
 
   return (
     <div class="relative" ref={containerRef}>
       <button
         type="button"
-        class="p-1.5 border border-border rounded-sm text-text-dim hover:text-cyan hover:border-cyan transition-colors inline-flex items-center"
+        class="p-1.5 border border-border rounded-sm text-text-dim hover:text-cyan hover:border-cyan transition-colors inline-flex items-center gap-1.5"
         onClick={() => setOpen((value) => !value)}
-        title={`UI theme: ${current().label} — ${current().hint}`}
-        aria-label={`UI theme: ${current().label}`}
-        aria-haspopup="menu"
+        title={`Appearance — UI ${currentUI().label}, waterfall ${store.waterfallTheme()}`}
+        aria-label={`Appearance — UI ${currentUI().label}, waterfall ${store.waterfallTheme()}`}
+        aria-haspopup="dialog"
         aria-expanded={open()}
       >
-        <svg class="w-4 h-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+        <svg class="w-4 h-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M8 1.4a6.6 6.6 0 1 0 0 13.2c.8 0 1.3-.5 1.3-1.2 0-.4-.2-.7-.4-1-.2-.3-.3-.6-.3-.9 0-.6.5-1.1 1.1-1.1h1.5c1.9 0 3.4-1.5 3.4-3.4A6.6 6.6 0 0 0 8 1.4Z" />
           <circle cx="4.8" cy="8.2" r=".8" fill="currentColor" stroke="none" />
           <circle cx="6.4" cy="4.9" r=".8" fill="currentColor" stroke="none" />
@@ -1081,43 +1162,86 @@ const ThemeMenu: Component = () => {
 
       <Show when={open()}>
         <div
-          class="absolute right-0 top-full mt-1 z-50 w-44 rounded-sm border border-border bg-sdr-elevated shadow-lg shadow-black/40 p-1"
-          role="menu"
+          class="absolute right-0 top-full mt-1 z-50 w-[min(23rem,calc(100vw-1rem))] max-h-[calc(100vh-5rem)] overflow-y-auto rounded-sm border border-border bg-sdr-elevated shadow-lg shadow-black/40 p-1.5"
+          role="dialog"
+          aria-label="Appearance"
         >
-          <For each={THEME_OPTIONS}>
-            {(option) => {
-              const active = () => store.uiTheme() === option.id;
-              return (
-                <button
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={active()}
-                  class={`w-full flex items-center gap-2 px-2 py-1.5 rounded-sm text-left text-[10px] font-mono transition-colors
-                          ${active()
-                            ? 'bg-sdr-active text-[var(--sdr-accent)]'
-                            : 'text-text-secondary hover:bg-sdr-hover hover:text-text-primary'}`}
-                  onClick={() => selectTheme(option.id)}
-                >
-                  <span class="flex gap-px shrink-0" aria-hidden="true">
-                    <For each={option.swatch}>
-                      {(color) => (
-                        <span class="w-1.5 h-4 rounded-[1px]" style={{ background: color }} />
-                      )}
-                    </For>
-                  </span>
-                  <span class="flex-1 min-w-0">
-                    <span class="block truncate">{option.label}</span>
-                    <span class="block text-[8px] text-text-dim truncate">{option.hint}</span>
-                  </span>
-                  <Show when={active()}>
-                    <svg class="w-3 h-3 shrink-0" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M2 6.2 4.8 9 10 3.2" />
-                    </svg>
-                  </Show>
-                </button>
-              );
-            }}
-          </For>
+          <div class="flex flex-col sm:flex-row gap-1.5">
+            {/* UI theme panel */}
+            <div class="flex-1 min-w-0 rounded-[2px] border border-border bg-sdr-base p-1">
+              <div class="px-1.5 pb-1 pt-0.5 text-[8px] font-mono uppercase tracking-widest text-text-dim">
+                UI theme
+              </div>
+              <For each={THEME_OPTIONS}>
+                {(option) => {
+                  const active = () => store.uiTheme() === option.id;
+                  return (
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active()}
+                      class={`w-full flex items-center gap-2 px-1.5 py-1.5 rounded-sm text-left text-[10px] font-mono transition-colors
+                              ${active()
+                                ? 'bg-sdr-active text-[var(--sdr-accent)]'
+                                : 'text-text-secondary hover:bg-sdr-hover hover:text-text-primary'}`}
+                      onClick={() => selectUITheme(option.id)}
+                    >
+                      <span class="flex gap-px shrink-0" aria-hidden="true">
+                        <For each={option.swatch}>
+                          {(color) => (
+                            <span class="w-1.5 h-4 rounded-[1px]" style={{ background: color }} />
+                          )}
+                        </For>
+                      </span>
+                      <span class="flex-1 min-w-0">
+                        <span class="block truncate">{option.label}</span>
+                        <span class="block text-[8px] text-text-dim truncate">{option.hint}</span>
+                      </span>
+                      <Show when={active()}>
+                        <svg class="w-3 h-3 shrink-0" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M2 6.2 4.8 9 10 3.2" />
+                        </svg>
+                      </Show>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
+
+            {/* Waterfall palette panel */}
+            <div class="flex-1 min-w-0 rounded-[2px] border border-border bg-sdr-base p-1">
+              <div class="px-1.5 pb-1 pt-0.5 text-[8px] font-mono uppercase tracking-widest text-text-dim">
+                Waterfall
+              </div>
+              <div class="max-h-64 overflow-y-auto">
+                <For each={WATERFALL_THEMES}>
+                  {(theme) => {
+                    const active = () => store.waterfallTheme() === theme;
+                    return (
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={active()}
+                        class={`w-full flex items-center gap-2 px-1.5 py-1.5 rounded-sm text-left text-[10px] font-mono transition-colors
+                                ${active()
+                                  ? 'bg-sdr-active text-[var(--sdr-accent)]'
+                                  : 'text-text-secondary hover:bg-sdr-hover hover:text-text-primary'}`}
+                        onClick={() => selectWaterfallTheme(theme)}
+                      >
+                        <PaletteIcon theme={theme} size={22} />
+                        <span class="flex-1 min-w-0 truncate capitalize">{theme}</span>
+                        <Show when={active()}>
+                          <svg class="w-3 h-3 shrink-0" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M2 6.2 4.8 9 10 3.2" />
+                          </svg>
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+          </div>
         </div>
       </Show>
     </div>

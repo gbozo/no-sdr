@@ -116,6 +116,9 @@ export type PanelId =
 
 export type MarkerFilter = 'bookmarks' | 'local' | 'decoder' | 'band';
 
+/** Satellite bookmarks added to the marker ribbon beyond the tracked one. */
+export type SatelliteRibbonMode = 'off' | 'aos' | 'upcoming';
+
 // ---- localStorage persistence helper ----
 export type EdgeStatus = 'disabled' | 'connecting' | 'live' | 'degraded';
 export type FftTransportMode = 'auto' | 'origin' | 'edge';
@@ -443,8 +446,8 @@ function createStore() {
   const [deemphasisUs, setDeemphasisUs] = persist<number>('audio.deemphasisUs', 75);
 
   // ---- Display ----
-  const [waterfallTheme, setWaterfallTheme] = persist<WaterfallColorTheme>('waterfallTheme', 'classic');
-  const [uiTheme, setUITheme] = persist<UITheme>('uiTheme', 'vfd');
+  const [waterfallTheme, setWaterfallTheme] = persist<WaterfallColorTheme>('waterfallTheme', 'fire');
+  const [uiTheme, setUITheme] = persist<UITheme>('uiTheme', 'neon');
   const [storedWaterfallMin, storedWaterfallMax] = loadWaterfallRange();
   const [waterfallMin, setWaterfallMin] = createSignal(storedWaterfallMin);
   const [waterfallMax, setWaterfallMax] = createSignal(storedWaterfallMax);
@@ -539,6 +542,10 @@ function createStore() {
   const [satelliteFollow, setSatelliteFollow] = persist<boolean>(
     'satellite.follow',
     true,
+  );
+  const [satelliteRibbonMode, setSatelliteRibbonMode] = persist<SatelliteRibbonMode>(
+    'satellite.ribbonMode',
+    'off',
   );
 
   // ---- Frequency Bookmarks (localStorage-persisted) ----
@@ -1581,6 +1588,7 @@ function createStore() {
     signalMarkers, setSignalMarkers,
     satelliteTrack, setSatelliteTrack,
     satelliteFollow, setSatelliteFollow,
+    satelliteRibbonMode, setSatelliteRibbonMode,
     bookmarks, setBookmarks,
     markerFilters, setMarkerFilters,
     adminBookmarks, setAdminBookmarks,

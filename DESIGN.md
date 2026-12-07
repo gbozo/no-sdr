@@ -33,13 +33,15 @@ no-sdr's interface draws from **military avionics** and **broadcast studio equip
 
 ### Theme Accents
 
-| Token | Default (Cyan) | CRT (Phosphor Green) | VFD (Amber) |
-|-------|---------------|---------------------|-------------|
-| `--sdr-accent` | `#4aa3ff` | `#33ff77` | `#ffaa00` |
-| `--sdr-accent-light` | `#6bb3ff` | `#55ff99` | `#ffcc44` |
-| `--sdr-accent-dim` | `rgba(74,163,255,0.16)` | `rgba(51,255,119,0.16)` | `rgba(255,170,0,0.16)` |
-| `--sdr-freq-color` | `#4aa3ff` | `#33ff77` | `#ffaa00` |
-| `--sdr-glow` | `0 0 18px rgba(74,163,255,0.16)` | `0 0 18px rgba(51,255,119,0.2)` | `0 0 18px rgba(255,170,0,0.2)` |
+| Token | LCD (Cyan) | CRT (Green) | VFD (Amber) | Military (Olive) | Neon (Electric Cyan) |
+|-------|------------|-------------|-------------|-----------------|----------------------|
+| `--sdr-accent` | `#5bb4ff` | `#46ff8a` | `#ffaa00` | `#c7d36a` | `#00e5ff` |
+| `--sdr-accent-light` | `#7cc6ff` | `#7dffad` | `#ffcc44` | `#e0e88c` | `#66f1ff` |
+| `--sdr-accent-dim` | `rgba(91,180,255,0.18)` | `rgba(70,255,138,0.16)` | `rgba(255,170,0,0.16)` | `rgba(199,211,106,0.18)` | `rgba(0,229,255,0.16)` |
+| `--sdr-freq-color` | `#5bb4ff` | `#46ff8a` | `#ffaa00` | `#d8b24a` | `#ff2bd6` |
+| `--sdr-glow` | `0 0 18px rgba(91,180,255,0.18)` | `0 0 18px rgba(70,255,138,0.24)` | `0 0 18px rgba(255,170,0,0.2)` | `0 0 16px rgba(199,211,106,0.2)` | `0 0 14px rgba(0,229,255,0.28)` |
+
+The Neon theme is the default for new visitors; an explicitly selected theme is persisted per browser.
 
 ### Text Scale
 
@@ -227,23 +229,31 @@ Embossed tactile buttons mimicking aviation hardware switches:
 
 ## Waterfall Color Palettes
 
-Five palettes for the waterfall/spectrum display (independent of UI theme):
+Thirteen palettes for the waterfall/spectrum display (independent of UI theme):
 
 | Name | Color stops |
 |------|-------------|
+| **Classic** | Black → Blue → Cyan → Yellow → Red → White |
+| **SDR** | Black → Blue → Cyan → Yellow → Red |
+| **Neon** | Black → cyan detail → magenta/white peaks |
 | **Turbo** | Black → Blue → Cyan → Green → Yellow → Red → White |
 | **Viridis** | Dark purple → Blue → Teal → Green → Yellow |
-| **Classic** | Black → Blue → Green → Yellow → Red |
-| **Grayscale** | Black → White |
 | **Hot** | Black → Red → Orange → Yellow → White |
+| **Fire** (default) | Black → dark red → orange → yellow → white |
+| **Ocean** | Deep navy → blue → cyan → white |
+| **Grayscale** | Black → White |
+| **Inferno** | Black → purple → orange → pale yellow |
+| **Magma** | Black → purple → orange → white |
+| **Plasma** | Indigo → purple → coral → yellow |
+| **Radio** | Slate → teal → green → amber |
 
-Selected via palette picker in sidebar. Stored in `client/src/engine/palettes.ts`.
+Selected via the header palette quick-select or the sidebar palette picker. Stored in `client/src/engine/palettes.ts`; new visitors default to **Fire**.
 
 ---
 
 ## Implementation
 
 - **Styling**: Tailwind CSS v4 with `@theme` directive in `client/src/styles/app.css`
-- **Theme switching**: `data-theme` attribute on root element (`default` | `crt` | `vfd`)
+- **Theme switching**: `data-theme` attribute on root element (`default` | `crt` | `vfd` | `military` | `neon`; default `neon`)
 - **No JS config**: All design tokens defined in CSS, no `tailwind.config.js`
 - **Hot data bypass**: Waterfall, spectrum, S-meter rendered directly to Canvas 2D — no DOM/reactivity overhead

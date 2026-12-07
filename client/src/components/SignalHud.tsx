@@ -4,7 +4,7 @@
 // Minimal, non-interactive signal display drawn over the waterfall when the
 // right-hand panel is collapsed. Borders only, no backdrop, white type.
 
-import { Component, For, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
+import { Component, For, Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
 import { store } from '../store/index.js';
 import { engine } from '../engine/sdr-engine.js';
 
@@ -23,7 +23,7 @@ const S_LABELS = [
   { pct: 100, label: '+60' },
 ] as const;
 
-const SignalHud: Component = () => {
+export const SignalMeter: Component<{ framed?: boolean; compact?: boolean }> = (props) => {
   let peakValue = 0;
   let maxValue = 0;
   let maxExpiry = 0;
@@ -94,11 +94,7 @@ const SignalHud: Component = () => {
   });
 
   return (
-    <div
-      class="hidden md:block pointer-events-none select-none absolute bottom-3 right-3 z-30 w-[242px] max-w-[calc(100%-1.5rem)] font-mono text-white/90 opacity-90"
-      style={{ 'text-shadow': '0 1px 3px rgba(0,0,0,0.95), 0 0 8px rgba(0,0,0,0.55)' }}
-    >
-      <div class="rounded-lg border border-white/20 px-2.5 py-2 space-y-1.5">
+    <div class={props.framed === false ? 'space-y-1.5' : 'rounded-lg border border-white/20 px-2.5 py-2 space-y-1.5'}>
         <div class="flex items-baseline justify-between text-[9px] uppercase tracking-[0.14em] text-white/55">
           <span>S-Meter</span>
           <span class="text-white/80 tabular-nums">
@@ -146,6 +142,7 @@ const SignalHud: Component = () => {
           </For>
         </div>
 
+        <Show when={!props.compact}>
         <div class="grid grid-cols-4 gap-1">
           <div class="rounded-md border border-white/15 px-1.5 py-1">
             <div class="text-[7px] uppercase tracking-[0.14em] text-white/45">Signal</div>
@@ -174,9 +171,18 @@ const SignalHud: Component = () => {
             <div class="text-[7px] text-white/40">%</div>
           </div>
         </div>
-      </div>
+        </Show>
     </div>
   );
 };
+
+const SignalHud: Component = () => (
+  <div
+    class="hidden md:block pointer-events-none select-none absolute bottom-3 right-3 z-30 w-[242px] max-w-[calc(100%-1.5rem)] font-mono text-white/90 opacity-90"
+    style={{ 'text-shadow': '0 1px 3px rgba(0,0,0,0.95), 0 0 8px rgba(0,0,0,0.55)' }}
+  >
+    <SignalMeter />
+  </div>
+);
 
 export default SignalHud;

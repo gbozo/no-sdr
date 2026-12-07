@@ -885,6 +885,16 @@ export const AudioControls: Component = () => {
   // Ticking signal to drive live meters (blend bar, compressor GR) at ~10 fps
   const [tick, setTick] = createSignal(0);
 
+  const toggleStt = () => {
+    const next = !store.sttPanelOpen();
+    if (next) {
+      if (store.decoderPanelOpen()) engine.setDecoder('');
+      store.setAnalysisPanelOpen(false);
+      store.setDecoderPanelOpen(false);
+    }
+    store.setSttPanelOpen(next);
+  };
+
   const OUTPUT_KEY = 'node-sdr:audioOutput';
   const readOutput = (): string => {
     try {
@@ -1327,6 +1337,17 @@ export const AudioControls: Component = () => {
         <Show when={(['wfm', 'nfm', 'am', 'am-stereo', 'sam'] as DemodMode[]).includes(store.mode())}>
           <IdentifyControls />
         </Show>
+
+        <button
+          class={`mt-2 mil-btn flex-row w-full items-center justify-between ${store.sttPanelOpen() ? 'active' : ''}`}
+          onClick={toggleStt}
+          title="Show or hide the browser Whisper speech-to-text workspace below the waterfall"
+        >
+          <span>Speech to Text</span>
+          <span class={`text-[9px] tracking-wider ${store.sttPanelOpen() ? 'text-cyan' : 'text-text-dim'}`}>
+            {store.sttPanelOpen() ? 'ON' : 'OFF'}
+          </span>
+        </button>
 
       </div>
       </Show>
@@ -2100,16 +2121,6 @@ const StatCard: Component<{ label: string; value: string; unit: string; valueCol
 );
 
 export const SignalPanel: Component = () => {
-  const toggleStt = () => {
-    const next = !store.sttPanelOpen();
-    if (next) {
-      if (store.decoderPanelOpen()) engine.setDecoder('');
-      store.setAnalysisPanelOpen(false);
-      store.setDecoderPanelOpen(false);
-    }
-    store.setSttPanelOpen(next);
-  };
-
   // Peak hold: tracks the highest level and decays slowly (ghost needle)
   let peakPct = 0;
   let peakDecayTimer: ReturnType<typeof setInterval> | undefined;
@@ -2813,7 +2824,11 @@ export const SignalPanel: Component = () => {
     ctx.lineTo(cx + peakLen * Math.cos(peakAngle), cy + peakLen * Math.sin(peakAngle));
     ctx.lineTo(cx + 7 * Math.cos(peakAngle - Math.PI / 2), cy + 7 * Math.sin(peakAngle - Math.PI / 2));
     ctx.closePath();
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.18)';
+    // On the near-black Neon face a dark ghost needle disappears; use a
+    // translucent white peak marker there instead.
+    ctx.fillStyle = currentTheme === 'neon'
+      ? 'rgba(255, 255, 255, 0.28)'
+      : 'rgba(0, 0, 0, 0.18)';
     ctx.fill();
 
     // ── 5-second max marker ──
@@ -2824,7 +2839,9 @@ export const SignalPanel: Component = () => {
       ctx.beginPath();
       ctx.moveTo(cx + (outerR + 5) * cosM, cy + (outerR + 5) * sinM);
       ctx.lineTo(cx + (outerR - 9) * cosM, cy + (outerR - 9) * sinM);
-      ctx.strokeStyle = '#111';
+      ctx.strokeStyle = currentTheme === 'neon'
+        ? 'rgba(255, 255, 255, 0.65)'
+        : '#111';
       ctx.lineWidth = 1.2;
       ctx.lineCap = 'round';
       ctx.stroke();
@@ -3104,16 +3121,6 @@ export const SignalPanel: Component = () => {
           </span>
         </button>
 
-        <button
-          class={`mt-1 mil-btn flex-row w-full items-center justify-between ${store.sttPanelOpen() ? 'active' : ''}`}
-          onClick={toggleStt}
-          title="Show or hide the browser Whisper speech-to-text workspace below the waterfall"
-        >
-          <span>Speech to Text</span>
-          <span class={`text-[9px] tracking-wider ${store.sttPanelOpen() ? 'text-cyan' : 'text-text-dim'}`}>
-            {store.sttPanelOpen() ? 'ON' : 'OFF'}
-          </span>
-        </button>
       </div>
       </Show>
     </div>

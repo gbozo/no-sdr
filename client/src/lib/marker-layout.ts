@@ -92,10 +92,16 @@ export function assignRows<T extends RowItem>(items: T[], occupied: RowItem[] = 
   // Local bookmarks and the live satellite marker claim their space first.
   // They are yours and there are a handful; a published bookmark 3 px away
   // should be the one that gives way.
+  const isTracked = (item: T) => (item as any).item?.tracked === true;
   const priority = (item: T) => {
     const source = (item as any).item?.source;
     return source === 'local' || source === 'satellite';
   };
+  // The tracked satellite is the one marker that must never be dropped by
+  // collision with the optional satellite roster.
+  for (const item of items) {
+    if (isTracked(item)) place(item);
+  }
   for (const item of items) {
     if (priority(item)) place(item);
   }

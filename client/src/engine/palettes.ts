@@ -216,3 +216,16 @@ export function getPalette(theme: WaterfallColorTheme): Palette {
 export function getPaletteNames(): WaterfallColorTheme[] {
   return ['classic', 'sdr', 'neon', 'turbo', 'viridis', 'hot', 'fire', 'ocean', 'grayscale', 'inferno', 'magma', 'plasma', 'radio'];
 }
+
+/**
+ * Sample a palette into CSS colours, low intensity first. Used by the UI to
+ * render accurate palette previews without duplicating the stop tables.
+ */
+export function getPaletteCssStops(theme: WaterfallColorTheme, count = 9): string[] {
+  const palette = getPalette(theme);
+  const steps = Math.max(2, Math.floor(count));
+  return Array.from({ length: steps }, (_, i) => {
+    const [r, g, b] = palette[Math.round((i / (steps - 1)) * 255)];
+    return `rgb(${r}, ${g}, ${b})`;
+  });
+}

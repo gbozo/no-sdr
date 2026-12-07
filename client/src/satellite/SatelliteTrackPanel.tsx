@@ -236,11 +236,12 @@ const SatelliteTrackPanel: Component = () => {
                   </button>
                   <button
                     type="button"
-                    class="text-[9px] font-mono text-text-dim hover:text-amber px-1"
+                    class="mil-btn flex-1 text-[9px]"
                     onClick={() => {
                       store.setSatelliteTrack(null);
                       store.setSatelliteFollow(false);
                     }}
+                    title="Stop tracking this satellite"
                   >
                     Stop
                   </button>
