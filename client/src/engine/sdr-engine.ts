@@ -160,6 +160,28 @@ class SincUpsampler {
   }
 }
 
+/**
+ * Experimental: render the waterfall worker at the full dongle span and apply
+ * zoom/pan as a CSS transform on the canvas layer. Disables worker re-zoom and
+ * history prefill (the full-span bitmap already contains every column).
+ */
+export const WATERFALL_CSS_ZOOM = true;
+
+/**
+ * Full-span waterfall columns. With CSS zoom this is the real source
+ * resolution: render up to the FFT bin count (capped to keep memory/CPU sane)
+ * and let the browser downscale to the CSS width at normal zoom.
+ */
+const WATERFALL_RENDER_MIN_PX = 4096;
+const WATERFALL_RENDER_MAX_PX = 8192;
+
+function waterfallRenderWidth(cssWidth: number): number {
+  const bins = Math.max(1, store.fftSize() || WATERFALL_RENDER_MIN_PX);
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const wanted = Math.max(Math.max(1, cssWidth) * dpr, WATERFALL_RENDER_MIN_PX);
+  return Math.max(1, Math.round(Math.min(bins, WATERFALL_RENDER_MAX_PX, wanted)));
+}
+
 export class SdrEngine {
   private ws: WebSocket | null = null;
   // Cloudflare edge FFT transport. Control/audio stay on `ws`; only spectrum
@@ -172,6 +194,8 @@ export class SdrEngine {
   private fftSource: 'origin' | 'edge' = 'origin';
   private edgeInfoLoaded = false;
   private originFftDongle = '';
+  /** Last requested sharp-overlay state, replayed when the worker is (re)born. */
+  private waterfallDetailState = { active: false, start: 0, end: 1 };
   // Waterfall is now rendered by a dedicated Worker via OffscreenCanvas.
   // The main thread keeps a reference to the canvas element only.
   private waterfallWorker: Worker | null = null;
@@ -532,7 +556,11 @@ export class SdrEngine {
     return { left: resLeft, right: resRight };
   }
 
-  attachCanvases(waterfallCanvas: HTMLCanvasElement, spectrumCanvas: HTMLCanvasElement): void {
+  attachCanvases(
+    waterfallCanvas: HTMLCanvasElement,
+    spectrumCanvas: HTMLCanvasElement,
+    detailCanvas?: HTMLCanvasElement,
+  ): void {
     this.waterfallCanvas = waterfallCanvas;
     this.spectrumCanvas = spectrumCanvas;
 
@@ -565,19 +593,44 @@ export class SdrEngine {
       return;
     }
     const rect = waterfallCanvas.getBoundingClientRect();
+    const cssW = Math.round(rect.width) || waterfallCanvas.clientWidth;
+    const cssH = Math.round(rect.height) || waterfallCanvas.clientHeight;
+    const detailW = Math.max(1, Math.min(4096, Math.round(cssW * Math.min(2, window.devicePixelRatio || 1))));
+    const transfers: Transferable[] = [offscreen];
+
+    let detailOffscreen: OffscreenCanvas | null = null;
+    if (detailCanvas) {
+      try {
+        detailOffscreen = detailCanvas.transferControlToOffscreen();
+        transfers.push(detailOffscreen);
+      } catch (err) {
+        console.warn('[sdr] detail waterfall transferControlToOffscreen() failed:', err);
+      }
+    }
+
     this.waterfallWorker.postMessage(
       {
         type: 'init',
         canvas: offscreen,
-        width:  Math.round(rect.width)  || waterfallCanvas.clientWidth,
-        height: Math.round(rect.height) || waterfallCanvas.clientHeight,
+        width:  waterfallRenderWidth(cssW),
+        height: cssH,
+        detailCanvas: detailOffscreen ?? undefined,
+        detailWidth: detailW,
+        detailHeight: cssH,
         theme:  store.waterfallTheme(),
         minDb:  store.waterfallMin(),
         maxDb:  store.waterfallMax(),
         gamma:  store.waterfallGamma(),
       },
-      [offscreen],
+      transfers,
     );
+
+    // Restore the settled-view overlay if it was requested before this worker
+    // existed (initial mount or a remount).
+    this.waterfallWorker.postMessage({
+      type: 'detail',
+      ...this.waterfallDetailState,
+    });
 
     // FFT decode -> waterfall worker direct pipe. Rows no longer round-trip
     // through the main thread, so UI work (tuning, panels, DOM) cannot stall
@@ -2804,29 +2857,46 @@ export class SdrEngine {
     const [lo, hi] = normalizeSpectrumZoom(start, end);
     store.setSpectrumZoom([lo, hi]);
     this.spectrumWorker?.postMessage({ type: 'set-zoom', start: lo, end: hi });
-    this.waterfallWorker?.postMessage({ type: 'set-zoom', start: lo, end: hi });
-    // Defer waterfall prefill to next rAF — multiple wheel events within one
-    // frame collapse into a single redraw instead of blocking on every tick.
-    this.scheduleWaterfallPrefill();
+    if (!WATERFALL_CSS_ZOOM) {
+      this.waterfallWorker?.postMessage({ type: 'set-zoom', start: lo, end: hi });
+      // Defer waterfall prefill to next rAF — multiple wheel events within one
+      // frame collapse into a single redraw instead of blocking on every tick.
+      this.scheduleWaterfallPrefill();
+    }
   }
 
   resetSpectrumZoom(): void {
     store.setSpectrumZoom([0, 1]);
     this.spectrumWorker?.postMessage({ type: 'reset-zoom' });
-    this.waterfallWorker?.postMessage({ type: 'reset-zoom' });
-    this.scheduleWaterfallPrefill();
+    if (!WATERFALL_CSS_ZOOM) {
+      this.waterfallWorker?.postMessage({ type: 'reset-zoom' });
+      this.scheduleWaterfallPrefill();
+    }
   }
 
   beginWaterfallPan(): void {
+    if (WATERFALL_CSS_ZOOM) return;
     this.waterfallWorker?.postMessage({ type: 'begin-pan' });
   }
 
   drawWaterfallPan(): void {
+    if (WATERFALL_CSS_ZOOM) return;
     this.waterfallWorker?.postMessage({ type: 'draw-pan' });
   }
 
   endWaterfallPan(): void {
+    if (WATERFALL_CSS_ZOOM) return;
     this.waterfallWorker?.postMessage({ type: 'end-pan' });
+  }
+
+  /**
+   * Sharp display-resolution overlay for the settled view. When enabled the
+   * worker bootstraps it from the full-span canvas and then appends new rows
+   * rendered directly from the FFT bins at the viewport resolution.
+   */
+  setWaterfallDetail(active: boolean, start = 0, end = 1): void {
+    this.waterfallDetailState = { active, start, end };
+    this.waterfallWorker?.postMessage({ type: 'detail', active, start, end });
   }
 
   /** Latest decoded FFT frame, for decoder-specific zoom displays. */
@@ -3098,7 +3168,13 @@ export class SdrEngine {
       const w = Math.round(rect.width);
       const h = Math.round(rect.height);
       if (w > 0 && h > 0) {
-        this.waterfallWorker.postMessage({ type: 'resize', width: w, height: h });
+        this.waterfallWorker.postMessage({
+          type: 'resize',
+          width: waterfallRenderWidth(w),
+          height: h,
+          detailWidth: Math.max(1, Math.min(4096, Math.round(w * Math.min(2, window.devicePixelRatio || 1)))),
+          detailHeight: h,
+        });
       }
     }
     if (this.spectrumCanvas && this.spectrumWorker) {

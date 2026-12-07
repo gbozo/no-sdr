@@ -222,6 +222,60 @@ let zoomStart = 0;
 let zoomEnd = 1;
 let rowImageData: ImageData | null = null;
 
+// Sharp settled-view overlay. The base canvas is the full-span, CSS-zoomed
+// bitmap; this second canvas is rendered at display resolution for the current
+// zoom window and only shown once the view stops moving.
+let dctx: OffscreenCanvasRenderingContext2D | null = null;
+let dw = 0;
+let dh = 0;
+let detailActive = false;
+let detailStart = 0;
+let detailEnd = 1;
+let detailRowImageData: ImageData | null = null;
+
+// Quantized FFT-bin ring for the sharp overlay. One byte per bin, sized to the
+// visible detail height (byte-capped so huge FFT sizes stay bounded). This is
+// what lets a settled view be redrawn sharply from history, not just from the
+// base canvas pixels.
+const RING_MIN_DB = -140;
+const RING_MAX_DB = 10;
+const RING_RANGE = RING_MAX_DB - RING_MIN_DB;
+const RING_MAX_BYTES = 64 * 1024 * 1024;
+let ringData: Uint8Array | null = null;
+let ringBins = 0;
+let ringCapacity = 0;
+let ringHead = 0;
+let ringCount = 0;
+
+function ensureRing(rows: number, bins: number): void {
+  if (!(bins > 0)) return;
+  const cap = Math.max(
+    1,
+    Math.min(Math.max(1, Math.floor(rows)), Math.floor(RING_MAX_BYTES / bins) || 1),
+  );
+  if (cap === ringCapacity && bins === ringBins) return;
+  ringCapacity = cap;
+  ringBins = bins;
+  ringData = new Uint8Array(cap * bins);
+  ringHead = 0;
+  ringCount = 0;
+}
+
+function pushRing(fftData: Float32Array): void {
+  if (!dctx) return;
+  ensureRing(dh, fftData.length);
+  if (!ringData || ringBins === 0) return;
+  const off = ringHead * ringBins;
+  const inv = 255 / RING_RANGE;
+  for (let i = 0; i < ringBins; i++) {
+    let t = (fftData[i] - RING_MIN_DB) * inv;
+    t = t < 0 ? 0 : t > 255 ? 255 : t;
+    ringData[off + i] = Math.round(t);
+  }
+  ringHead = (ringHead + 1) % ringCapacity;
+  if (ringCount < ringCapacity) ringCount++;
+}
+
 // Pan snapshot — preserves full-view waterfall during pan for stale display
 let panSnapshot: OffscreenCanvas | null = null;
 
@@ -235,6 +289,9 @@ function drawRow(fftData: Float32Array): void {
 
   const range = maxDb - minDb;
   if (range === 0) return;
+
+  // Keep quantized history for the sharp settled-view overlay.
+  pushRing(fftData);
 
   // GPU-side scroll (avoids CPU readback of entire canvas)
   ctx.drawImage(ctx.canvas, 0, 1);
@@ -276,6 +333,124 @@ function drawRow(fftData: Float32Array): void {
   }
 
   ctx.putImageData(rowImageData, 0, 0);
+
+  if (detailActive) drawDetailRow(fftData);
+}
+
+/** Overlay row at display resolution for the settled view window. */
+function drawDetailRow(fftData: Float32Array): void {
+  if (!dctx || fftData.length === 0 || dw < 1 || dh < 2) return;
+
+  const range = maxDb - minDb;
+  if (range === 0) return;
+
+  dctx.drawImage(dctx.canvas, 0, 1);
+
+  if (!detailRowImageData || detailRowImageData.width !== dw) {
+    detailRowImageData = dctx.createImageData(dw, 1);
+  }
+
+  const pixels = detailRowImageData.data;
+  const bins = fftData.length;
+  const viewStart = detailStart * bins;
+  const viewEnd   = detailEnd   * bins;
+  const viewBins  = viewEnd - viewStart;
+  const binsPerPx = viewBins / dw;
+
+  for (let x = 0; x < dw; x++) {
+    const binF = viewStart + (x / (dw - 1)) * (viewBins - 1);
+    let db: number;
+    if (binsPerPx <= 1) {
+      const lo = Math.floor(binF);
+      const hi = Math.min(lo + 1, bins - 1);
+      db = fftData[lo] + (binF - lo) * (fftData[hi] - fftData[lo]);
+    } else {
+      const bs = Math.max(0, Math.floor(binF));
+      const be = Math.min(bins, Math.ceil(binF + binsPerPx));
+      db = fftData[bs];
+      for (let b = bs + 1; b < be; b++) if (fftData[b] > db) db = fftData[b];
+    }
+
+    const normalized = (db - minDb) / range;
+    const palIdx = Math.max(0, Math.min(255, Math.round(Math.pow(Math.max(0, normalized), gamma) * 255)));
+    const color  = palette[palIdx];
+    const offset = x * 4;
+    pixels[offset]     = color[0];
+    pixels[offset + 1] = color[1];
+    pixels[offset + 2] = color[2];
+    pixels[offset + 3] = 255;
+  }
+
+  dctx.putImageData(detailRowImageData, 0, 0);
+}
+
+/** Copy the existing full-span history into the detail canvas once, so the
+ *  overlay is complete the moment it appears. */
+function bootstrapDetail(): void {
+  if (!ctx || !dctx) return;
+  const W = ctx.canvas.width;
+  const H = ctx.canvas.height;
+  const sx = Math.max(0, Math.min(W, detailStart * W));
+  const sw = Math.max(1, (detailEnd - detailStart) * W);
+  dctx.clearRect(0, 0, dw, dh);
+  dctx.drawImage(ctx.canvas, sx, 0, sw, H, 0, 0, dw, dh);
+  detailRowImageData = null;
+}
+
+/** Overwrite the top rows of the detail canvas with the quantized bin ring at
+ *  the current view. Newest row goes at the top, matching the base canvas. */
+function redrawDetailFromRing(): void {
+  if (!dctx || !ringData || !ringBins || ringCount === 0) return;
+
+  const rows = Math.min(dh, ringCount);
+  const viewStart = detailStart * ringBins;
+  const viewEnd   = detailEnd   * ringBins;
+  const viewBins  = viewEnd - viewStart;
+  const binsPerPx = viewBins / Math.max(1, dw);
+  const range = maxDb - minDb;
+  if (range === 0) return;
+
+  const img = dctx.createImageData(dw, rows);
+  const pixels = img.data;
+  const scale = RING_RANGE / 255;
+
+  for (let row = 0; row < rows; row++) {
+    const ringIdx = (ringHead - 1 - row + ringCapacity) % ringCapacity;
+    const src = ringIdx * ringBins;
+    const rowOffset = row * dw * 4;
+
+    for (let x = 0; x < dw; x++) {
+      const binF = viewStart + (x / (dw - 1)) * (viewBins - 1);
+      let u8: number;
+      if (binsPerPx <= 1) {
+        const lo = Math.floor(binF);
+        const hi = Math.min(lo + 1, ringBins - 1);
+        const a = ringData[src + lo];
+        const b = ringData[src + hi];
+        u8 = Math.round(a + (binF - lo) * (b - a));
+      } else {
+        const bs = Math.max(0, Math.floor(binF));
+        const be = Math.min(ringBins, Math.ceil(binF + binsPerPx));
+        u8 = ringData[src + bs];
+        for (let k = bs + 1; k < be; k++) {
+          const v = ringData[src + k];
+          if (v > u8) u8 = v;
+        }
+      }
+
+      const db = RING_MIN_DB + u8 * scale;
+      const normalized = (db - minDb) / range;
+      const palIdx = Math.max(0, Math.min(255, Math.round(Math.pow(Math.max(0, normalized), gamma) * 255)));
+      const color = palette[palIdx];
+      const o = rowOffset + x * 4;
+      pixels[o]     = color[0];
+      pixels[o + 1] = color[1];
+      pixels[o + 2] = color[2];
+      pixels[o + 3] = 255;
+    }
+  }
+
+  dctx.putImageData(img, 0, 0);
 }
 
 function prefillFromBuffer(frames: Float32Array[]): void {
@@ -383,6 +558,16 @@ function handleMessage(msg: any): void {
       maxDb  = msg.maxDb  ?? -10;
       gamma  = msg.gamma  ?? 1.0;
       palette = getPalette(msg.theme ?? 'turbo');
+
+      if (msg.detailCanvas) {
+        const dc = msg.detailCanvas as OffscreenCanvas;
+        dw = Math.max(1, msg.detailWidth ?? msg.width);
+        dh = Math.max(1, msg.detailHeight ?? msg.height);
+        dc.width = dw;
+        dc.height = dh;
+        dctx = dc.getContext('2d') as OffscreenCanvasRenderingContext2D;
+        detailRowImageData = null;
+      }
       break;
     }
 
@@ -429,6 +614,32 @@ function handleMessage(msg: any): void {
 
     case 'resize': {
       resize(msg.width as number, msg.height as number);
+      if (dctx && msg.detailWidth && msg.detailHeight) {
+        dw = Math.max(1, msg.detailWidth as number);
+        dh = Math.max(1, msg.detailHeight as number);
+        dctx.canvas.width = dw;
+        dctx.canvas.height = dh;
+        detailRowImageData = null;
+        if (ringBins > 0) ensureRing(dh, ringBins);
+        if (detailActive) {
+          bootstrapDetail();
+          redrawDetailFromRing();
+        }
+      }
+      break;
+    }
+
+    case 'detail': {
+      if (!dctx) break;
+      if (msg.active) {
+        [detailStart, detailEnd] = normalizeSpectrumZoom(msg.start, msg.end);
+        detailActive = true;
+        bootstrapDetail();
+        redrawDetailFromRing();
+      } else {
+        detailActive = false;
+        dctx.clearRect(0, 0, dw, dh);
+      }
       break;
     }
 

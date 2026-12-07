@@ -2,8 +2,8 @@
 // node-sdr — Waterfall + Spectrum Component
 // ============================================================
 
-import { Component, onMount, onCleanup, Show, createSignal, For, createMemo } from 'solid-js';
-import { engine } from '../engine/sdr-engine.js';
+import { Component, onMount, onCleanup, Show, createSignal, For, createMemo, createEffect } from 'solid-js';
+import { engine, WATERFALL_CSS_ZOOM } from '../engine/sdr-engine.js';
 import { store } from '../store/index.js';
 import { DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
 import MarkerBar, { MARKER_BAR_HEIGHT } from './MarkerBar.js';
@@ -57,8 +57,37 @@ const SignalFillIcon: Component<{ mode: 'off' | 'solid' | 'gradient' }> = (props
 
 const WaterfallDisplay: Component = () => {
   let waterfallRef!: HTMLCanvasElement;
+  let waterfallDetailRef!: HTMLCanvasElement;
+  let waterfallViewportRef!: HTMLDivElement;
   let spectrumRef!: HTMLCanvasElement;
   let containerRef!: HTMLDivElement;
+  const [detailActive, setDetailActive] = createSignal(false);
+
+  // Full-span waterfall bitmap + CSS zoom/pan. Keeping the worker at 0..1 means
+  // the canvas never has to be cleared and re-prefilled when the view moves.
+  const waterfallTransform = () => {
+    const [zs, ze] = store.spectrumZoom();
+    const span = Math.max(1e-6, ze - zs);
+    const scale = 1 / span;
+    return `translateX(${(-zs * scale * 100).toFixed(6)}%) scaleX(${scale.toFixed(6)})`;
+  };
+
+  // While the view is moving, show only the CSS-transformed full-span bitmap.
+  // Once it has been still for a moment, let the worker overlay a canvas
+  // rendered at display resolution for the settled window.
+  createEffect(() => {
+    const [zs, ze] = store.spectrumZoom();
+    engine.setWaterfallDetail(false);
+    setDetailActive(false);
+    if (!WATERFALL_CSS_ZOOM) return;
+
+    const timer = window.setTimeout(() => {
+      engine.setWaterfallDetail(true, zs, ze);
+      setDetailActive(true);
+    }, 180);
+    onCleanup(() => clearTimeout(timer));
+  });
+  onCleanup(() => engine.setWaterfallDetail(false));
 
   // Spectrum plot height is user-resizable by dragging the frequency ruler.
   const SCALE_H = 26;
@@ -182,7 +211,7 @@ const WaterfallDisplay: Component = () => {
   };
 
   onMount(() => {
-    engine.attachCanvases(waterfallRef, spectrumRef);
+    engine.attachCanvases(waterfallRef, spectrumRef, waterfallDetailRef);
 
     // Apply persisted spectrum/display settings to the renderers immediately
     // after canvases are attached — without this the engine uses its own defaults
@@ -344,10 +373,10 @@ const WaterfallDisplay: Component = () => {
   let activeSurface: HTMLElement | null = null;
   let activeRect: DOMRect | null = null;
 
-  const surfaceMouseDown = (e: MouseEvent, el: HTMLElement) => {
+  const surfaceMouseDown = (e: MouseEvent, el: HTMLElement, geomEl: HTMLElement = el) => {
     e.preventDefault();
     activeSurface = el;
-    activeRect = el.getBoundingClientRect();
+    activeRect = geomEl.getBoundingClientRect();
     const rx = surfaceRelX(e, el, activeRect);
     // Middle-click or Shift+left-click → pan
     if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
@@ -385,10 +414,10 @@ const WaterfallDisplay: Component = () => {
     }
   };
 
-  const surfaceMouseMove = (e: MouseEvent, el: HTMLElement) => {
+  const surfaceMouseMove = (e: MouseEvent, el: HTMLElement, geomEl: HTMLElement = el) => {
     setCursorX(e.clientX);
     setCursorY(e.clientY);
-    const rect = activeSurface === el && activeRect ? activeRect : el.getBoundingClientRect();
+    const rect = activeSurface === el && activeRect ? activeRect : geomEl.getBoundingClientRect();
     setHoverFreq(freqFromPoint(e.clientX, el, rect));
     if (rect.width > 0) {
       setHoverFrac((e.clientX - rect.left) / rect.width);
@@ -412,8 +441,8 @@ const WaterfallDisplay: Component = () => {
     }
   };
 
-  const surfaceMouseUp = async (e: MouseEvent, el: HTMLElement) => {
-    const rect = activeRect;
+  const surfaceMouseUp = async (e: MouseEvent, el: HTMLElement, geomEl: HTMLElement = el) => {
+    const rect = activeRect ?? geomEl.getBoundingClientRect();
     activeSurface = null;
     activeRect = null;
     // End pan
@@ -510,11 +539,11 @@ const WaterfallDisplay: Component = () => {
   };
 
   const handleSpectrumMouseDown = (e: MouseEvent) => surfaceMouseDown(e, spectrumRef);
-  const handleWaterfallMouseDown = (e: MouseEvent) => surfaceMouseDown(e, waterfallRef);
+  const handleWaterfallMouseDown = (e: MouseEvent) => surfaceMouseDown(e, waterfallRef, waterfallViewportRef);
   const handleSpectrumMouseMove = (e: MouseEvent) => surfaceMouseMove(e, spectrumRef);
-  const handleWaterfallMouseMove = (e: MouseEvent) => surfaceMouseMove(e, waterfallRef);
+  const handleWaterfallMouseMove = (e: MouseEvent) => surfaceMouseMove(e, waterfallRef, waterfallViewportRef);
   const handleSpectrumMouseUp = (e: MouseEvent) => surfaceMouseUp(e, spectrumRef);
-  const handleWaterfallMouseUp = (e: MouseEvent) => surfaceMouseUp(e, waterfallRef);
+  const handleWaterfallMouseUp = (e: MouseEvent) => surfaceMouseUp(e, waterfallRef, waterfallViewportRef);
   const handleSpectrumWheel = (e: WheelEvent) => surfaceWheel(e, spectrumRef);
   const handleWaterfallWheel = (e: WheelEvent) => surfaceWheel(e, waterfallRef);
 
@@ -556,10 +585,10 @@ const WaterfallDisplay: Component = () => {
   const pinchDist = (t0: Touch, t1: Touch) =>
     Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
 
-  const surfaceTouchStart = (e: TouchEvent, el: HTMLElement) => {
+  const surfaceTouchStart = (e: TouchEvent, el: HTMLElement, geomEl: HTMLElement = el) => {
     if (e.touches.length === 1) {
       activeSurface = el;
-      activeRect = el.getBoundingClientRect();
+      activeRect = geomEl.getBoundingClientRect();
       const relX = touchRelX(e.touches[0], el, activeRect);
       touchPinchDist = null;
       touchPinchMid  = null;
@@ -593,7 +622,7 @@ const WaterfallDisplay: Component = () => {
     }
   };
 
-  const surfaceTouchMove = (e: TouchEvent, el: HTMLElement) => {
+  const surfaceTouchMove = (e: TouchEvent, el: HTMLElement, geomEl: HTMLElement = el) => {
     const [zs, ze] = store.spectrumZoom();
     const span = ze - zs;
     if (touchTune && e.touches.length === 1) {
@@ -602,7 +631,7 @@ const WaterfallDisplay: Component = () => {
       return;
     }
     if (e.touches.length === 1 && touchPanAnchor !== null) {
-      const rx = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : null);
+      const rx = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : geomEl.getBoundingClientRect());
       pan((touchPanAnchor - rx) * span);
       touchPanAnchor = rx;
       engine.drawWaterfallPan();
@@ -623,7 +652,7 @@ const WaterfallDisplay: Component = () => {
     }
   };
 
-  const surfaceTouchEnd = (e: TouchEvent, el: HTMLElement) => {
+  const surfaceTouchEnd = (e: TouchEvent, el: HTMLElement, geomEl: HTMLElement = el) => {
     if (e.touches.length === 0) {
       activeSurface = null;
       activeRect = null;
@@ -658,16 +687,16 @@ const WaterfallDisplay: Component = () => {
       touchTune = false;
       touchPinchDist = null;
       touchPinchMid  = null;
-      touchPanAnchor = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : null);
+      touchPanAnchor = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : geomEl.getBoundingClientRect());
     }
   };
 
   const handleSpectrumTouchStart = (e: TouchEvent) => surfaceTouchStart(e, spectrumRef);
-  const handleWaterfallTouchStart = (e: TouchEvent) => surfaceTouchStart(e, waterfallRef);
+  const handleWaterfallTouchStart = (e: TouchEvent) => surfaceTouchStart(e, waterfallRef, waterfallViewportRef);
   const handleSpectrumTouchMove = (e: TouchEvent) => surfaceTouchMove(e, spectrumRef);
-  const handleWaterfallTouchMove = (e: TouchEvent) => surfaceTouchMove(e, waterfallRef);
+  const handleWaterfallTouchMove = (e: TouchEvent) => surfaceTouchMove(e, waterfallRef, waterfallViewportRef);
   const handleSpectrumTouchEnd = (e: TouchEvent) => surfaceTouchEnd(e, spectrumRef);
-  const handleWaterfallTouchEnd = (e: TouchEvent) => surfaceTouchEnd(e, waterfallRef);
+  const handleWaterfallTouchEnd = (e: TouchEvent) => surfaceTouchEnd(e, waterfallRef, waterfallViewportRef);
 
   // ---- Toolbar helpers ----
 
@@ -868,19 +897,34 @@ const WaterfallDisplay: Component = () => {
       </div>
 
       {/* Waterfall */}
-      <div class="relative flex-1 min-h-[240px]">
-        <canvas
-          ref={waterfallRef!}
-          class={`absolute inset-0 w-full h-full ${surfaceCursor()}`}
-          style={{ 'touch-action': 'pan-y' }}
-          onMouseDown={handleWaterfallMouseDown}
-          onMouseMove={handleWaterfallMouseMove}
-          onMouseUp={handleWaterfallMouseUp}
-          onMouseLeave={handleMouseLeave}
-          onTouchStart={handleWaterfallTouchStart}
-          onTouchMove={handleWaterfallTouchMove}
-          onTouchEnd={handleWaterfallTouchEnd}
-        />
+      <div class="relative flex-1 min-h-[240px] overflow-hidden">
+        <div ref={waterfallViewportRef!} class="absolute inset-0 overflow-hidden">
+          <canvas
+            ref={waterfallRef!}
+            class={`absolute inset-0 w-full h-full ${surfaceCursor()}`}
+            style={{
+              'touch-action': 'pan-y',
+              transform: WATERFALL_CSS_ZOOM ? waterfallTransform() : undefined,
+              'transform-origin': '0 0',
+              'will-change': WATERFALL_CSS_ZOOM ? 'transform' : undefined,
+            }}
+            onMouseDown={handleWaterfallMouseDown}
+            onMouseMove={handleWaterfallMouseMove}
+            onMouseUp={handleWaterfallMouseUp}
+            onMouseLeave={handleMouseLeave}
+            onTouchStart={handleWaterfallTouchStart}
+            onTouchMove={handleWaterfallTouchMove}
+            onTouchEnd={handleWaterfallTouchEnd}
+          />
+          {/* Sharp settled-view overlay. Unscaled, display resolution, fed by
+              the worker once the CSS zoom stops moving. */}
+          <canvas
+            ref={waterfallDetailRef!}
+            class={`absolute inset-0 w-full h-full pointer-events-none ${
+              detailActive() ? 'opacity-100 transition-opacity duration-150' : 'opacity-0'
+            }`}
+          />
+        </div>
         {/* <div class="sdr-scanlines" /> */}
         <RdsOverlay />
 
