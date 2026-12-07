@@ -184,7 +184,7 @@ Embossed tactile buttons mimicking aviation hardware switches:
 │ • Demod      │ │ Canvas: OffscreenCanvas via Worker       │ │
 │ • Audio      │ │                                          │ │
 │ • NR/Filters │ ├──────────────────────────────────────────┤ │
-│ • Codec      │ │ Seek bar (20px)                          │ │
+│ • Codec      │ │                                          │ │
 │ • Admin      │ └──────────────────────────────────────────┘ │
 ├──────────────┴──────────────────────────────────────────────┤
 │ Footer (28px) — fixed                                        │

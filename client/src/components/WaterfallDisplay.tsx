@@ -2,11 +2,12 @@
 // node-sdr — Waterfall + Spectrum Component
 // ============================================================
 
-import { Component, onMount, onCleanup, Show, createSignal, For, createEffect, createMemo } from 'solid-js';
+import { Component, onMount, onCleanup, Show, createSignal, For, createMemo } from 'solid-js';
 import { engine } from '../engine/sdr-engine.js';
 import { store } from '../store/index.js';
 import { DEMOD_MODES, MIN_SPECTRUM_ZOOM_SPAN } from '~/shared';
 import MarkerBar, { MARKER_BAR_HEIGHT } from './MarkerBar.js';
+import TuningOverlay from './TuningOverlay.js';
 
 const SignalFillIcon: Component<{ mode: 'off' | 'solid' | 'gradient' }> = (props) => {
   if (props.mode === 'off') {
@@ -58,7 +59,6 @@ const WaterfallDisplay: Component = () => {
   let waterfallRef!: HTMLCanvasElement;
   let spectrumRef!: HTMLCanvasElement;
   let containerRef!: HTMLDivElement;
-  let tuneOverlayRef!: HTMLCanvasElement;
 
   // Spectrum plot height is user-resizable by dragging the frequency ruler.
   const SCALE_H = 26;
@@ -181,198 +181,6 @@ const WaterfallDisplay: Component = () => {
     return relX >= lo && relX <= hi;
   };
 
-  // Seek-back scrub
-  const [seekOffset, setSeekOffset] = createSignal(0);
-  const [bufferCount, setBufferCount] = createSignal(0);
-
-  // Waterfall drag-to-scrub state
-  // mousedown starts potential scrub; only activates after vertical threshold
-  let scrubAnchorY: number | null = null;        // clientY at mousedown
-  let scrubAnchorX: number | null = null;        // clientX at mousedown (to detect freq-click intent)
-  let scrubAnchorOffset = 0;                     // seekOffset value at drag start
-  const [isScrubbing, setIsScrubbing] = createSignal(false); // true once vertical threshold crossed
-
-  // Mobile history lever: a physical fader on the waterfall's right edge.
-  // Touching the waterfall itself scrolls the page on mobile, so this is the
-  // only scrub control there.
-  let leverRef: HTMLDivElement | undefined;
-  let leverDragging = false;
-  const LEVER_TRACK_TOP = 12;
-  const LEVER_TRACK_H = 136;
-  const LEVER_HANDLE_H = 18;
-  const leverTop = () => {
-    const total = bufferCount();
-    const pct = total > 0 ? 1 - seekOffset() / total : 1;
-    return LEVER_TRACK_TOP + pct * LEVER_TRACK_H - LEVER_HANDLE_H / 2;
-  };
-  const setLeverFromY = (clientY: number) => {
-    if (!leverRef || bufferCount() <= 0) return;
-    const rect = leverRef.getBoundingClientRect();
-    const pct = Math.max(
-      0,
-      Math.min(1, (clientY - rect.top - LEVER_TRACK_TOP) / LEVER_TRACK_H),
-    );
-    setSeekOffset(Math.round((1 - pct) * bufferCount()));
-  };
-  const handleLeverDown = (e: PointerEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    leverDragging = true;
-    setIsScrubbing(true);
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    setLeverFromY(e.clientY);
-  };
-  const handleLeverMove = (e: PointerEvent) => {
-    if (!leverDragging) return;
-    e.preventDefault();
-    setLeverFromY(e.clientY);
-  };
-  const handleLeverUp = (e: PointerEvent) => {
-    if (!leverDragging) return;
-    leverDragging = false;
-    setIsScrubbing(false);
-    try {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {
-      /* already released */
-    }
-  };
-
-  // Tune indicator overlay — drawn on a separate transparent canvas layered over the waterfall.
-  // Redraws reactively whenever tune offset, bandwidth, sample rate, or zoom changes.
-  // This avoids compositing artefacts on the worker-owned waterfall canvas.
-  createEffect(() => {
-    const canvas = tuneOverlayRef;
-    if (!canvas) return;
-
-    const tuneOffset  = store.tuneOffset();
-    const bandwidth   = store.bandwidth();
-    const sampleRate  = store.sampleRate();
-    const sideband    = DEMOD_MODES[store.mode()]?.sideband ?? 'both';
-    const [zs, ze]    = store.spectrumZoom();
-    const decoderMode = store.decoderMode();
-    const decoderWindow = store.decoderWindow();
-    const centerFrequency = store.centerFrequency();
-    // ACARS AFC moves the actual capture/demod centre off the dial.
-    const acarsAfc = decoderMode === 'acars' ? (store.acarsStatus().afcHz ?? 0) : 0;
-
-    const w = canvas.offsetWidth;
-    const h = canvas.offsetHeight;
-    if (w < 1 || h < 1) return;
-
-    canvas.width  = w;
-    canvas.height = h;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.clearRect(0, 0, w, h);
-
-    // Compute center pixel and passband edges (zoom-aware). SSB places the
-    // dial/carrier at one edge; AM/FM/CW stay symmetric around the dial.
-    const viewSpan   = ze - zs;
-    const normFull   = (tuneOffset / sampleRate) + 0.5;
-    const normZoomed = (normFull - zs) / viewSpan;
-    const centerX    = normZoomed * w;
-    const bwPx       = ((bandwidth / sampleRate) / viewSpan) * w;
-    let left: number;
-    let right: number;
-    if (sideband === 'upper') {
-      left = centerX;
-      right = centerX + bwPx;
-    } else if (sideband === 'lower') {
-      left = centerX - bwPx;
-      right = centerX;
-    } else {
-      left = centerX - bwPx / 2;
-      right = centerX + bwPx / 2;
-    }
-
-    // Bandwidth edge lines (yellow-ish, matching spectrum.ts)
-    ctx.strokeStyle = 'rgba(255, 0, 255, 0.95)';
-    ctx.lineWidth   = 1;
-    ctx.setLineDash([]);
-    ctx.beginPath();
-    ctx.moveTo(left,  0); ctx.lineTo(left,  h);
-    ctx.moveTo(right, 0); ctx.lineTo(right, h);
-    ctx.stroke();
-
-    // Centre dashed line — electric magenta, sparse
-    ctx.strokeStyle = 'rgba(255, 0, 255, 0.9)';
-    ctx.lineWidth   = 1;
-    ctx.setLineDash([3, 9]);
-    ctx.beginPath();
-    ctx.moveTo(centerX, 0);
-    ctx.lineTo(centerX, h);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Wide acquisition window: the ACARS AFC can find a carrier anywhere in
-    // this band, so the operator does not need to fine-tune the dial.
-    const captureBw = decoderWindow?.captureBandwidthHz ?? 0;
-    if (decoderMode && decoderWindow && captureBw > 0 && sampleRate > 0) {
-      const xOfOffset = (offset: number) =>
-        ((((offset / sampleRate) + 0.5) - zs) / viewSpan) * w;
-      const half = captureBw / 2;
-      const captureCenter = decoderWindow.dialHz + acarsAfc;
-      const ca = xOfOffset(captureCenter - half - centerFrequency);
-      const cb = xOfOffset(captureCenter + half - centerFrequency);
-      const capLeft = Math.min(ca, cb);
-      const capRight = Math.max(ca, cb);
-      if (capRight >= 0 && capLeft <= w) {
-        ctx.fillStyle = 'rgba(74, 163, 255, 0.05)';
-        ctx.fillRect(capLeft, 0, capRight - capLeft, h);
-        ctx.strokeStyle = 'rgba(120, 205, 255, 0.5)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([5, 5]);
-        ctx.strokeRect(capLeft + 0.5, 0.5, Math.max(0, capRight - capLeft - 1), h - 1);
-        ctx.setLineDash([]);
-        ctx.fillStyle = 'rgba(150, 215, 255, 0.85)';
-        ctx.font = '9px monospace';
-        ctx.fillText(
-          `CAPTURE ${(captureBw / 1000).toFixed(0)} kHz`,
-          Math.max(2, capLeft + 4),
-          12,
-        );
-      }
-    }
-
-    // Exact RF window consumed by the active digital decoder. This can be
-    // wider or offset from the demodulator passband (e.g. an FT8 USB window).
-    if (decoderMode && decoderWindow && sampleRate > 0) {
-      const xOfOffset = (offset: number) =>
-        ((((offset / sampleRate) + 0.5) - zs) / viewSpan) * w;
-      const a = xOfOffset(decoderWindow.window.startHz + acarsAfc - centerFrequency);
-      const b = xOfOffset(decoderWindow.window.endHz + acarsAfc - centerFrequency);
-      const decoderLeft = Math.min(a, b);
-      const decoderRight = Math.max(a, b);
-
-      if (decoderRight >= 0 && decoderLeft <= w) {
-        ctx.fillStyle = 'rgba(74, 163, 255, 0.13)';
-        ctx.fillRect(decoderLeft, 0, decoderRight - decoderLeft, h);
-
-        ctx.strokeStyle = 'rgba(120, 205, 255, 0.9)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        ctx.moveTo(decoderLeft, 0);
-        ctx.lineTo(decoderLeft, h);
-        ctx.moveTo(decoderRight, 0);
-        ctx.lineTo(decoderRight, h);
-        ctx.stroke();
-
-        const decoderCenter = (decoderLeft + decoderRight) / 2;
-        ctx.strokeStyle = 'rgba(74, 163, 255, 0.7)';
-        ctx.setLineDash([2, 4]);
-        ctx.beginPath();
-        ctx.moveTo(decoderCenter, 0);
-        ctx.lineTo(decoderCenter, h);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-    }
-  });
-
   onMount(() => {
     engine.attachCanvases(waterfallRef, spectrumRef);
 
@@ -430,71 +238,24 @@ const WaterfallDisplay: Component = () => {
         }
       }
       engine.handleResize();
-      // Now the worker has real canvas dimensions — safe to send buffered history
-      engine.flushPendingHistory();
+      // Now the worker has real canvas dimensions.
       updateScrollable();
     });
 
-    // Poll buffer count so the scrub range max stays current
-    const bufferPoll = setInterval(() => setBufferCount(engine.fftBufferCount), 500);
-
-    // Attach passive:false for wheel events — touch is handled via JSX + touch-action:none CSS
+    // Attach passive:false for wheel events — touch is handled via JSX + touch-action CSS
     const wheelOpts = { passive: false } as AddEventListenerOptions;
     spectrumRef.addEventListener('wheel', handleSpectrumWheel as EventListener, wheelOpts);
     waterfallRef.addEventListener('wheel', handleWaterfallWheel as EventListener, wheelOpts);
 
-    // Global mouseup catches releases outside the waterfall canvas during a scrub drag
-    const handleGlobalMouseUp = (e: MouseEvent) => {
-      if (e.button !== 0) return;
-      const wasScrubbing = isScrubbing();
-      if (wasScrubbing || scrubAnchorY !== null) {
-        scrubAnchorY = null;
-        scrubAnchorX = null;
-        setIsScrubbing(false);
-        // Do NOT tune on out-of-canvas release — user was scrolling
-      }
-    };
-    // Global mousemove continues scrub when cursor leaves the canvas bounds
-    const handleGlobalMouseMove = (e: MouseEvent) => {
-      if (scrubAnchorY === null) return;
-      const dy = e.clientY - scrubAnchorY;
-      const dx = Math.abs(e.clientX - (scrubAnchorX ?? e.clientX));
-      if (!isScrubbing() && Math.abs(dy) >= SCRUB_THRESHOLD_PX && Math.abs(dy) > dx) {
-        setIsScrubbing(true);
-      }
-      if (isScrubbing()) {
-        const canvasH = waterfallRef?.getBoundingClientRect().height || 300;
-        const framesPerPx = bufferCount() / canvasH;
-        scrubAccum += -dy * framesPerPx;
-        const frames = Math.trunc(scrubAccum);
-        if (frames !== 0) {
-          scrubAccum -= frames;
-          const newOffset = Math.max(0, Math.min(bufferCount(), seekOffset() + frames));
-          setSeekOffset(newOffset);
-        }
-        scrubAnchorY = e.clientY;
-      }
-    };
-    document.addEventListener('mouseup', handleGlobalMouseUp);
-    document.addEventListener('mousemove', handleGlobalMouseMove);
-
     onCleanup(() => {
       observer.disconnect();
-      clearInterval(bufferPoll);
       if (plotResizeTimer !== null) {
         clearTimeout(plotResizeTimer);
         plotResizeTimer = null;
       }
       spectrumRef.removeEventListener('wheel', handleSpectrumWheel as EventListener, wheelOpts);
       waterfallRef.removeEventListener('wheel', handleWaterfallWheel as EventListener, wheelOpts);
-      document.removeEventListener('mouseup', handleGlobalMouseUp);
-      document.removeEventListener('mousemove', handleGlobalMouseMove);
     });
-  });
-
-  // Apply seek when offset changes
-  createEffect(() => {
-    engine.seekTo(seekOffset());
   });
 
   // ---- Frequency helpers ----
@@ -504,9 +265,9 @@ const WaterfallDisplay: Component = () => {
     return store.centerFrequency() + (zs + relX * (ze - zs) - 0.5) * store.sampleRate();
   };
 
-  const freqFromEvent = (e: MouseEvent): string => {
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const hz   = xFracToHz((e.clientX - rect.left) / rect.width);
+  const freqFromPoint = (clientX: number, el: HTMLElement, cached?: DOMRect | null): string => {
+    const rect = cached ?? el.getBoundingClientRect();
+    const hz   = xFracToHz((clientX - rect.left) / rect.width);
     const mhz  = hz / 1e6;
     if (mhz >= 1000) return `${(mhz / 1000).toFixed(4)} GHz`;
     if (mhz >= 1)    return `${mhz.toFixed(4)} MHz`;
@@ -525,14 +286,69 @@ const WaterfallDisplay: Component = () => {
     engine.setSpectrumZoom(ns, ne);
   };
 
-  // ---- Spectrum mouse handlers ----
+  // Coalesce continuous drag tuning to one NCO update per animation frame.
+  // Sending a full tune (and retuning audio) on every pointermove floods the
+  // main thread, stutters the waterfall and breaks up sound.
+  let pendingFineTuneHz: number | null = null;
+  let lastFineTuneHz: number | null = null;
+  let fineTuneRaf: number | null = null;
+  const scheduleFineTune = (offset: number) => {
+    pendingFineTuneHz = offset;
+    lastFineTuneHz = offset;
+    if (fineTuneRaf !== null) return;
+    fineTuneRaf = requestAnimationFrame(() => {
+      fineTuneRaf = null;
+      const hz = pendingFineTuneHz;
+      pendingFineTuneHz = null;
+      if (hz !== null) {
+        // Only the preview changes per frame; engine.fineTune commits the
+        // store/NCO at its own ~20 Hz cadence.
+        store.setTuningPreview(hz);
+        engine.fineTune(hz);
+      }
+    });
+  };
+  const flushFineTune = () => {
+    if (fineTuneRaf !== null) {
+      cancelAnimationFrame(fineTuneRaf);
+      fineTuneRaf = null;
+    }
+    // Use the last requested offset as well as a still-pending one: the rAF
+    // may already have applied a move whose wire send was throttled.
+    const hz = pendingFineTuneHz ?? lastFineTuneHz;
+    pendingFineTuneHz = null;
+    lastFineTuneHz = null;
+    if (hz !== null) engine.fineTune(hz, true);
+    store.setTuningPreview(null);
+  };
+  const cancelFineTune = () => {
+    if (fineTuneRaf !== null) {
+      cancelAnimationFrame(fineTuneRaf);
+      fineTuneRaf = null;
+    }
+    pendingFineTuneHz = null;
+    lastFineTuneHz = null;
+    store.setTuningPreview(null);
+  };
 
-  const spectrumRelX = (e: MouseEvent): number =>
-    Math.max(0, Math.min(1, (e.clientX - spectrumRef.getBoundingClientRect().left) / spectrumRef.getBoundingClientRect().width));
+  // ---- Shared surface interactions (spectrum + waterfall) ----
 
-  const handleSpectrumMouseDown = (e: MouseEvent) => {
+  const surfaceRelX = (e: MouseEvent, el: HTMLElement, cached?: DOMRect | null): number => {
+    const rect = cached ?? el.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  };
+
+  // The pointer stays inside one surface for the whole gesture, so its rect is
+  // stable. Cache it on mousedown and reuse it: re-reading layout after the
+  // dial digits changed forces a synchronous reflow on every pointer move.
+  let activeSurface: HTMLElement | null = null;
+  let activeRect: DOMRect | null = null;
+
+  const surfaceMouseDown = (e: MouseEvent, el: HTMLElement) => {
     e.preventDefault();
-    const rx = spectrumRelX(e);
+    activeSurface = el;
+    activeRect = el.getBoundingClientRect();
+    const rx = surfaceRelX(e, el, activeRect);
     // Middle-click or Shift+left-click → pan
     if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
       setPanAnchor(rx);
@@ -569,19 +385,19 @@ const WaterfallDisplay: Component = () => {
     }
   };
 
-  const handleSpectrumMouseMove = (e: MouseEvent) => {
+  const surfaceMouseMove = (e: MouseEvent, el: HTMLElement) => {
     setCursorX(e.clientX);
     setCursorY(e.clientY);
-    setHoverFreq(freqFromEvent(e));
-    const rect = spectrumRef?.getBoundingClientRect();
-    if (rect && rect.width > 0) {
+    const rect = activeSurface === el && activeRect ? activeRect : el.getBoundingClientRect();
+    setHoverFreq(freqFromPoint(e.clientX, el, rect));
+    if (rect.width > 0) {
       setHoverFrac((e.clientX - rect.left) / rect.width);
       setHoverActive(true);
     }
     if (isDragging()) {
-      setDragEnd(spectrumRelX(e));
+      setDragEnd(surfaceRelX(e, el, rect));
     } else if (panAnchor() !== null) {
-      const rx = spectrumRelX(e);
+      const rx = surfaceRelX(e, el, rect);
       const [zs, ze] = store.spectrumZoom();
       const span = ze - zs;
       // Pan by the fraction moved (in viewport space → band space)
@@ -592,14 +408,14 @@ const WaterfallDisplay: Component = () => {
       // Fine-tune: mouse delta * hz-per-px * fine factor = frequency nudge
       const dxPx = e.clientX - tuneBaseX();
       const deltaHz = Math.round(dxPx * fineTuneHzPerPx());
-      const newOffset = tuneBaseOffset() + deltaHz;
-      if (newOffset !== store.tuneOffset()) {
-        engine.tune(newOffset);
-      }
+      scheduleFineTune(tuneBaseOffset() + deltaHz);
     }
   };
 
-  const handleSpectrumMouseUp = async (e: MouseEvent) => {
+  const surfaceMouseUp = async (e: MouseEvent, el: HTMLElement) => {
+    const rect = activeRect;
+    activeSurface = null;
+    activeRect = null;
     // End pan
     if (panAnchor() !== null) {
       setPanAnchor(null);
@@ -610,7 +426,7 @@ const WaterfallDisplay: Component = () => {
       // Range-select drag → zoom
       setIsDragging(false);
       const ds = dragStart()!;
-      const de = spectrumRelX(e);
+      const de = surfaceRelX(e, el, rect);
       const lo = Math.min(ds, de);
       const hi = Math.max(ds, de);
       if (hi - lo > 0.01) {
@@ -625,6 +441,7 @@ const WaterfallDisplay: Component = () => {
 
     const mode = tuneMode();
     if (mode !== null && e.button === 0) {
+      flushFineTune();
       // Pure click inside band (no drag) → nudge toward clicked position,
       // scaled by how far from center the click landed (0 = center → tiny step,
       // 1 = band edge → full step equal to half the bandwidth).
@@ -658,8 +475,8 @@ const WaterfallDisplay: Component = () => {
     }
   };
 
-  // Mouse wheel on spectrum — zoom (vertical) or pan (Shift+wheel or horizontal)
-  const handleSpectrumWheel = (e: WheelEvent) => {
+  // Mouse wheel — zoom (vertical) or pan (Shift+wheel or horizontal)
+  const surfaceWheel = (e: WheelEvent, el: HTMLElement) => {
     e.preventDefault();
     const [zs, ze] = store.spectrumZoom();
     const span = ze - zs;
@@ -674,7 +491,7 @@ const WaterfallDisplay: Component = () => {
     }
 
     // Vertical scroll → zoom centred on cursor
-    const rect   = spectrumRef.getBoundingClientRect();
+    const rect   = el.getBoundingClientRect();
     const pivot  = (e.clientX - rect.left) / rect.width;
     const zoom   = Math.pow(1.002, rawDelta);
     const newSpan = Math.min(1, Math.max(MIN_SPECTRUM_ZOOM_SPAN, span * zoom));
@@ -692,9 +509,18 @@ const WaterfallDisplay: Component = () => {
     engine.setSpectrumZoom(newStart, newEnd);
   };
 
-  // const handleSpectrumDblClick = () => engine.resetSpectrumZoom();
+  const handleSpectrumMouseDown = (e: MouseEvent) => surfaceMouseDown(e, spectrumRef);
+  const handleWaterfallMouseDown = (e: MouseEvent) => surfaceMouseDown(e, waterfallRef);
+  const handleSpectrumMouseMove = (e: MouseEvent) => surfaceMouseMove(e, spectrumRef);
+  const handleWaterfallMouseMove = (e: MouseEvent) => surfaceMouseMove(e, waterfallRef);
+  const handleSpectrumMouseUp = (e: MouseEvent) => surfaceMouseUp(e, spectrumRef);
+  const handleWaterfallMouseUp = (e: MouseEvent) => surfaceMouseUp(e, waterfallRef);
+  const handleSpectrumWheel = (e: WheelEvent) => surfaceWheel(e, spectrumRef);
+  const handleWaterfallWheel = (e: WheelEvent) => surfaceWheel(e, waterfallRef);
 
   const handleMouseLeave = () => {
+    activeSurface = null;
+    activeRect = null;
     setHoverFreq(null);
     setHoverActive(false);
     if (panAnchor() !== null) {
@@ -706,152 +532,41 @@ const WaterfallDisplay: Component = () => {
       setDragStart(null);
       setDragEnd(null);
     }
-    // Cancel any in-progress fine-tune drag if mouse leaves the canvas
+    // Cancel any in-progress fine-tune drag if pointer leaves the canvas
     if (tuneMode() !== null) {
+      cancelFineTune();
       setTuneMode(null);
     }
   };
 
-  // ---- Waterfall mouse handlers ----
-  // Left-click (no drag): tune frequency + snap to live.
-  // Left-click + vertical drag: scrub waterfall history.
-  //   Drag UP   → go further back in time (seekOffset increases).
-  //   Drag DOWN → come forward in time (seekOffset decreases).
-  // Sensitivity: dragging the full canvas height covers the full buffer.
-
-  const SCRUB_THRESHOLD_PX = 6; // pixels before scrub activates
-
-  // Fractional accumulator — absorbs sub-frame pixel increments between mousemove events
-  let scrubAccum = 0;
-
-  const handleWaterfallMouseDown = (e: MouseEvent) => {
-    if (e.button !== 0) return;
-    scrubAnchorY = e.clientY;
-    scrubAnchorX = e.clientX;
-    scrubAnchorOffset = seekOffset();
-    scrubAccum = 0;
-    setIsScrubbing(false);
-  };
-
-  const handleWaterfallMouseMove = (e: MouseEvent) => {
-    setCursorX(e.clientX);
-    setCursorY(e.clientY);
-    setHoverFreq(freqFromEvent(e));
-    const rect = waterfallRef?.getBoundingClientRect();
-    if (rect && rect.width > 0) {
-      setHoverFrac((e.clientX - rect.left) / rect.width);
-      setHoverActive(true);
-    }
-
-    if (scrubAnchorY === null) return;
-
-    const dy = e.clientY - scrubAnchorY;
-    const dx = Math.abs(e.clientX - (scrubAnchorX ?? e.clientX));
-
-    // Activate scrub only if vertical movement dominates and exceeds threshold
-    if (!isScrubbing() && Math.abs(dy) >= SCRUB_THRESHOLD_PX && Math.abs(dy) > dx) {
-      setIsScrubbing(true);
-    }
-
-    if (isScrubbing()) {
-      // Incremental model: consume per-move delta, not total displacement.
-      // Sensitivity: full canvas height = full buffer. Clamped to [0, bufferCount].
-      const canvasH = waterfallRef?.getBoundingClientRect().height || 300;
-      const framesPerPx = bufferCount() / canvasH;
-      // dy < 0 = moving up = going back in time
-      scrubAccum += -dy * framesPerPx;
-      const frames = Math.trunc(scrubAccum);
-      if (frames !== 0) {
-        scrubAccum -= frames; // keep remainder
-        const newOffset = Math.max(0, Math.min(bufferCount(), seekOffset() + frames));
-        setSeekOffset(newOffset);
-      }
-      // Update anchor to current position for next delta
-      scrubAnchorY = e.clientY;
-    }
-  };
-
-  const handleWaterfallMouseUp = async (e: MouseEvent) => {
-    if (e.button !== 0) return;
-    const wasScrubbing = isScrubbing();
-    const hadAnchor = scrubAnchorY !== null;
-    scrubAnchorY = null;
-    scrubAnchorX = null;
-    setIsScrubbing(false);
-
-    // If no meaningful vertical drag occurred, treat as a plain frequency-click
-    if (hadAnchor && !wasScrubbing) {
-      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-      engine.tune(Math.round(xFracToHz((e.clientX - rect.left) / rect.width) - store.centerFrequency()));
-      if (seekOffset() > 0) setSeekOffset(0);
-      if (!engine.isAudioInitialized) {
-        try {
-          await engine.initAudio();
-          store.setAudioStarted(true);
-        } catch (err) {
-          alert((err as Error).message);
-        }
-      }
-    }
-  };
-
-  const handleWaterfallMouseLeaveInner = (e: MouseEvent) => {
-    // Cancel scrub if mouse leaves while dragging (treat as release without tune)
-    scrubAnchorY = null;
-    scrubAnchorX = null;
-    setIsScrubbing(false);
-    handleMouseLeave();
-  };
-
-  // Waterfall wheel — horizontal scroll pans, vertical scroll seeks in time
-  const handleWaterfallWheel = (e: WheelEvent) => {
-    e.preventDefault();
-    const [zs, ze] = store.spectrumZoom();
-    const span = ze - zs;
-    const rawDelta  = e.deltaMode === 1 ? e.deltaY  * 40 : e.deltaY;
-    const rawDeltaX = e.deltaMode === 1 ? e.deltaX  * 40 : e.deltaX;
-    // Horizontal trackpad swipe → pan frequency viewport
-    if (Math.abs(rawDeltaX) > Math.abs(rawDelta)) {
-      pan(rawDeltaX * 0.001 * span);
-    } else {
-      // Vertical scroll → seek through waterfall history
-      // Scroll up (rawDelta < 0) = go back in time; scroll down = forward
-      if (bufferCount() > 0) {
-        const step = Math.round(rawDelta * 0.1);
-        setSeekOffset(Math.max(0, Math.min(bufferCount(), seekOffset() + step)));
-      } else {
-        // No history yet — fall back to panning
-        pan(rawDelta * 0.001 * span);
-      }
-    }
-  };
-
   // ---- Touch handlers ----
-  // Spectrum: 1-finger pan, 2-finger pinch-to-zoom
-  // Waterfall: 1-finger pan
+  // Both spectrum and waterfall: 1-finger tune inside the passband or pan
+  // elsewhere, 2-finger pinch-to-zoom.
 
   let touchPanAnchor: number | null = null;       // last touch X (0-1) for 1-finger pan
   let touchPinchDist: number | null = null;       // last pinch distance in px
   let touchPinchMid:  number | null = null;       // last pinch midpoint (0-1)
-  let touchTune = false;                          // mobile: touch began on the tuner dial
+  let touchTune = false;                          // touch began on the tuner dial
 
-  const touchRelX = (t: Touch, el: HTMLElement): number => {
-    const r = el.getBoundingClientRect();
+  const touchRelX = (t: Touch, el: HTMLElement, cached?: DOMRect | null): number => {
+    const r = cached ?? el.getBoundingClientRect();
     return Math.max(0, Math.min(1, (t.clientX - r.left) / r.width));
   };
 
   const pinchDist = (t0: Touch, t1: Touch) =>
     Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
 
-  const handleSpectrumTouchStart = (e: TouchEvent) => {
+  const surfaceTouchStart = (e: TouchEvent, el: HTMLElement) => {
     if (e.touches.length === 1) {
-      const relX = touchRelX(e.touches[0], e.currentTarget as HTMLElement);
+      activeSurface = el;
+      activeRect = el.getBoundingClientRect();
+      const relX = touchRelX(e.touches[0], el, activeRect);
       touchPinchDist = null;
       touchPinchMid  = null;
 
-      // On phones, a touch that starts on the tuner passband adjusts the dial;
-      // panning is reserved for the rest of the spectrum.
-      if (window.innerWidth < 768 && isInsideFilterBand(relX)) {
+      // A touch that starts on the tuner passband adjusts the dial; panning is
+      // reserved for the rest of the surface.
+      if (isInsideFilterBand(relX)) {
         touchTune = true;
         touchPanAnchor = null;
         setTuneMode('finetune');
@@ -873,22 +588,21 @@ const WaterfallDisplay: Component = () => {
       }
       touchPanAnchor = null;
       touchPinchDist = pinchDist(e.touches[0], e.touches[1]);
-      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      const r = el.getBoundingClientRect();
       touchPinchMid = ((e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left) / r.width;
     }
   };
 
-  const handleSpectrumTouchMove = (e: TouchEvent) => {
+  const surfaceTouchMove = (e: TouchEvent, el: HTMLElement) => {
     const [zs, ze] = store.spectrumZoom();
     const span = ze - zs;
     if (touchTune && e.touches.length === 1) {
       const dxPx = e.touches[0].clientX - tuneBaseX();
-      const newOffset = tuneBaseOffset() + Math.round(dxPx * fineTuneHzPerPx());
-      if (newOffset !== store.tuneOffset()) engine.tune(newOffset);
+      scheduleFineTune(tuneBaseOffset() + Math.round(dxPx * fineTuneHzPerPx()));
       return;
     }
     if (e.touches.length === 1 && touchPanAnchor !== null) {
-      const rx = touchRelX(e.touches[0], e.currentTarget as HTMLElement);
+      const rx = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : null);
       pan((touchPanAnchor - rx) * span);
       touchPanAnchor = rx;
       engine.drawWaterfallPan();
@@ -909,14 +623,17 @@ const WaterfallDisplay: Component = () => {
     }
   };
 
-  const handleSpectrumTouchEnd = (e: TouchEvent) => {
+  const surfaceTouchEnd = (e: TouchEvent, el: HTMLElement) => {
     if (e.touches.length === 0) {
+      activeSurface = null;
+      activeRect = null;
       const wasTuning = touchTune;
       touchTune = false;
       touchPanAnchor = null;
       touchPinchDist = null;
       touchPinchMid  = null;
       if (wasTuning) {
+        flushFineTune();
         // A tap (rather than a drag) nudges toward the touched point, using
         // the same step curve as the mouse click-to-tune path.
         const touch = e.changedTouches[0];
@@ -941,121 +658,16 @@ const WaterfallDisplay: Component = () => {
       touchTune = false;
       touchPinchDist = null;
       touchPinchMid  = null;
-      touchPanAnchor = touchRelX(e.touches[0], e.currentTarget as HTMLElement);
+      touchPanAnchor = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : null);
     }
   };
 
-  const handleWaterfallTouchStart = (e: TouchEvent) => {
-    if (window.innerWidth < 768) {
-      // One finger scrolls the page; two fingers zoom the whole display
-      // (spectrum, waterfall and the band/bookmark ribbon).
-      if (e.touches.length === 2) {
-        touchPinchDist = pinchDist(e.touches[0], e.touches[1]);
-        const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-        touchPinchMid = ((e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left) / r.width;
-      } else {
-        touchPinchDist = null;
-        touchPinchMid = null;
-      }
-      return;
-    }
-    if (e.touches.length === 1) {
-      const t = e.touches[0];
-      touchPanAnchor = touchRelX(t, e.currentTarget as HTMLElement);
-      // Track Y for vertical-scrub detection
-      scrubAnchorY = t.clientY;
-      scrubAnchorX = t.clientX;
-      scrubAnchorOffset = seekOffset();
-      setIsScrubbing(false);
-      // Don't start a waterfall pan yet — we need to decide direction first
-    }
-  };
-
-  // Touch direction lock: once committed to horizontal pan or vertical scrub,
-  // stay in that mode for the duration of the touch gesture.
-  let touchDirectionLocked: 'pan' | 'scrub' | null = null;
-  const TOUCH_DIRECTION_THRESHOLD = 8; // px before direction is committed
-
-  const handleWaterfallTouchMove = (e: TouchEvent) => {
-    if (window.innerWidth < 768) {
-      if (e.touches.length === 2 && touchPinchDist !== null && touchPinchMid !== null) {
-        e.preventDefault();
-        const [zs, ze] = store.spectrumZoom();
-        const span = ze - zs;
-        const newDist = pinchDist(e.touches[0], e.touches[1]);
-        const scale = touchPinchDist / newDist;
-        touchPinchDist = newDist;
-        const newSpan = Math.min(1, Math.max(MIN_SPECTRUM_ZOOM_SPAN, span * scale));
-        const pivot = touchPinchMid;
-        const pivotFrac = zs + pivot * span;
-        let ns = pivotFrac - pivot * newSpan;
-        let ne = ns + newSpan;
-        if (ns < 0) { ne -= ns; ns = 0; }
-        if (ne > 1) { ns -= (ne - 1); ne = 1; }
-        ns = Math.max(0, ns);
-        ne = Math.min(1, ne);
-        if (Math.abs(ne - ns - newSpan) < 0.001) engine.setSpectrumZoom(ns, ne);
-      }
-      return;
-    }
-    if (e.touches.length !== 1 || scrubAnchorY === null) return;
-
-    const t = e.touches[0];
-    const dx = t.clientX - (scrubAnchorX ?? t.clientX);
-    const dy = t.clientY - scrubAnchorY;
-
-    // Determine direction lock if not yet set
-    if (touchDirectionLocked === null) {
-      if (Math.max(Math.abs(dx), Math.abs(dy)) < TOUCH_DIRECTION_THRESHOLD) return;
-      touchDirectionLocked = Math.abs(dy) > Math.abs(dx) ? 'scrub' : 'pan';
-      if (touchDirectionLocked === 'pan') {
-        engine.beginWaterfallPan();
-        touchPanAnchor = touchRelX(t, e.currentTarget as HTMLElement);
-      } else {
-        setIsScrubbing(true);
-        // Prevent page scroll while scrubbing vertically
-        e.preventDefault();
-      }
-    }
-
-    if (touchDirectionLocked === 'scrub') {
-      e.preventDefault();
-      const canvasH = waterfallRef?.getBoundingClientRect().height || 300;
-      const framesPerPx = bufferCount() / canvasH;
-      scrubAccum += -dy * framesPerPx;
-      const frames = Math.trunc(scrubAccum);
-      if (frames !== 0) {
-        scrubAccum -= frames;
-        const newOffset = Math.max(0, Math.min(bufferCount(), seekOffset() + frames));
-        setSeekOffset(newOffset);
-      }
-      scrubAnchorY = t.clientY;
-    } else if (touchDirectionLocked === 'pan' && touchPanAnchor !== null) {
-      const [zs, ze] = store.spectrumZoom();
-      const span = ze - zs;
-      const rx = touchRelX(t, e.currentTarget as HTMLElement);
-      pan((touchPanAnchor - rx) * span);
-      touchPanAnchor = rx;
-      engine.drawWaterfallPan();
-    }
-  };
-
-  const handleWaterfallTouchEnd = () => {
-    if (window.innerWidth < 768) {
-      touchPinchDist = null;
-      touchPinchMid = null;
-      return;
-    }
-    const wasScrubbingTouch = touchDirectionLocked === 'scrub';
-    if (touchDirectionLocked === 'pan') {
-      engine.endWaterfallPan();
-    }
-    touchPanAnchor = null;
-    scrubAnchorY = null;
-    scrubAnchorX = null;
-    touchDirectionLocked = null;
-    if (wasScrubbingTouch) setIsScrubbing(false);
-  };
+  const handleSpectrumTouchStart = (e: TouchEvent) => surfaceTouchStart(e, spectrumRef);
+  const handleWaterfallTouchStart = (e: TouchEvent) => surfaceTouchStart(e, waterfallRef);
+  const handleSpectrumTouchMove = (e: TouchEvent) => surfaceTouchMove(e, spectrumRef);
+  const handleWaterfallTouchMove = (e: TouchEvent) => surfaceTouchMove(e, waterfallRef);
+  const handleSpectrumTouchEnd = (e: TouchEvent) => surfaceTouchEnd(e, spectrumRef);
+  const handleWaterfallTouchEnd = (e: TouchEvent) => surfaceTouchEnd(e, waterfallRef);
 
   // ---- Toolbar helpers ----
 
@@ -1093,7 +705,7 @@ const WaterfallDisplay: Component = () => {
   const zoomed = () => store.spectrumZoom()[0] > 0 || store.spectrumZoom()[1] < 1;
 
   // Cursor: pan overrides everything when panning; range-select mode uses cell cursor
-  const spectrumCursor = () => {
+  const surfaceCursor = () => {
     if (panAnchor() !== null) return 'cursor-grabbing';
     if (store.spectrumRangeSelect()) return isDragging() ? 'cursor-col-resize' : 'cursor-cell';
     return 'cursor-crosshair';
@@ -1120,6 +732,9 @@ const WaterfallDisplay: Component = () => {
       {/* Marker bar — band allocations, bookmarks and listeners */}
       <MarkerBar />
 
+      {/* Shared interaction area: spectrum + tick ribbon + waterfall */}
+      <div class="relative flex flex-col flex-1 min-h-0">
+
       {/* Spectrum */}
       <div
         class="relative border-b border-border flex flex-col"
@@ -1128,7 +743,7 @@ const WaterfallDisplay: Component = () => {
         <div class="relative shrink-0" style={{ height: `${plotHeight()}px` }}>
         <canvas
           ref={spectrumRef!}
-          class={`absolute inset-0 w-full h-full ${spectrumCursor()}`}
+          class={`absolute inset-0 w-full h-full ${surfaceCursor()}`}
           style={{ 'touch-action': 'pan-y' }}
           onMouseDown={handleSpectrumMouseDown}
           onMouseMove={handleSpectrumMouseMove}
@@ -1139,18 +754,6 @@ const WaterfallDisplay: Component = () => {
           onTouchMove={handleSpectrumTouchMove}
           onTouchEnd={handleSpectrumTouchEnd}
         />
-
-        {/* Hover guide — transparent vertical line under the tooltip */}
-        <Show when={hoverActive()}>
-          <div
-            class="pointer-events-none absolute inset-y-0 z-[1] w-px"
-            style={{
-              left: `${hoverFrac() * 100}%`,
-              background: 'var(--sdr-accent)',
-              opacity: 0.35,
-            }}
-          />
-        </Show>
 
         {/* Range-select drag overlay */}
         <Show when={dragRect() !== null}>
@@ -1268,130 +871,34 @@ const WaterfallDisplay: Component = () => {
       <div class="relative flex-1 min-h-[240px]">
         <canvas
           ref={waterfallRef!}
-          class={`absolute inset-0 w-full h-full touch-pan-y md:touch-none ${
-            isScrubbing() ? 'cursor-ns-resize' :
-            panAnchor() !== null ? 'cursor-grabbing' :
-            'cursor-crosshair'
-          }`}
+          class={`absolute inset-0 w-full h-full ${surfaceCursor()}`}
+          style={{ 'touch-action': 'pan-y' }}
           onMouseDown={handleWaterfallMouseDown}
           onMouseMove={handleWaterfallMouseMove}
           onMouseUp={handleWaterfallMouseUp}
-          onMouseLeave={handleWaterfallMouseLeaveInner}
+          onMouseLeave={handleMouseLeave}
           onTouchStart={handleWaterfallTouchStart}
           onTouchMove={handleWaterfallTouchMove}
           onTouchEnd={handleWaterfallTouchEnd}
         />
-        {/* Tune indicator overlay — transparent canvas, pointer-events:none */}
-        <canvas
-          ref={tuneOverlayRef!}
-          class="absolute inset-0 w-full h-full pointer-events-none"
-          style={{ background: 'transparent' }}
-        />
-
-        {/* Hover guide — same line continues through the waterfall */}
-        <Show when={hoverActive()}>
-          <div
-            class="pointer-events-none absolute inset-y-0 z-[1] w-px"
-            style={{
-              left: `${hoverFrac() * 100}%`,
-              background: 'var(--sdr-accent)',
-              opacity: 0.35,
-            }}
-          />
-        </Show>
         {/* <div class="sdr-scanlines" /> */}
         <RdsOverlay />
 
-        {/* Mobile history lever — the waterfall scrolls the page on touch. */}
-        <Show when={bufferCount() > 0}>
-          <div
-            ref={(el) => { leverRef = el; }}
-            class="md:hidden absolute right-1.5 top-1/2 -translate-y-1/2 z-20 h-40 w-9
-                   touch-none select-none cursor-ns-resize"
-            role="slider"
-            aria-label="Waterfall history"
-            aria-valuemin={0}
-            aria-valuemax={bufferCount()}
-            aria-valuenow={seekOffset()}
-            title="Drag to scroll waterfall history"
-            onPointerDown={handleLeverDown}
-            onPointerMove={handleLeverMove}
-            onPointerUp={handleLeverUp}
-            onPointerCancel={handleLeverUp}
-          >
-            <div class="absolute left-1/2 -translate-x-1/2 top-3 bottom-3 w-1.5 rounded-full
-                        bg-black/60 border border-border/60
-                        shadow-[inset_0_1px_2px_rgba(0,0,0,0.8)]" />
-            <div
-              class={`absolute left-1/2 -translate-x-1/2 w-8 h-[18px] rounded-sm border
-                      flex flex-col items-center justify-center gap-[2px] shadow-md
-                      ${isScrubbing()
-                        ? 'border-[var(--sdr-accent)] bg-sdr-active text-[var(--sdr-accent)]'
-                        : 'border-border bg-sdr-elevated text-text-dim'}`}
-              style={{ top: `${leverTop()}px` }}
-            >
-              <span class="block w-4 h-px bg-current opacity-70" />
-              <span class="block w-4 h-px bg-current opacity-70" />
-            </div>
-          </div>
-        </Show>
-
-        {/* Seek position indicator — right-edge progress bar + badges */}
-        <Show when={bufferCount() > 0 && seekOffset() > 0}>
-          {/* Right-edge vertical progress bar showing position in history */}
-          <div class="absolute right-0 top-0 bottom-0 w-1 pointer-events-none"
-               style={{ background: 'rgba(0,0,0,0.35)' }}>
-            <div
-              class="absolute right-0 w-1 transition-none"
-              style={{
-                background: 'var(--sdr-accent)',
-                opacity: '0.7',
-                bottom: '0',
-                height: `${(seekOffset() / bufferCount()) * 100}%`,
-              }}
-            />
-          </div>
-
-          {/* ▶ LIVE button — top-right, prominent, always visible while scrubbing */}
-          <button
-            class="absolute top-2 right-3
-                   flex items-center gap-1.5
-                   px-2.5 py-1 rounded
-                   bg-black/75 border border-[var(--sdr-accent)]/60
-                   text-[var(--sdr-accent)] font-mono text-[10px] font-bold tracking-widest uppercase
-                   hover:bg-[var(--sdr-accent)]/15 hover:border-[var(--sdr-accent)]
-                   transition-colors cursor-pointer"
-            onClick={() => setSeekOffset(0)}
-            title="Return to live"
-          >
-            {/* Filled triangle play icon */}
-            <svg viewBox="0 0 8 8" class="w-2 h-2 fill-current" aria-hidden="true">
-              <polygon points="0,0 8,4 0,8"/>
-            </svg>
-            LIVE
-          </button>
-
-          {/* Time-offset badge — bottom-right */}
-          <div class="absolute bottom-2 right-3 pointer-events-none
-                      px-2 py-0.5 rounded
-                      bg-black/70 border border-[var(--sdr-accent)]/30">
-            <span class="text-[10px] font-mono text-[var(--sdr-accent)]/70 tabular-nums">
-              -{seekOffset()}s
-            </span>
-          </div>
-        </Show>
-
-        {/* Scrub hint — shown only when live AND buffer has frames (first visit) */}
-        <Show when={bufferCount() > 0 && seekOffset() === 0 && !isScrubbing()}>
-          <div class="hidden md:block absolute bottom-2 left-2 pointer-events-none
-                      px-1.5 py-0.5 rounded opacity-30
-                      text-[9px] font-mono text-text-muted tracking-wide uppercase">
-            drag ↕ to rewind
-          </div>
-        </Show>
       </div>
 
-      {/* Seek-back scrub bar removed — drag/scroll on waterfall to seek */}
+      <TuningOverlay spectrumHeight={plotHeight()} scaleHeight={SCALE_H} />
+
+      {/* One hover guide spans both canvases; the tick ribbon (z-10) covers it.
+          Transform on a full-width wrapper — no layout on pointer moves. */}
+      <Show when={hoverActive()}>
+        <div
+          class="pointer-events-none absolute inset-y-0 left-0 z-[1] w-full"
+          style={{ transform: `translateX(${hoverFrac() * 100}%)`, 'will-change': 'transform' }}
+        >
+          <div class="h-full w-px" style={{ background: 'var(--sdr-accent)', opacity: 0.35 }} />
+        </div>
+      </Show>
+      </div>
 
       {/* Mobile spectrum controls — under the waterfall on mobile */}
       <div class="md:hidden shrink-0 flex items-stretch gap-1 px-1 py-1 bg-sdr-surface border-t border-border/40">
@@ -1585,7 +1092,7 @@ const FrequencyScale: Component<{
 
   const tunedPct = () => {
     const { lo, hi, span } = viewRange();
-    const hz = store.tunedFrequency();
+    const hz = store.displayTunedFrequency();
     if (!(span > 0) || hz < lo || hz > hi) return null;
     return ((hz - lo) / span) * 100;
   };
@@ -1596,7 +1103,7 @@ const FrequencyScale: Component<{
   return (
     <div
       ref={scaleBarRef!}
-      class={`group relative h-[26px] shrink-0 bg-sdr-base border-t
+      class={`group relative z-10 h-[26px] shrink-0 bg-sdr-base border-t
               select-none touch-none cursor-ns-resize pointer-events-auto
               transition-colors
               ${props.resizing
@@ -1655,15 +1162,18 @@ const FrequencyScale: Component<{
       {/* Tuned-frequency pip, matching the magenta tuner dial. */}
       <Show when={tunedPct() !== null}>
         <div
-          class="absolute top-0 w-0 h-0"
-          style={{
-            left: `${tunedPct()}%`,
-            transform: 'translateX(-50%)',
-            'border-left': '4px solid transparent',
-            'border-right': '4px solid transparent',
-            'border-top': '7px solid #ff00ff',
-          }}
-        />
+          class="absolute top-0 left-0 w-full"
+          style={{ transform: `translateX(${tunedPct()}%)`, 'will-change': 'transform' }}
+        >
+          <div
+            class="absolute top-0 left-0 w-0 h-0 -translate-x-1/2"
+            style={{
+              'border-left': '4px solid transparent',
+              'border-right': '4px solid transparent',
+              'border-top': '7px solid #ff00ff',
+            }}
+          />
+        </div>
       </Show>
     </div>
   );

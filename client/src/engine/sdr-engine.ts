@@ -12,7 +12,6 @@ import {
   MSG_FFT_ADPCM,
   MSG_FFT_DEFLATE,
   MSG_FFT_RANGE,
-  MSG_FFT_HISTORY,
   MSG_IQ,
   MSG_IQ_ADPCM,
   MSG_AUDIO,
@@ -31,13 +30,6 @@ import {
   DEMOD_MODES,
   DIGITAL_MODES,
   ImaAdpcmDecoder,
-  decodeFftAdpcm,
-  FFT_HISTORY_CODEC_NONE,
-  FFT_HISTORY_CODEC_DEFLATE,
-  FFT_HISTORY_CODEC_ADPCM,
-  FFT_HISTORY_CODEC_RANGE,
-  FFT_HISTORY_CODEC_RANGE_FRAME,
-  decodeRangeHistory,
   type ServerMeta,
   type ClientCommand,
   type CodecType,
@@ -46,7 +38,6 @@ import {
   type DemodMode,
   normalizeSpectrumZoom,
 } from '~/shared';
-import { inflateSync } from 'fflate';
 import { OpusDecoder } from 'opus-decoder';
 import type { FftDecodeRequest, FftDecodeResult } from './fft-decode.worker.js';
 import type { FftAnalysisFrame, FftAnalysisResult } from './fft-analysis.worker.js';
@@ -200,23 +191,12 @@ export class SdrEngine {
   private fftDecodeCallbacks = new Map<number, (result: FftDecodeResult) => void>();
   private fftDecodeSeq = 0;
 
-  // Pending history: if MSG_FFT_HISTORY arrives before the waterfall worker is
-  // ready (worker is created in attachCanvases which fires after App onMount),
-  // buffer the decoded frames here and flush them once the worker initialises.
-  private pendingHistory: {
-    allFrames: Uint8Array;
-    frameCount: number;
-    binCount: number;
-    serverMinDb: number;
-    serverMaxDb: number;
-  } | null = null;
-
   // FFT analysis worker — offloads signal level EMA and auto-range math
   private fftAnalysisWorker: Worker;
   private fftAnalysisFrameCount = 0;
 
-  // Client-side FFT frame buffer — keeps last 1024 decoded Float32 frames.
-  // Used for waterfall prefill on zoom/reset and future seek-back feature.
+  // Client-side FFT frame buffer — keeps the last decoded Float32 frames for
+  // zoom/pan prefill and decoder views. There is no user-facing rewind.
   private fftBuffer = new FftFrameBuffer(1024, 0);
 
   // Zoomed spectra for the foreground decoder pane. Each frame is ~537 B,
@@ -242,9 +222,6 @@ export class SdrEngine {
       }
     });
   }
-
-  // Seek-back: when > 0, waterfall is frozen N frames in the past
-  private seekOffset = 0;
 
 
 
@@ -298,6 +275,8 @@ export class SdrEngine {
   // the jitter backlog + crossfade) from a continuous fine-tune drag (leave the
   // now-short buffer alone so every step does not dip the audio).
   private lastTuneAt = 0;
+  private lastFineTuneSendAt = 0;
+  private lastMediaSessionAt = 0;
 
   // Stereo width derived from the decoded L/R audio (0 = mono, 1 = wide).
   // This is the only stereo metric available on the Opus path, where the
@@ -600,6 +579,16 @@ export class SdrEngine {
       [offscreen],
     );
 
+    // FFT decode -> waterfall worker direct pipe. Rows no longer round-trip
+    // through the main thread, so UI work (tuning, panels, DOM) cannot stall
+    // the waterfall.
+    const waterfallChannel = new MessageChannel();
+    this.waterfallWorker.postMessage({ type: 'attach-port' }, [waterfallChannel.port1]);
+    this.fftDecodeWorker.postMessage(
+      { type: 'attach-waterfall-port', port: waterfallChannel.port2 } as any,
+      [waterfallChannel.port2],
+    );
+
     // ---- Spectrum worker ----
     this.spectrumWorker = new Worker(
       new URL('./spectrum.worker.ts', import.meta.url),
@@ -645,30 +634,19 @@ export class SdrEngine {
     // Auto-tune peak replies from the spectrum worker. The worker computes the
     // peak with the same pixel mapping as the blue frequency tag.
     this.spectrumWorker.onmessage = (e: MessageEvent) => {
-      const msg = e.data as { type?: string; hz?: number | null };
+      const msg = e.data as { type?: string; hz?: number | null; snr?: number };
       if (msg?.type === 'auto-tune-peak' && typeof msg.hz === 'number' && Number.isFinite(msg.hz)) {
         this.tune(Math.round(msg.hz - store.centerFrequency()));
+      } else if (msg?.type === 'passband-peak') {
+        // The blue tuning tag is a DOM overlay now; the worker still owns the
+        // peak calculation so auto-tune and the tag agree.
+        store.setTuningPeak(
+          typeof msg.hz === 'number' && Number.isFinite(msg.hz)
+            ? { hz: msg.hz, snr: Number(msg.snr) || 0 }
+            : null,
+        );
       }
     };
-
-    // Flush any history that arrived before the worker was ready.
-    // Do NOT flush here — the canvas has no dimensions yet at onMount time.
-    // flushPendingHistory() is called by WaterfallDisplay after the first resize rAF.
-  }
-
-  /**
-   * Must be called after handleResize() has given the worker real canvas dimensions.
-   */
-  flushPendingHistory(): void {
-    if (!this.pendingHistory || !this.waterfallWorker) {
-      return;
-    }
-    const h = this.pendingHistory;
-    this.pendingHistory = null;
-    this.waterfallWorker.postMessage(
-      { type: 'prefill-history', allFrames: h.allFrames, frameCount: h.frameCount, binCount: h.binCount, serverMinDb: h.serverMinDb, serverMaxDb: h.serverMaxDb },
-      [h.allFrames.buffer],
-    );
   }
 
   /**
@@ -905,7 +883,6 @@ export class SdrEngine {
     this.fftSource = 'origin';
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.send({ cmd: 'fft_transport', mode: 'origin' });
-      this.send({ cmd: 'request_history' });
     }
   }
 
@@ -983,15 +960,14 @@ export class SdrEngine {
     const [type, payload] = unpackBinaryMessage(data);
 
     // Never mix the two spectrum sources. During a transition, frames from the
-    // inactive source are ignored; history is gated the same way.
+    // inactive source are ignored.
     if (
       source !== this.fftSource &&
       (type === MSG_FFT ||
         type === MSG_FFT_COMPRESSED ||
         type === MSG_FFT_ADPCM ||
         type === MSG_FFT_DEFLATE ||
-        type === MSG_FFT_RANGE ||
-        type === MSG_FFT_HISTORY)
+        type === MSG_FFT_RANGE)
     ) {
       return;
     }
@@ -1179,135 +1155,6 @@ export class SdrEngine {
         break;
       }
 
-      case MSG_FFT_HISTORY: {
-        // Wire (payload, after type byte stripped):
-        //   [Uint16 frameCount LE][Uint32 binCount LE][Int16 minDb LE][Int16 maxDb LE]
-        //   [Uint8 codec][compressed/raw frame data...]
-        try {
-          const v = new DataView(payload);
-          const frameCount = v.getUint16(0, true);
-          const binCount   = v.getUint32(2, true);
-          const minDb      = v.getInt16(6, true);
-          const maxDb      = v.getInt16(8, true);
-          const codec      = v.getUint8(10);           // 0=none, 1=deflate, 2=adpcm
-
-          if (frameCount > 0 && binCount > 0) {
-            const serverRange = maxDb - minDb;
-            const totalSamples = frameCount * binCount;
-
-            // Decode compressed payload → flat Uint8 array (frameCount × binCount)
-            let allFrames: Uint8Array;
-
-            if (codec === FFT_HISTORY_CODEC_DEFLATE) {
-              // Delta+deflate: inflate then undo delta
-              const deflPayload = new Uint8Array(payload, 11);
-              const delta = inflateSync(deflPayload);
-              allFrames = new Uint8Array(totalSamples);
-              allFrames[0] = delta[0];
-              for (let i = 1; i < totalSamples; i++) {
-                allFrames[i] = (allFrames[i - 1] + delta[i]) & 0xFF;
-              }
-
-            } else if (codec === FFT_HISTORY_CODEC_ADPCM) {
-              // ADPCM → Float32 dB → re-quantize to Uint8 for waterfall worker
-              const adpcmPayload = payload.slice(11); // copy — decodeFftAdpcm needs ArrayBuffer
-              const float32 = decodeFftAdpcm(adpcmPayload);
-              allFrames = new Uint8Array(totalSamples);
-              for (let i = 0; i < totalSamples; i++) {
-                const n = (float32[i] - minDb) / serverRange;
-                allFrames[i] = n < 0 ? 0 : n > 1 ? 255 : Math.round(n * 255);
-              }
-
-            } else if (codec === FFT_HISTORY_CODEC_RANGE) {
-              // Range-coded frames: per-frame delta, model spans the burst.
-              allFrames = decodeRangeHistory(new Uint8Array(payload, 11), frameCount, binCount);
-
-            } else if (codec === FFT_HISTORY_CODEC_RANGE_FRAME) {
-              // Per-frame range: [u32 len][payload] repeated. The model resets
-              // for every frame, so the DO can encode each history frame as it
-              // arrives instead of re-encoding the whole burst on connect.
-              const bytes = new Uint8Array(payload, 11);
-              const view = new DataView(payload, 11);
-              allFrames = new Uint8Array(totalSamples);
-              let pos = 0;
-              for (let f = 0; f < frameCount; f++) {
-                if (pos + 4 > bytes.length) break;
-                const len = view.getUint32(pos, true);
-                pos += 4;
-                if (len === 0 || pos + len > bytes.length) break;
-                const frame = decodeRangeHistory(bytes.subarray(pos, pos + len), 1, binCount);
-                allFrames.set(frame, f * binCount);
-                pos += len;
-              }
-
-            } else {
-              // none — raw Uint8 frames starting at offset 11
-              allFrames = new Uint8Array(payload, 11, totalSamples).slice();
-            }
-
-
-            // Send decoded flat buffer to waterfall worker
-            if (this.waterfallWorker) {
-              const transfer = allFrames.slice(); // ensure own buffer for transfer
-              this.waterfallWorker.postMessage(
-                { type: 'prefill-history', allFrames: transfer, frameCount, binCount, serverMinDb: minDb, serverMaxDb: maxDb },
-                [transfer.buffer],
-              );
-            } else {
-              this.pendingHistory = {
-                allFrames: allFrames.slice(),
-                frameCount,
-                binCount,
-                serverMinDb: minDb,
-                serverMaxDb: maxDb,
-              };
-            }
-
-            // Defer FFT buffer population in batches to keep the main thread
-            // responsive during connect. Processing hundreds of frames with
-            // interpolation can block for 135-180ms; batching at ~20 frames
-            // per tick keeps each chunk under ~8ms.
-            const BATCH_SIZE = 20;
-            const liveBinCount = store.fftSize();
-            this.fftBuffer.reset();
-            let batchIdx = 0;
-            const processBatch = () => {
-              const end = Math.min(batchIdx + BATCH_SIZE, frameCount);
-              for (; batchIdx < end; batchIdx++) {
-                const off = batchIdx * binCount;
-                if (liveBinCount === binCount) {
-                  const f32 = new Float32Array(binCount);
-                  for (let b = 0; b < binCount; b++) {
-                    f32[b] = minDb + (allFrames[off + b] / 255) * serverRange;
-                  }
-                  this.fftBuffer.push(f32);
-                } else {
-                  const f32 = new Float32Array(liveBinCount);
-                  const scale = (binCount - 1) / (liveBinCount - 1);
-                  for (let b = 0; b < liveBinCount; b++) {
-                    const src = b * scale;
-                    const lo  = Math.floor(src);
-                    const hi  = Math.min(lo + 1, binCount - 1);
-                    const t   = src - lo;
-                    const dbLo = minDb + (allFrames[off + lo] / 255) * serverRange;
-                    const dbHi = minDb + (allFrames[off + hi] / 255) * serverRange;
-                    f32[b] = dbLo + t * (dbHi - dbLo);
-                  }
-                  this.fftBuffer.push(f32);
-                }
-              }
-              if (batchIdx < frameCount) {
-                setTimeout(processBatch, 0);
-              }
-            };
-            processBatch();
-          }
-        } catch (e) {
-          console.error('[FFT_HISTORY] decode error:', e);
-        }
-        break;
-      }
-
       case MSG_DECODER: {
         const decoder = new TextDecoder();
         const json = decoder.decode(payload);
@@ -1386,15 +1233,8 @@ export class SdrEngine {
   private renderFftFrame(fftData: Float32Array): void {
     this.fftBuffer.push(fftData);
 
-    // Waterfall: post frame to worker (zero-copy transfer).
-    // Worker ignores the frame when seekOffset > 0.
-    if (this.waterfallWorker) {
-      const frame = fftData.slice(); // clone — fftBuffer owns the original
-      this.waterfallWorker.postMessage(
-        { type: 'frame', fftData: frame },
-        [frame.buffer],
-      );
-    }
+    // Waterfall frames are forwarded directly from the FFT decode worker over
+    // a MessageChannel (see attachCanvases); nothing to post from here.
 
     // Spectrum: post frame to worker (zero-copy transfer).
     // Worker draws the spectrum + tuning indicator immediately.
@@ -2320,6 +2160,36 @@ export class SdrEngine {
   }
 
   /**
+   * Continuous drag tune: update the dial and NCO immediately, but leave the
+   * audio jitter buffer, capture ring and squelch gate alone. Calling `tune()`
+   * on every pointer move retunes/crossfades audio dozens of times a second,
+   * which stutters the waterfall and breaks up sound during a drag.
+   */
+  fineTune(offsetHz: number, force = false): void {
+    const changed = Math.abs(offsetHz - store.tuneOffset()) >= 1;
+    if (!changed && !force) return;
+    if (changed && store.satelliteTrack() && store.satelliteFollow()) {
+      store.setSatelliteFollow(false);
+    }
+
+    // The visual overlays/dial follow a preview signal at pointer rate; only
+    // the committed store offset changes here. The server NCO and the OS media
+    // session do not need 60 updates a second either. Cap the wire at ~20 Hz
+    // and metadata at 1 Hz; the release calls with force=true so the final
+    // offset always lands.
+    const now = performance.now();
+    if (force || now - this.lastFineTuneSendAt >= 50) {
+      if (changed) store.setTuneOffset(offsetHz);
+      this.lastFineTuneSendAt = now;
+      this.send({ cmd: 'tune', offset: offsetHz });
+    }
+    if (force || now - this.lastMediaSessionAt >= 1000) {
+      this.lastMediaSessionAt = now;
+      this.updateMediaSession();
+    }
+  }
+
+  /**
    * Small Doppler step while a satellite is locked. The change is only a few
    * tens/hundreds of Hz, so avoid the jitter-buffer trim and audio crossfade
    * used for a deliberate user tune.
@@ -2959,10 +2829,6 @@ export class SdrEngine {
     this.waterfallWorker?.postMessage({ type: 'end-pan' });
   }
 
-  // ---- Seek-back ----
-
-  get fftBufferCount(): number { return this.fftBuffer.count; }
-
   /** Latest decoded FFT frame, for decoder-specific zoom displays. */
   getLatestFftFrame(): Float32Array | null {
     const frames = this.fftBuffer.getFrames();
@@ -3120,33 +2986,6 @@ export class SdrEngine {
     if (typeof d?.getLockLevel === 'function') return d.getLockLevel();
     if (typeof d?.lockLevel === 'number') return d.lockLevel;
     return -1;
-  }
-
-  /**
-   * Seek the waterfall to `offset` frames back from live (0 = live).
-   * Redraws the waterfall from the client buffer window.
-   */
-  seekTo(offset: number): void {
-    const count = this.fftBuffer.count;
-    this.seekOffset = Math.max(0, Math.min(offset, count));
-
-    // Tell the worker to freeze/unfreeze live drawing
-    this.waterfallWorker?.postMessage({ type: 'seek-offset', offset: this.seekOffset });
-
-    if (!this.waterfallWorker) return;
-
-    if (this.seekOffset === 0) {
-      // Back to live — refill from full buffer
-      const frames = this.fftBuffer.getFrames().map(f => f.slice());
-      this.waterfallWorker.postMessage({ type: 'prefill', frames });
-      return;
-    }
-    // Show the window of frames ending `seekOffset` frames ago
-    const frames = this.fftBuffer.getFrames();
-    const end = frames.length - this.seekOffset;
-    if (end <= 0) return;
-    const sliced = frames.slice(0, end).map(f => f.slice());
-    this.waterfallWorker.postMessage({ type: 'prefill', frames: sliced });
   }
 
   /** Add a signal marker at an absolute frequency (Hz). */

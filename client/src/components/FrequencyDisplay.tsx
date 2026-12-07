@@ -2,7 +2,7 @@
 // node-sdr — Frequency Display Component
 // ============================================================
 
-import { Component, createMemo, createSignal, For, Show, onMount, onCleanup } from 'solid-js';
+import { Component, createMemo, createSignal, For, Index, Show, onMount, onCleanup } from 'solid-js';
 import { store } from '../store/index.js';
 import { formatFrequencyDotted } from '~/shared';
 
@@ -79,7 +79,9 @@ function parseFreqEntries(dotStr: string): FreqEntry[] {
 }
 
 const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
-  const freqStr = createMemo(() => formatFrequencyDotted(store.tunedFrequency()));
+  // Use the drag preview when present so the dial follows at pointer rate while
+  // the engine/store offset commits at its own (lower) cadence.
+  const freqStr = createMemo(() => formatFrequencyDotted(store.displayTunedFrequency()));
 
   // Flat entries: digits + dots with per-digit step information
   const freqEntries = createMemo(() => parseFreqEntries(freqStr()));
@@ -225,35 +227,37 @@ const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
             class={`font-display ${props.embedded ? 'text-3xl' : 'text-4xl'} tracking-tight leading-none select-none`}
             style={{ color: 'var(--sdr-freq-color)' }}
           >
-            <For each={freqEntries()}>
+            <Index each={freqEntries()}>
               {(entry) => (
                 <Show
-                  when={entry.kind === 'digit'}
+                  when={entry().kind === 'digit'}
                   fallback={
                     /* dot separator */
                     <span class="text-text-dim mx-px">.</span>
                   }
                 >
-                  {/* individual digit */}
+                  {/* individual digit — Index reuses the span, so a fine-tune
+                      only changes its text node instead of rebuilding nine
+                      keyed nodes (and their listeners) every frame. */}
                   <span
                     class="inline-block touch-none hover:text-white transition-colors duration-75"
                     style={{
                       cursor: 'ns-resize',
                       'text-shadow': '0 0 8px var(--sdr-accent-dim)',
                     }}
-                    onWheel={(e) => handleDigitWheel((entry as DigitEntry).posFromRight, e)}
+                    onWheel={(e) => handleDigitWheel((entry() as DigitEntry).posFromRight, e)}
                     onMouseMove={handleDigitMouseMove}
                     onMouseLeave={handleDigitMouseLeave}
-                    onClick={(e) => handleDigitClick((entry as DigitEntry).posFromRight, e)}
-                    onTouchStart={(e) => handleDigitTouchStart((entry as DigitEntry).posFromRight, e)}
-                    onTouchMove={(e) => handleDigitTouchMove((entry as DigitEntry).posFromRight, e)}
+                    onClick={(e) => handleDigitClick((entry() as DigitEntry).posFromRight, e)}
+                    onTouchStart={(e) => handleDigitTouchStart((entry() as DigitEntry).posFromRight, e)}
+                    onTouchMove={(e) => handleDigitTouchMove((entry() as DigitEntry).posFromRight, e)}
                     onTouchEnd={handleDigitTouchEnd}
                   >
-                    {(entry as DigitEntry).char}
+                    {(entry() as DigitEntry).char}
                   </span>
                 </Show>
               )}
-            </For>
+            </Index>
 
             <span class="relative inline-block text-sm text-text-secondary ml-2 font-mono">
               Hz

@@ -204,7 +204,6 @@ type ClientCommand =
   | { cmd: 'codec'; fftCodec?: FftCodecType; iqCodec?: IqCodecType }
   | { cmd: 'audio_enabled'; enabled: boolean }
   | { cmd: 'stereo_enabled'; enabled: boolean }
-  | { cmd: 'request_history' }
   | { cmd: 'set_pre_filter_nb'; enabled: boolean }
   | { cmd: 'set_pre_filter_nb_threshold'; threshold: number }
   | { cmd: 'admin_auth'; password: string }
@@ -1363,4 +1362,3 @@ location / {
 - NOAA APT satellite imagery
 - Meteor M2 LRPT
 - P25 / TETRA
-- Waterfall history (seek-back in time)

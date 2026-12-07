@@ -60,7 +60,7 @@ const TuningHud: Component = () => {
             </Show>
           </div>
           <span class="text-[12px] tabular-nums text-white/90">
-            {formatFrequency(store.tunedFrequency())}
+            {formatFrequency(store.displayTunedFrequency())}
           </span>
         </div>
 

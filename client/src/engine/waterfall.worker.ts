@@ -17,10 +17,6 @@
 //
 //   { type: 'prefill', frames: Float32Array[] }
 //
-//   { type: 'prefill-history',
-//     frames: Uint8Array[], binCount: number,
-//     serverMinDb: number, serverMaxDb: number }
-//
 //   { type: 'set-range', minDb: number, maxDb: number }
 //   { type: 'set-theme', theme: WaterfallColorTheme }
 //   { type: 'set-gamma', gamma: number }
@@ -28,7 +24,6 @@
 //   { type: 'reset-zoom' }
 //   { type: 'resize', width: number, height: number }
 //   { type: 'clear' }
-//   { type: 'seek-offset', offset: number }     — freeze/unfreeze live updates
 // ============================================================
 
 import { normalizeSpectrumZoom, type WaterfallColorTheme } from '~/shared';
@@ -225,7 +220,6 @@ let gamma = 1.0;
 let palette: Palette = getPalette('turbo');
 let zoomStart = 0;
 let zoomEnd = 1;
-let seekOffset = 0;
 let rowImageData: ImageData | null = null;
 
 // Pan snapshot — preserves full-view waterfall during pan for stale display
@@ -233,15 +227,6 @@ let panSnapshot: OffscreenCanvas | null = null;
 
 // No render throttle: every frame is drawn. The server's frame rate is the
 // only limit; dropping rows here would compress the waterfall time axis.
-
-// Buffer history until we have real canvas dimensions (w > 0, h > 0).
-// Happens when prefill-history arrives before the first resize message.
-let pendingHistory: {
-  frames: Uint8Array[];
-  binCount: number;
-  serverMinDb: number;
-  serverMaxDb: number;
-} | null = null;
 
 // ---- Draw helpers ----
 
@@ -342,58 +327,6 @@ function prefillFromBuffer(frames: Float32Array[]): void {
   ctx.putImageData(imgData, 0, 0);
 }
 
-function prefillHistory(
-  frames: Uint8Array[],
-  binCount: number,
-  serverMinDb: number,
-  serverMaxDb: number,
-): void {
-  if (!ctx || frames.length === 0 || w < 1 || h < 1) return;
-
-  const serverRange = serverMaxDb - serverMinDb;
-  const clientRange = maxDb - minDb;
-  if (serverRange === 0 || clientRange === 0) return;
-
-  const rowCount = Math.min(frames.length, h);
-  const startIdx = frames.length - rowCount;
-  const binsPerPixel = binCount / w;
-
-  const imgData = ctx.createImageData(w, rowCount);
-  const pixels  = imgData.data;
-
-  for (let row = 0; row < rowCount; row++) {
-    const frame     = frames[startIdx + (rowCount - 1 - row)];
-    const rowOffset = row * w * 4;
-
-    for (let x = 0; x < w; x++) {
-      let u8: number;
-      if (binsPerPixel <= 1) {
-        const binIdx = (x / (w - 1)) * (binCount - 1);
-        const lo = Math.floor(binIdx);
-        const hi = Math.min(lo + 1, binCount - 1);
-        u8 = Math.round(frame[lo] + (binIdx - lo) * (frame[hi] - frame[lo]));
-      } else {
-        const bs = Math.floor(x * binsPerPixel);
-        const be = Math.min(Math.ceil((x + 1) * binsPerPixel), binCount);
-        u8 = frame[bs];
-        for (let b = bs + 1; b < be; b++) if (frame[b] > u8) u8 = frame[b];
-      }
-
-      const db         = serverMinDb + (u8 / 255) * serverRange;
-      const normalized = (db - minDb) / clientRange;
-      const palIdx     = Math.max(0, Math.min(255, Math.round(Math.pow(Math.max(0, normalized), gamma) * 255)));
-      const color      = palette[palIdx];
-      const offset     = rowOffset + x * 4;
-      pixels[offset]     = color[0];
-      pixels[offset + 1] = color[1];
-      pixels[offset + 2] = color[2];
-      pixels[offset + 3] = 255;
-    }
-  }
-
-  ctx.putImageData(imgData, 0, 0);
-}
-
 function clear(): void {
   if (!ctx) return;
   ctx.fillStyle = '#000';
@@ -437,9 +370,7 @@ function resize(newW: number, newH: number): void {
 
 // ---- Message handler ----
 
-self.onmessage = (e: MessageEvent) => {
-  const msg = e.data;
-
+function handleMessage(msg: any): void {
   switch (msg.type) {
     case 'init': {
       const canvas = msg.canvas as OffscreenCanvas;
@@ -456,35 +387,12 @@ self.onmessage = (e: MessageEvent) => {
     }
 
     case 'frame': {
-      if (seekOffset === 0) {
-        drawRow(msg.fftData as Float32Array);
-      }
+      drawRow(msg.fftData as Float32Array);
       break;
     }
 
     case 'prefill': {
       prefillFromBuffer(msg.frames as Float32Array[]);
-      break;
-    }
-
-    case 'prefill-history': {
-      const allFrames  = msg.allFrames  as Uint8Array;
-      const frameCount = msg.frameCount as number;
-      const binCount   = msg.binCount   as number;
-      const serverMinDb = msg.serverMinDb as number;
-      const serverMaxDb = msg.serverMaxDb as number;
-
-      // Reconstruct Uint8Array[] views from the flat buffer
-      const frames: Uint8Array[] = new Array(frameCount);
-      for (let i = 0; i < frameCount; i++) {
-        frames[i] = allFrames.subarray(i * binCount, (i + 1) * binCount);
-      }
-
-      if (w < 1 || h < 1) {
-        pendingHistory = { frames, binCount, serverMinDb, serverMaxDb };
-      } else {
-        prefillHistory(frames, binCount, serverMinDb, serverMaxDb);
-      }
       break;
     }
 
@@ -521,22 +429,11 @@ self.onmessage = (e: MessageEvent) => {
 
     case 'resize': {
       resize(msg.width as number, msg.height as number);
-      // If history arrived before we had real dimensions, draw it now
-      if (pendingHistory && w > 0 && h > 0) {
-        const ph = pendingHistory;
-        pendingHistory = null;
-        prefillHistory(ph.frames, ph.binCount, ph.serverMinDb, ph.serverMaxDb);
-      }
       break;
     }
 
     case 'clear': {
       clear();
-      break;
-    }
-
-    case 'seek-offset': {
-      seekOffset = msg.offset as number;
       break;
     }
 
@@ -558,4 +455,18 @@ self.onmessage = (e: MessageEvent) => {
       break;
     }
   }
+}
+
+// Main thread messages arrive on self; decoded FFT rows can also arrive over a
+// direct MessagePort from the FFT decode worker, bypassing the main thread.
+self.onmessage = (e: MessageEvent) => {
+  if (e.data?.type === 'attach-port') {
+    const port = e.ports[0];
+    if (port) {
+      port.onmessage = (ev) => handleMessage(ev.data);
+      port.start();
+    }
+    return;
+  }
+  handleMessage(e.data);
 };

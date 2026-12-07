@@ -105,9 +105,8 @@ collaboration with vendors who value open, browser-based SDR.
 - **Stereo FM** — 19 kHz pilot PLL, L−R DSB-SC demodulation, SNR-proportional stereo blend and RDS (PS/RT/PTY/PI/clock).
 - **C-QUAM AM stereo** — automatic pilot detection and PLL confirmation; experimental and always looking for field reports.
 - **Synchronous AM** — carrier PLL for fading or weak AM signals.
-- **Fast tuning** — spectrum/waterfall click-to-tune, fine-tune drag, scroll tuning, zoom, pan and range selection.
+- **Fast tuning** — spectrum/waterfall click-to-tune, fine-tune drag, scroll tuning, zoom, pan and range selection on both surfaces.
 - **USB/LSB sideband-aware tuning indicator** — dial at the passband edge, bandwidth extending left or right.
-- **Waterfall history and rewind** — scroll back through recent spectrum history.
 - **Signal analysis** — secondary FFT, signal level/SNR analysis and a client-side signal identifier that ranks likely decoder modes.
 - **Music identification** — identify the currently tuned song with AudD or ACRCloud from the admin-configured provider.
 - **Audio output routing** — send receiver audio to the system default or a chosen speaker/headset/device from the audio side panel; the selection is remembered across reloads. Output labels appear after the browser grants device-name permission, and browsers without `AudioContext.setSinkId` fall back to the system default.

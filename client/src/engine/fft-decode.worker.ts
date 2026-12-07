@@ -8,10 +8,14 @@
 //
 // Message in:
 //   { id: number, type: FftMsgType, payload: ArrayBuffer }  (payload transferred)
+//   { type: 'attach-waterfall-port', port: MessagePort }
 //
-// Message out:
+// Message out (main thread):
 //   { id: number, fftData: Float32Array, wireBytes: number, rawBytes: number }
 //   (fftData transferred)
+//
+// Message out (waterfall worker, when its port is attached):
+//   { type: 'frame', fftData: Float32Array }  (transferred)
 // ============================================================
 
 import { inflateSync } from 'fflate';
@@ -45,7 +49,19 @@ export interface FftDecodeResult {
   rawBytes: number;
 }
 
-self.onmessage = (e: MessageEvent<FftDecodeRequest>) => {
+let waterfallPort: MessagePort | null = null;
+
+self.onmessage = (
+  e: MessageEvent<FftDecodeRequest | { type: 'attach-waterfall-port'; port: MessagePort }>,
+) => {
+  if (typeof e.data?.type === 'string') {
+    if (e.data.type === 'attach-waterfall-port') {
+      waterfallPort = e.data.port;
+      waterfallPort.start();
+    }
+    return;
+  }
+
   const { id, type, payload } = e.data;
   const wireBytes = payload.byteLength;
 
@@ -121,6 +137,17 @@ self.onmessage = (e: MessageEvent<FftDecodeRequest>) => {
     // bin), not the Float32Array the renderer consumes. Comparing against
     // f32 (x4) overstated the compression ratio.
     const rawBytes = fftData.length;
+
+    // Feed the waterfall worker directly over a MessageChannel. This bypasses
+    // the main thread entirely, so UI/tuning work can never delay a row.
+    if (waterfallPort) {
+      const forWaterfall = fftData.slice();
+      waterfallPort.postMessage(
+        { type: 'frame', fftData: forWaterfall },
+        [forWaterfall.buffer],
+      );
+    }
+
     const result: FftDecodeResult = { id, fftData, wireBytes, rawBytes };
     self.postMessage(result, { transfer: [fftData.buffer] });
 

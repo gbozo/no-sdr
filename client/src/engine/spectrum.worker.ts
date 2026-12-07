@@ -43,6 +43,7 @@
 //     centerFrequency?: number }
 //
 // (worker → main) { type: 'auto-tune-peak', hz: number | null, snr: number }
+// (worker → main) { type: 'passband-peak', hz: number | null, snr: number }
 // ============================================================
 
 import { SpectrumRenderer } from './spectrum.js';
@@ -51,6 +52,7 @@ import { SpectrumRenderer } from './spectrum.js';
 
 let renderer: SpectrumRenderer | null = null;
 let dpr = 1;
+let lastPeakPost = 0;
 
 // ---- Message handler ----
 
@@ -78,15 +80,25 @@ self.onmessage = (e: MessageEvent) => {
       if (!renderer) break;
       const fftData = msg.fftData as Float32Array;
       if (!renderer.draw(fftData, msg.mobile === true)) break;
-      renderer.drawTuningIndicator(
-        msg.tuneOffset as number,
-        msg.bandwidth as number,
-        msg.sampleRate as number,
-        (msg.sideband as 'both' | 'upper' | 'lower' | 'none' | undefined) ?? 'both',
-        msg.centerFrequency as number | undefined,
-        msg.snr as number | undefined,
-        msg.mobile === true,
-      );
+      // The passband/tag are DOM overlays now. Keep the renderer's peak
+      // tracking (it owns the exact pixel mapping) and publish it a couple of
+      // times a second so the tag stays cheap and shared with auto-tune.
+      const peakNow = performance.now();
+      if (peakNow - lastPeakPost >= 500) {
+        lastPeakPost = peakNow;
+        const peak = renderer.trackPassbandPeak(
+          msg.tuneOffset as number,
+          msg.bandwidth as number,
+          msg.sampleRate as number,
+          (msg.sideband as 'both' | 'upper' | 'lower' | 'none' | undefined) ?? 'both',
+          msg.centerFrequency as number | undefined,
+        );
+        self.postMessage({
+          type: 'passband-peak',
+          hz: peak?.hz ?? null,
+          snr: peak?.snr ?? 0,
+        });
+      }
       if (
         typeof msg.decoderStartOffset === 'number' &&
         typeof msg.decoderEndOffset === 'number'

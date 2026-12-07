@@ -10,12 +10,6 @@ import { getPalette, type Palette } from './palettes.js';
 
 type SpectrumFillMode = 'off' | 'solid' | 'gradient';
 
-function formatTuneFrequency(hz: number): string {
-  if (hz >= 1e9) return `${(hz / 1e9).toFixed(4)} GHz`;
-  if (hz >= 1e6) return `${(hz / 1e6).toFixed(4)} MHz`;
-  if (hz >= 1e3) return `${(hz / 1e3).toFixed(1)} kHz`;
-  return `${Math.round(hz)} Hz`;
-}
 
 export class SpectrumRenderer {
   private ctx: OffscreenCanvasRenderingContext2D;
@@ -472,115 +466,6 @@ export class SpectrumRenderer {
     }
 
     return true;
-  }
-
-  /**
-   * Draw a tuning indicator at the given frequency offset
-   */
-  drawTuningIndicator(
-    offset: number,
-    bandwidth: number,
-    sampleRate: number,
-    sideband: 'both' | 'upper' | 'lower' | 'none' = 'both',
-    centerFrequency?: number,
-    snr?: number,
-    mobile = false,
-  ): void {
-    if (!this.ready || this.paused) return;
-
-    const w = this.canvas.width;
-    const h = this.canvas.height;
-    const ctx = this.ctx;
-
-    // Convert frequency offset to canvas pixel — zoom-aware.
-    // SSB puts the dial/carrier at one edge of the passband.
-    const { centerX, left, right } = this.passbandPixels(offset, bandwidth, sampleRate, sideband);
-
-    // Draw bandwidth rectangle
-    ctx.fillStyle = 'rgba(74, 163, 255, 0.22)';
-    ctx.fillRect(left, 0, right - left, h);
-
-    // Draw dial / tuning line
-    ctx.strokeStyle = 'rgba(255, 0, 255, 0.9)';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([2, 2]);
-    ctx.beginPath();
-    ctx.moveTo(centerX, 0);
-    ctx.lineTo(centerX, h);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Draw bandwidth edges
-    ctx.strokeStyle = 'rgba(255, 0, 255, 0.95)';
-    ctx.lineWidth = 0.8;
-    ctx.beginPath();
-    ctx.moveTo(left, 0);
-    ctx.lineTo(left, h);
-    ctx.moveTo(right, 0);
-    ctx.lineTo(right, h);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Track the strongest bin inside the tuner passband once per second, then
-    // place the frequency tag and arrow at that peak rather than at the dial.
-    if (centerFrequency != null && this._pixelDbBuf) {
-      const now = performance.now();
-      if (now - this.lastPeakTrackAt >= 1000) {
-        this.lastPeakTrackAt = now;
-        this.updatePassbandPeak(offset, bandwidth, sampleRate, sideband, centerFrequency);
-      }
-    }
-
-    if (centerFrequency != null) {
-      const viewSpan = this.zoomEnd - this.zoomStart;
-      const peakFrac = (this.peakTrackHz - centerFrequency) / sampleRate + 0.5;
-      const peakX = this.peakTrackValid
-        ? ((peakFrac - this.zoomStart) / viewSpan) * w
-        : centerX;
-      const onScreen = this.peakTrackValid && peakX >= 0 && peakX <= w;
-
-      const tagX = onScreen ? peakX : centerX;
-      const tagHz = onScreen ? this.peakTrackHz : centerFrequency + offset;
-      const tagSnr = onScreen ? this.peakTrackSnr : (snr ?? 0);
-      const snrPart = tagSnr > 0 ? ` +${Math.round(tagSnr)}` : '';
-      const text = `${formatTuneFrequency(tagHz)}${snrPart}`;
-      const scale = mobile ? 2.5 : 1;
-      ctx.font = `bold ${10 * scale}px monospace`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      const textWidth = ctx.measureText(text).width;
-      const margin = 4 * scale;
-      const labelX = Math.max(textWidth / 2 + margin, Math.min(w - textWidth / 2 - margin, tagX));
-      const labelTop = scale;
-      const labelHeight = 12 * scale;
-      const padX = 3 * scale;
-
-      ctx.fillStyle = 'rgba(0,0,0,0.6)';
-      ctx.fillRect(labelX - textWidth / 2 - padX, labelTop, textWidth + padX * 2, labelHeight);
-      ctx.fillStyle = '#08a2fb';
-      ctx.fillText(text, labelX, labelTop + 11 * scale);
-
-      ctx.beginPath();
-      ctx.moveTo(tagX, 18 * scale);
-      ctx.lineTo(tagX - 4 * scale, 11 * scale);
-      ctx.lineTo(tagX + 4 * scale, 11 * scale);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.textBaseline = 'alphabetic';
-    }
-
-    const range = this.maxDb - this.minDb;
-    // dB labels — larger on mobile where the canvas is DPR-scaled.
-    const gridScale = mobile ? 3 : 1;
-    ctx.fillStyle = '#ffffff65';
-    ctx.font = `${9 * gridScale}px monospace`;
-    ctx.textAlign = 'center';
-
-    for (let db = Math.ceil(this.minDb / 20) * 20; db <= this.maxDb; db += 10) {
-      const y = h - ((db - this.minDb) / range) * h;
-      ctx.fillText(`${db}`, right + 9 * gridScale, y - 2 * gridScale);
-    }
   }
 
   /**

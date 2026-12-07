@@ -300,6 +300,12 @@ const MarkerBar: Component = () => {
   const [tipWidth, setTipWidth] = createSignal(0);
   const [cursor, setCursor] = createSignal({ x: 0, y: 0, barTop: 0 });
 
+  // The ribbon's "is this bookmark tuned?" highlight is cosmetic. Reading the
+  // live dial from the full-canvas repaint effect made every fine-tune step
+  // (once per animation frame) repaint bands, bookmarks and listeners. Keep a
+  // slow copy instead; the spectrum/waterfall overlays still follow at rAF.
+  const [tunedDisplay, setTunedDisplay] = createSignal(store.tunedFrequency());
+
   let hits: { bookmarks: BookmarkHit[]; bands: BandHit[]; listeners: ListenerHit[] } = {
     bookmarks: [],
     bands: [],
@@ -314,10 +320,26 @@ const MarkerBar: Component = () => {
     onCleanup(() => clearInterval(id));
   });
 
+  // Delay the tuned-bookmark highlight until the dial has settled. Tuning
+  // itself must not repaint the ribbon; the highlight is cosmetic and can wait
+  // until the user stops turning.
+  let dialSettleTimer: ReturnType<typeof setTimeout> | undefined;
+  createEffect(() => {
+    const hz = store.displayTunedFrequency();
+    if (dialSettleTimer) clearTimeout(dialSettleTimer);
+    dialSettleTimer = setTimeout(() => {
+      dialSettleTimer = undefined;
+      setTunedDisplay(hz);
+    }, 300);
+  });
+  onCleanup(() => {
+    if (dialSettleTimer) clearTimeout(dialSettleTimer);
+  });
+
   const satelliteMark = createMemo<Mark | null>(() => {
-    satTick();
     const selection = store.satelliteTrack();
     if (!selection) return null;
+    satTick();
     const satrec = makeSatrec({
       tle1: selection.tle1,
       tle2: selection.tle2,
@@ -373,14 +395,14 @@ const MarkerBar: Component = () => {
   });
 
   const satelliteRosterMarks = createMemo<Mark[]>(() => {
-    satTick();
     const mode = store.satelliteRibbonMode();
     if (mode === 'off') return [];
+    satTick();
     const station = satelliteRibbonStation();
     if (!station) return [];
 
     const trackedNorad = store.satelliteTrack()?.norad;
-    const band = bandOf(store.tunedFrequency());
+    const band = bandOf(tunedDisplay());
     const now = new Date(serverNowMs());
     const rows: SatellitePassRow[] = satelliteRibbonRows();
     const chosen = mode === 'aos' ? rows.filter((row) => row.pass.visibleNow) : rows;
@@ -630,7 +652,7 @@ const MarkerBar: Component = () => {
       occupied,
     });
 
-    const tunedFreq = store.tunedFrequency();
+    const tunedFreq = tunedDisplay();
     for (const p of placed) {
       const y = BAND_H + ROW_TOP_GAP + (ROWS - 1 - (p.row ?? 0)) * ROW_H;
       const x = p.x;

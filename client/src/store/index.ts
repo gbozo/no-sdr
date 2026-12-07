@@ -397,12 +397,22 @@ function createStore() {
   // Computed: actual tuned frequency
   const tunedFrequency = () => centerFrequency() + tuneOffset();
 
+  // Drag preview: visual tuning offset while the user is fine-tuning. Null when
+  // not dragging. The engine/network state (`tuneOffset`) is committed at a
+  // lower cadence, so overlays and the frequency dial can stay smooth without
+  // re-rendering every other store consumer at pointer rate.
+  const [tuningPreview, setTuningPreview] = createSignal<number | null>(null);
+  const displayTuneOffset = () => tuningPreview() ?? tuneOffset();
+  const displayTunedFrequency = () => centerFrequency() + displayTuneOffset();
+
   // ---- Audio ----
   const [volume, setVolume] = persist<number>('audio.volume', 0.8);
   const [muted, setMuted] = persist<boolean>('audio.muted', false);
   const [squelch, setSquelch] = persist<number | null>('audio.squelch', null);
   const [signalLevel, setSignalLevel] = createSignal(-120); // dB
   const [snr, setSnr] = createSignal(0); // dB, FFT-derived
+  /** Strongest bin inside the tuner passband, for the DOM tuning tag. */
+  const [tuningPeak, setTuningPeak] = createSignal<{ hz: number; snr: number } | null>(null);
   const [stereoDetected, setStereoDetected] = createSignal(false);
   const [stereoEnabled, setStereoEnabled] = persist<boolean>('audio.stereoEnabled', true);
   const [stereoThreshold, setStereoThreshold] = persist<number>('audio.stereoThreshold', -60);
@@ -1511,6 +1521,8 @@ function createStore() {
     },
     tuningStep, setTuningStep,
     tunedFrequency,
+    tuningPreview, setTuningPreview,
+    displayTuneOffset, displayTunedFrequency,
 
     // Audio
     volume, setVolume,
@@ -1518,6 +1530,7 @@ function createStore() {
     squelch, setSquelch,
     signalLevel, setSignalLevel,
     snr, setSnr,
+    tuningPeak, setTuningPeak,
     stereoDetected, setStereoDetected,
     stereoEnabled, setStereoEnabled,
     stereoThreshold, setStereoThreshold,
