@@ -453,6 +453,122 @@ function redrawDetailFromRing(): void {
   dctx.putImageData(img, 0, 0);
 }
 
+/** Server history (Uint8-quantized dB) into the full-span base canvas. */
+function prefillMainFromHistory(
+  allFrames: Uint8Array,
+  frameCount: number,
+  binCount: number,
+  serverMinDb: number,
+  serverMaxDb: number,
+): void {
+  if (!ctx || w < 1 || h < 1 || frameCount <= 0 || binCount <= 0) return;
+  const serverRange = serverMaxDb - serverMinDb;
+  const clientRange = maxDb - minDb;
+  if (serverRange === 0 || clientRange === 0) return;
+
+  const rowCount = Math.min(frameCount, h);
+  const startIdx = frameCount - rowCount;
+  const binsPerPx = binCount / w;
+  const img = ctx.createImageData(w, rowCount);
+  const pixels = img.data;
+
+  for (let row = 0; row < rowCount; row++) {
+    const frame = startIdx + (rowCount - 1 - row); // newest at the top
+    const off = frame * binCount;
+    const rowOffset = row * w * 4;
+
+    for (let x = 0; x < w; x++) {
+      const binF = w > 1 ? (x / (w - 1)) * (binCount - 1) : 0;
+      let u8: number;
+      if (binsPerPx <= 1) {
+        const lo = Math.floor(binF);
+        const hi = Math.min(lo + 1, binCount - 1);
+        u8 = Math.round(allFrames[off + lo] + (binF - lo) * (allFrames[off + hi] - allFrames[off + lo]));
+      } else {
+        const bs = Math.max(0, Math.floor(binF));
+        const be = Math.min(binCount, Math.ceil(binF + binsPerPx));
+        u8 = allFrames[off + bs];
+        for (let k = bs + 1; k < be; k++) {
+          const v = allFrames[off + k];
+          if (v > u8) u8 = v;
+        }
+      }
+      const db = serverMinDb + (u8 / 255) * serverRange;
+      const normalized = (db - minDb) / clientRange;
+      const palIdx = Math.max(0, Math.min(255, Math.round(Math.pow(Math.max(0, normalized), gamma) * 255)));
+      const color = palette[palIdx];
+      const o = rowOffset + x * 4;
+      pixels[o]     = color[0];
+      pixels[o + 1] = color[1];
+      pixels[o + 2] = color[2];
+      pixels[o + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+}
+
+/** Server history into the quantized ring, resampled to the live bin count. */
+function prefillRingFromHistory(
+  allFrames: Uint8Array,
+  frameCount: number,
+  binCount: number,
+  serverMinDb: number,
+  serverMaxDb: number,
+  liveBinCount: number,
+): void {
+  if (!dctx || frameCount <= 0 || binCount <= 0) return;
+  const bins = liveBinCount > 0 ? liveBinCount : binCount;
+  ensureRing(dh, bins);
+  if (!ringData || ringBins === 0) return;
+
+  const serverRange = serverMaxDb - serverMinDb;
+  const ringScale = 255 / RING_RANGE;
+  const lut = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    const db = serverMinDb + (i / 255) * serverRange;
+    let t = (db - RING_MIN_DB) * ringScale;
+    t = t < 0 ? 0 : t > 255 ? 255 : t;
+    lut[i] = Math.round(t);
+  }
+
+  // Only the newest capacity rows survive; skip the rest to save work.
+  const first = Math.max(0, frameCount - ringCapacity);
+  for (let f = first; f < frameCount; f++) {
+    const off = f * binCount;
+    const dst = ringHead * ringBins;
+
+    if (binCount === ringBins) {
+      for (let x = 0; x < ringBins; x++) ringData[dst + x] = lut[allFrames[off + x]];
+    } else if (binCount > ringBins) {
+      const ratio = binCount / ringBins;
+      for (let x = 0; x < ringBins; x++) {
+        const bs = Math.floor(x * ratio);
+        const be = Math.min(binCount, Math.max(bs + 1, Math.floor((x + 1) * ratio)));
+        let u8 = allFrames[off + bs];
+        for (let k = bs + 1; k < be; k++) {
+          const v = allFrames[off + k];
+          if (v > u8) u8 = v;
+        }
+        ringData[dst + x] = lut[u8];
+      }
+    } else {
+      const scale = (binCount - 1) / Math.max(1, ringBins - 1);
+      for (let x = 0; x < ringBins; x++) {
+        const src = x * scale;
+        const lo = Math.floor(src);
+        const hi = Math.min(lo + 1, binCount - 1);
+        const t = src - lo;
+        const u8 = Math.round(allFrames[off + lo] + t * (allFrames[off + hi] - allFrames[off + lo]));
+        ringData[dst + x] = lut[u8];
+      }
+    }
+
+    ringHead = (ringHead + 1) % ringCapacity;
+    if (ringCount < ringCapacity) ringCount++;
+  }
+}
+
 function prefillFromBuffer(frames: Float32Array[]): void {
   if (!ctx || frames.length === 0 || w < 1 || h < 1) return;
 
@@ -578,6 +694,30 @@ function handleMessage(msg: any): void {
 
     case 'prefill': {
       prefillFromBuffer(msg.frames as Float32Array[]);
+      break;
+    }
+
+    case 'history': {
+      const allFrames = msg.allFrames as Uint8Array;
+      prefillMainFromHistory(
+        allFrames,
+        msg.frameCount as number,
+        msg.binCount as number,
+        msg.serverMinDb as number,
+        msg.serverMaxDb as number,
+      );
+      prefillRingFromHistory(
+        allFrames,
+        msg.frameCount as number,
+        msg.binCount as number,
+        msg.serverMinDb as number,
+        msg.serverMaxDb as number,
+        msg.liveBinCount as number,
+      );
+      if (detailActive) {
+        bootstrapDetail();
+        redrawDetailFromRing();
+      }
       break;
     }
 

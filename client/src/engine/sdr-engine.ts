@@ -12,6 +12,7 @@ import {
   MSG_FFT_ADPCM,
   MSG_FFT_DEFLATE,
   MSG_FFT_RANGE,
+  MSG_FFT_HISTORY,
   MSG_IQ,
   MSG_IQ_ADPCM,
   MSG_AUDIO,
@@ -30,6 +31,12 @@ import {
   DEMOD_MODES,
   DIGITAL_MODES,
   ImaAdpcmDecoder,
+  decodeFftAdpcm,
+  FFT_HISTORY_CODEC_DEFLATE,
+  FFT_HISTORY_CODEC_ADPCM,
+  FFT_HISTORY_CODEC_RANGE,
+  FFT_HISTORY_CODEC_RANGE_FRAME,
+  decodeRangeHistory,
   type ServerMeta,
   type ClientCommand,
   type CodecType,
@@ -38,6 +45,7 @@ import {
   type DemodMode,
   normalizeSpectrumZoom,
 } from '~/shared';
+import { inflateSync } from 'fflate';
 import { OpusDecoder } from 'opus-decoder';
 import type { FftDecodeRequest, FftDecodeResult } from './fft-decode.worker.js';
 import type { FftAnalysisFrame, FftAnalysisResult } from './fft-analysis.worker.js';
@@ -196,6 +204,15 @@ export class SdrEngine {
   private originFftDongle = '';
   /** Last requested sharp-overlay state, replayed when the worker is (re)born. */
   private waterfallDetailState = { active: false, start: 0, end: 1 };
+
+  // Server FFT history can arrive before attachCanvases builds the worker.
+  private pendingHistory: {
+    allFrames: Uint8Array;
+    frameCount: number;
+    binCount: number;
+    serverMinDb: number;
+    serverMaxDb: number;
+  } | null = null;
   // Waterfall is now rendered by a dedicated Worker via OffscreenCanvas.
   // The main thread keeps a reference to the canvas element only.
   private waterfallWorker: Worker | null = null;
@@ -632,6 +649,24 @@ export class SdrEngine {
       ...this.waterfallDetailState,
     });
 
+    // History may have arrived while the worker was being created.
+    if (this.pendingHistory) {
+      const h = this.pendingHistory;
+      this.pendingHistory = null;
+      this.waterfallWorker.postMessage(
+        {
+          type: 'history',
+          allFrames: h.allFrames,
+          frameCount: h.frameCount,
+          binCount: h.binCount,
+          serverMinDb: h.serverMinDb,
+          serverMaxDb: h.serverMaxDb,
+          liveBinCount: store.fftSize(),
+        },
+        [h.allFrames.buffer],
+      );
+    }
+
     // FFT decode -> waterfall worker direct pipe. Rows no longer round-trip
     // through the main thread, so UI work (tuning, panels, DOM) cannot stall
     // the waterfall.
@@ -936,6 +971,7 @@ export class SdrEngine {
     this.fftSource = 'origin';
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.send({ cmd: 'fft_transport', mode: 'origin' });
+      this.send({ cmd: 'request_history' });
     }
   }
 
@@ -1020,7 +1056,8 @@ export class SdrEngine {
         type === MSG_FFT_COMPRESSED ||
         type === MSG_FFT_ADPCM ||
         type === MSG_FFT_DEFLATE ||
-        type === MSG_FFT_RANGE)
+        type === MSG_FFT_RANGE ||
+        type === MSG_FFT_HISTORY)
     ) {
       return;
     }
@@ -1205,6 +1242,123 @@ export class SdrEngine {
         const json = decoder.decode(payload);
         const meta: ServerMeta = JSON.parse(json);
         this.handleMetaMessage(meta);
+        break;
+      }
+
+      case MSG_FFT_HISTORY: {
+        // Wire (payload, after type byte stripped):
+        //   [Uint16 frameCount LE][Uint32 binCount LE][Int16 minDb LE][Int16 maxDb LE]
+        //   [Uint8 codec][compressed/raw frame data...]
+        try {
+          const v = new DataView(payload);
+          const frameCount = v.getUint16(0, true);
+          const binCount   = v.getUint32(2, true);
+          const minDb      = v.getInt16(6, true);
+          const maxDb      = v.getInt16(8, true);
+          const codec      = v.getUint8(10);
+
+          if (frameCount > 0 && binCount > 0) {
+            const serverRange = maxDb - minDb;
+            const totalSamples = frameCount * binCount;
+            let allFrames: Uint8Array;
+
+            if (codec === FFT_HISTORY_CODEC_DEFLATE) {
+              const delta = inflateSync(new Uint8Array(payload, 11));
+              allFrames = new Uint8Array(totalSamples);
+              allFrames[0] = delta[0];
+              for (let i = 1; i < totalSamples; i++) {
+                allFrames[i] = (allFrames[i - 1] + delta[i]) & 0xFF;
+              }
+            } else if (codec === FFT_HISTORY_CODEC_ADPCM) {
+              const adpcmPayload = payload.slice(11);
+              const float32 = decodeFftAdpcm(adpcmPayload);
+              allFrames = new Uint8Array(totalSamples);
+              for (let i = 0; i < totalSamples; i++) {
+                const n = (float32[i] - minDb) / serverRange;
+                allFrames[i] = n < 0 ? 0 : n > 1 ? 255 : Math.round(n * 255);
+              }
+            } else if (codec === FFT_HISTORY_CODEC_RANGE) {
+              allFrames = decodeRangeHistory(new Uint8Array(payload, 11), frameCount, binCount);
+            } else if (codec === FFT_HISTORY_CODEC_RANGE_FRAME) {
+              const bytes = new Uint8Array(payload, 11);
+              const view = new DataView(payload, 11);
+              allFrames = new Uint8Array(totalSamples);
+              let pos = 0;
+              for (let f = 0; f < frameCount; f++) {
+                if (pos + 4 > bytes.length) break;
+                const len = view.getUint32(pos, true);
+                pos += 4;
+                if (len === 0 || pos + len > bytes.length) break;
+                const frame = decodeRangeHistory(bytes.subarray(pos, pos + len), 1, binCount);
+                allFrames.set(frame, f * binCount);
+                pos += len;
+              }
+            } else {
+              allFrames = new Uint8Array(payload, 11, totalSamples).slice();
+            }
+
+            const liveBinCount = store.fftSize() || binCount;
+            const forWorker = allFrames.slice();
+            if (this.waterfallWorker) {
+              this.waterfallWorker.postMessage(
+                {
+                  type: 'history',
+                  allFrames: forWorker,
+                  frameCount,
+                  binCount,
+                  serverMinDb: minDb,
+                  serverMaxDb: maxDb,
+                  liveBinCount,
+                },
+                [forWorker.buffer],
+              );
+            } else {
+              this.pendingHistory = {
+                allFrames: forWorker,
+                frameCount,
+                binCount,
+                serverMinDb: minDb,
+                serverMaxDb: maxDb,
+              };
+            }
+
+            // Populate the analysis/decoder ring in batches; wide FFTs can
+            // otherwise block the main thread for a hundred milliseconds.
+            const BATCH_SIZE = 20;
+            this.fftBuffer.reset();
+            let batchIdx = 0;
+            const processBatch = () => {
+              const end = Math.min(batchIdx + BATCH_SIZE, frameCount);
+              for (; batchIdx < end; batchIdx++) {
+                const off = batchIdx * binCount;
+                if (liveBinCount === binCount) {
+                  const f32 = new Float32Array(binCount);
+                  for (let b = 0; b < binCount; b++) {
+                    f32[b] = minDb + (allFrames[off + b] / 255) * serverRange;
+                  }
+                  this.fftBuffer.push(f32);
+                } else {
+                  const f32 = new Float32Array(liveBinCount);
+                  const scale = (binCount - 1) / Math.max(1, liveBinCount - 1);
+                  for (let b = 0; b < liveBinCount; b++) {
+                    const src = b * scale;
+                    const lo  = Math.floor(src);
+                    const hi  = Math.min(lo + 1, binCount - 1);
+                    const t   = src - lo;
+                    const dbLo = minDb + (allFrames[off + lo] / 255) * serverRange;
+                    const dbHi = minDb + (allFrames[off + hi] / 255) * serverRange;
+                    f32[b] = dbLo + t * (dbHi - dbLo);
+                  }
+                  this.fftBuffer.push(f32);
+                }
+              }
+              if (batchIdx < frameCount) setTimeout(processBatch, 0);
+            };
+            processBatch();
+          }
+        } catch (e) {
+          console.error('[FFT_HISTORY] decode error:', e);
+        }
         break;
       }
 
