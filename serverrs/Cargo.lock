@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "serverrs"
-version = "2.43.0"
+version = "2.44.0"
 dependencies = [
  "anyhow",
  "approx",
