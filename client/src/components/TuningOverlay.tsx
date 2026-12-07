@@ -214,14 +214,14 @@ const TuningOverlay: Component<Props> = (props) => {
       <Show when={tag()}>
         {(t) => (
           <div
-            class="absolute top-1 left-0 w-full"
+            class="absolute top-0 left-0 w-full"
             style={{
               transform: `translateX(${Math.max(10, Math.min(90, t().pct))}%)`,
               'will-change': 'transform',
             }}
           >
             <div class="absolute left-0 top-0 -translate-x-1/2">
-              <div class="whitespace-nowrap rounded-[2px] bg-black/65 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#08a2fb]">
+              <div class="whitespace-nowrap rounded-[2px] bg-transparent px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#08a2fb]">
                 {t().text}
               </div>
               <div class="mx-auto h-0 w-0 border-x-[4px] border-x-transparent border-t-[5px] border-t-[#08a2fb]" />
