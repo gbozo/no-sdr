@@ -16,7 +16,12 @@ interface HourRow { startMs: number; count: number }
 interface FrequencyRow { frequencyHz: number; count: number; modes: string[]; decoders: string[] }
 interface CallsignRow { callsign: string; count: number; lastMs: number; frequencyHz: number }
 interface CountryRow { country: string; count: number; mode: string }
-interface GridRow { grid: string; count: number }
+interface GridRow {
+  grid: string;
+  count: number;
+  mode?: string;
+  modes?: Array<{ mode: string; count: number }>;
+}
 interface PositionRow { lat: number; lon: number; count: number; mode: string }
 interface StationRow { callsign: string; location: string; lat: number; lon: number }
 
@@ -168,7 +173,9 @@ const AnalyticsPage: Component = () => {
       });
       marker.bindPopup(
         `<div class="map-popup"><div class="map-popup-title">${row.grid}</div>` +
-        `<div class="map-popup-sub">${row.count} decodes</div></div>`,
+        `<div class="map-popup-sub">${row.count} decodes${row.modes?.length
+          ? ` · ${row.modes.map((m) => `${m.mode.toUpperCase()} ${m.count}`).join(' · ')}`
+          : row.mode ? ` · ${row.mode.toUpperCase()}` : ''}</div></div>`,
         { className: 'sdr-map-popup', maxWidth: 220 },
       );
       marker.addTo(layer);

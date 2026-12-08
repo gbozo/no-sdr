@@ -628,6 +628,7 @@ impl DecoderStore {
         let mut callsign_stats: HashMap<String, CallsignStat> = HashMap::new();
         let mut country_stats: HashMap<String, CountryStat> = HashMap::new();
         let mut grid_counts: HashMap<String, i64> = HashMap::new();
+        let mut grid_modes: HashMap<String, HashMap<String, i64>> = HashMap::new();
         let mut positions: HashMap<String, (f64, f64, i64, String)> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(&format!(
             "SELECT mode, text, frequency_hz, received_ms, payload
@@ -667,10 +668,15 @@ impl DecoderStore {
                         *entry.modes.entry(mode.clone()).or_default() += 1;
                     }
                     if let Some(grid) = extract_grid_value(&payload, &mode, &text) {
-                        *grid_counts.entry(grid).or_default() += 1;
+                        *grid_counts.entry(grid.clone()).or_default() += 1;
+                        *grid_modes
+                            .entry(grid)
+                            .or_default()
+                            .entry(mode.clone())
+                            .or_default() += 1;
                     }
                     if let Some((lat, lon)) = extract_position(&payload) {
-                        let key = format!("{lat:.2},{lon:.2}");
+                        let key = format!("{lat:.2},{lon:.2},{mode}");
                         let entry = positions.entry(key).or_insert((lat, lon, 0, mode.clone()));
                         entry.2 += 1;
                     }
@@ -730,7 +736,27 @@ impl DecoderStore {
         grids.truncate(400);
         let grids: Vec<Value> = grids
             .into_iter()
-            .map(|(grid, count)| json!({ "grid": grid, "count": count }))
+            .map(|(grid, count)| {
+                let mut mode_counts: Vec<(String, i64)> = grid_modes
+                    .get(&grid)
+                    .map(|modes| {
+                        modes
+                            .iter()
+                            .map(|(mode, count)| (mode.clone(), *count))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                mode_counts.sort_by(|a, b| b.1.cmp(&a.1));
+                let mode = mode_counts
+                    .first()
+                    .map(|(mode, _)| mode.clone())
+                    .unwrap_or_default();
+                let modes: Vec<Value> = mode_counts
+                    .into_iter()
+                    .map(|(mode, count)| json!({ "mode": mode, "count": count }))
+                    .collect();
+                json!({ "grid": grid, "count": count, "mode": mode, "modes": modes })
+            })
             .collect();
 
         let mut positions: Vec<_> = positions.into_values().collect();
