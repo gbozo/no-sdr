@@ -751,19 +751,6 @@ export const ReceiverPanel: Component = () => {
           {DEMOD_MODES[store.mode()]?.description ?? ''}
         </div>
 
-        <div class="mt-2 flex items-center gap-2">
-          <button
-            class="mil-btn text-[10px] px-3 py-1"
-            onClick={() => engine.autoTunePeak()}
-            title="Tune to the strongest peak in the current filter passband"
-          >
-            Auto Tune
-          </button>
-          <span class="text-[9px] font-mono text-text-muted">
-            strongest peak in passband
-          </span>
-        </div>
-
         {/* Filter Bandwidth */}
         <div class="mt-3 pt-2 border-t border-border/40">
           <div class="flex justify-between items-center mb-1">

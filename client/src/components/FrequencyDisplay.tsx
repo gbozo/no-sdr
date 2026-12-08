@@ -263,8 +263,8 @@ const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
               Hz
               <Show when={store.stereoDetected() && (store.mode() === 'wfm' || store.mode() === 'am' || store.mode() === 'am-stereo')}>
                 <span
-                  class="absolute bottom-full left-0 mb-0.5 text-[9px] font-mono font-bold tracking-wider
-                         px-1 py-px rounded whitespace-nowrap
+                  class="absolute bottom-full left-0 mb-0 text-[8px] font-mono font-bold tracking-wider
+                         px-0.5 py-px rounded whitespace-nowrap
                          text-green border border-green/40 bg-green-dim shadow-[0_0_4px_rgba(56,193,128,0.3)]"
                 >
                   STEREO
@@ -273,33 +273,51 @@ const FrequencyDisplay: Component<{ embedded?: boolean }> = (props) => {
             </span>
           </div>
 
-          <Show when={store.satelliteTrack()}>
-            <div
-              class={`mt-1 inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5
-                      text-[8px] font-mono uppercase tracking-wider ${
-                store.satelliteFollow()
-                  ? 'border-cyan/45 text-cyan bg-cyan/5'
-                  : 'border-amber/35 text-amber bg-amber/5'
-              }`}
-              title={store.satelliteFollow()
-                ? 'Doppler lock active — the dial follows the satellite'
-                : 'Satellite selected — manual tuning has released the lock'}
+          <div class="mt-1 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm border
+                     border-[var(--sdr-accent)]/40 bg-[var(--sdr-accent)]/5 text-[var(--sdr-accent)]
+                     hover:bg-[var(--sdr-accent)]/15 hover:border-[var(--sdr-accent)] transition-colors"
+              onClick={() => await_engine().engine.autoTunePeak()}
+              title="Auto tune: move the dial to the strongest signal peak inside the current filter passband"
+              aria-label="Auto tune to the strongest peak in the passband"
             >
-              <svg class="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2.2" y="5.4" width="7.6" height="5.3" rx="1" />
-                <Show
-                  when={store.satelliteFollow()}
-                  fallback={<path d="M6 5.4V3.9a2 2 0 0 1 3.5-1.2" />}
-                >
-                  <path d="M4 5.4V3.9a2 2 0 0 1 4 0v1.5" />
-                </Show>
+              <svg class="w-3 h-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="7" cy="9" r="3.1" />
+                <path d="M7 4.4V3M7 15v-1.4M2.4 9H1M13 9h-1.4" />
+                <path d="M12.6 2.3l.55 1.45 1.45.55-1.45.55-.55 1.45-.55-1.45L10.6 4.3l1.45-.55z" fill="currentColor" stroke="none" />
               </svg>
-              <span>{store.satelliteFollow() ? 'Lock' : 'Manual'}</span>
-              <span class="max-w-[120px] truncate normal-case tracking-normal text-text-secondary">
-                {store.satelliteTrack()?.name}
-              </span>
-            </div>
-          </Show>
+            </button>
+
+            <Show when={store.satelliteTrack()}>
+              <div
+                class={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5
+                        text-[8px] font-mono uppercase tracking-wider ${
+                  store.satelliteFollow()
+                    ? 'border-cyan/45 text-cyan bg-cyan/5'
+                    : 'border-amber/35 text-amber bg-amber/5'
+                }`}
+                title={store.satelliteFollow()
+                  ? 'Doppler lock active — the dial follows the satellite'
+                  : 'Satellite selected — manual tuning has released the lock'}
+              >
+                <svg class="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2.2" y="5.4" width="7.6" height="5.3" rx="1" />
+                  <Show
+                    when={store.satelliteFollow()}
+                    fallback={<path d="M6 5.4V3.9a2 2 0 0 1 3.5-1.2" />}
+                  >
+                    <path d="M4 5.4V3.9a2 2 0 0 1 4 0v1.5" />
+                  </Show>
+                </svg>
+                <span>{store.satelliteFollow() ? 'Lock' : 'Manual'}</span>
+                <span class="max-w-[120px] truncate normal-case tracking-normal text-text-secondary">
+                  {store.satelliteTrack()?.name}
+                </span>
+              </div>
+            </Show>
+          </div>
         </div>
 
         <MobileTuningDial />
