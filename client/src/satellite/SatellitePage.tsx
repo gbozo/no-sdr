@@ -11,12 +11,16 @@ import {
   passTrack,
   predictPasses,
   SATELLITE_BANDS,
+  footprintKm,
+  horizonRangeKm,
   trackSatellite,
   transmitterBandwidth,
   transmitterLabel,
 } from './satellite-tracking.js';
 import SatelliteSkyPlot from './SatelliteSkyPlot.js';
 import SatelliteMap from './SatelliteMap.js';
+import SatelliteIcon, { satelliteIconKind } from './SatelliteIcon.js';
+import SatelliteInfoPanel from './SatelliteInfoPanel.js';
 import { setPageTitle } from '../lib/page-title.js';
 import {
   serverNowMs,
@@ -166,12 +170,15 @@ const SatellitePage: Component = () => {
   const [selectedTxUuid, setSelectedTxUuid] = createSignal(read(TX_KEY));
   const [now, setNow] = createSignal(serverNowMs());
   const [passTick, setPassTick] = createSignal(0);
+  const [aosTick, setAosTick] = createSignal(0);
+  const [inViewOnly, setInViewOnly] = createSignal(false);
   const [selectedPassStart, setSelectedPassStart] = createSignal<number | null>(null);
 
   let disposed = false;
   let liveTimer: ReturnType<typeof setInterval> | undefined;
   let passTimer: ReturnType<typeof setInterval> | undefined;
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
+  let aosTimer: ReturnType<typeof setInterval> | undefined;
 
   const station = createMemo<SatelliteStation | null>(() => catalogue()?.station ?? null);
 
@@ -182,6 +189,15 @@ const SatellitePage: Component = () => {
   const tleByNorad = createMemo(() => {
     const map = new Map<number, SatelliteTle>();
     for (const tle of catalogue()?.tles ?? []) map.set(tle.norad, tle);
+    return map;
+  });
+
+  const satrecByNorad = createMemo(() => {
+    const map = new Map<number, NonNullable<ReturnType<typeof makeSatrec>>>();
+    for (const tle of catalogue()?.tles ?? []) {
+      const rec = makeSatrec(tle);
+      if (rec) map.set(tle.norad, rec);
+    }
     return map;
   });
 
@@ -209,10 +225,25 @@ const SatellitePage: Component = () => {
       .sort((a, b) => a.sat.name.localeCompare(b.sat.name));
   });
 
+  const visibleNorads = createMemo<Set<number> | null>(() => {
+    if (!inViewOnly()) return null;
+    void aosTick();
+    const st = station();
+    if (!st) return new Set<number>();
+    const date = new Date(serverNowMs());
+    const out = new Set<number>();
+    for (const [norad, rec] of satrecByNorad()) {
+      const live = trackSatellite(rec, st, date, 0, 0);
+      if (live?.visible) out.add(norad);
+    }
+    return out;
+  });
+
   const filtered = createMemo(() => {
     const q = query().trim().toLowerCase();
     const g = group();
     const bandId = freqBand();
+    const visible = visibleNorads();
     let freqLo = 0;
     let freqHi = Infinity;
     if (bandId === 'custom') {
@@ -229,6 +260,7 @@ const SatellitePage: Component = () => {
       }
     }
     const rows = satellites().filter(({ sat, txs }) => {
+      if (visible && !visible.has(sat.norad)) return false;
       if (g === 'iss' && sat.norad !== 25544) return false;
       if (g === 'amateur' && !isAmateur(txs)) return false;
       if (g === 'weather' && !isWeather(sat, txs)) return false;
@@ -433,11 +465,13 @@ const SatellitePage: Component = () => {
     void load();
     liveTimer = setInterval(() => setNow(serverNowMs()), 1000);
     passTimer = setInterval(() => setPassTick((v) => v + 1), 60_000);
+    aosTimer = setInterval(() => setAosTick((v) => v + 1), 5_000);
     refreshTimer = setInterval(() => { void load(); }, REFRESH_MS);
     onCleanup(() => {
       disposed = true;
       clearInterval(liveTimer);
       clearInterval(passTimer);
+      clearInterval(aosTimer);
       clearInterval(refreshTimer);
     });
   });
@@ -503,6 +537,12 @@ const SatellitePage: Component = () => {
                   >{g.label}</button>
                 )}
               </For>
+              <button
+                class={`mil-btn text-[8px] px-1.5 py-0.5 ${inViewOnly() ? 'active' : ''}`}
+                onClick={() => setInViewOnly((value) => !value)}
+                title="Only satellites currently above the horizon (AOS/LOS)"
+                aria-pressed={inViewOnly()}
+              >AOS/LOS</button>
             </div>
             <div class="flex items-center gap-1.5">
               <label
@@ -569,6 +609,11 @@ const SatellitePage: Component = () => {
                 >
                   <div class="flex items-center gap-1.5 min-w-0">
                     <span class={`shrink-0 ${selected()?.sat.norad === sat.norad ? 'text-cyan' : 'text-text-dim'}`}>▸</span>
+                    <SatelliteIcon
+                      kind={satelliteIconKind(sat.name, sat.norad, isAmateur(txs))}
+                      size={16}
+                      class={`shrink-0 ${selected()?.sat.norad === sat.norad ? 'text-cyan' : 'text-text-dim'}`}
+                    />
                     <span class="truncate text-[10px] font-bold">{sat.name}</span>
                   </div>
                   <div class="flex items-center gap-1.5 mt-0.5 text-[8px] text-text-dim">
@@ -595,6 +640,11 @@ const SatellitePage: Component = () => {
               <>
                 <div class="sdr-panel p-3">
                   <div class="flex flex-wrap items-start gap-2">
+                    <SatelliteIcon
+                      kind={satelliteIconKind(row().sat.name, row().sat.norad, isAmateur(row().txs))}
+                      size={30}
+                      class="mt-0.5 shrink-0 text-cyan"
+                    />
                     <div class="min-w-0">
                       <div class="text-[17px] font-bold text-cyan truncate">{row().sat.name}</div>
                       <div class="text-[9px] text-text-dim mt-0.5">
@@ -620,6 +670,18 @@ const SatellitePage: Component = () => {
                     <Readout label="Az / El" value={live() ? `${live()!.azimuth.toFixed(1)}° / ${live()!.elevation.toFixed(1)}°` : '—'} sub="from station" />
                     <Readout label="Range rate" value={live() ? `${(live()!.rangeRateMps / 1000).toFixed(3)} km/s` : '—'} sub={live() ? (live()!.rangeRateMps < 0 ? 'approaching' : 'receding') : ''} tone={live() && live()!.rangeRateMps < 0 ? 'accent' : undefined} />
                     <Readout label="Doppler" value={live() && selectedTx() ? `${(live()!.dopplerHz / 1000).toFixed(3)} kHz` : '—'} sub={live() ? `${live()!.dopplerRateHzPerSec.toFixed(1)} Hz/s` : ''} tone={Math.abs(live()?.dopplerHz ?? 0) > 1000 ? 'warn' : undefined} />
+                  </div>
+                  <div class="grid grid-cols-2 gap-1.5 mt-1.5">
+                    <Readout
+                      label="Max range"
+                      value={live() ? `${Math.round(horizonRangeKm(live()!.heightKm)).toLocaleString()} km` : '—'}
+                      sub="geometric horizon"
+                    />
+                    <Readout
+                      label="Footprint"
+                      value={live() ? `${Math.round(footprintKm(live()!.heightKm)).toLocaleString()} km` : '—'}
+                      sub="ground radius"
+                    />
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-3 gap-1.5 mt-1.5">
                     <Readout label="Downlink" value={selectedTx() ? fmtFreq(Number(selectedTx()!.downlinkLow) || 0) : 'no tx'} sub={selectedTx()?.mode ?? ''} />
@@ -647,6 +709,7 @@ const SatellitePage: Component = () => {
                       pass={selectedPass()}
                       track={selectedTrack()}
                       name={row().sat.name}
+                      kind={satelliteIconKind(row().sat.name, row().sat.norad, isAmateur(row().txs))}
                     />
                   </div>
                 </div>
@@ -681,6 +744,16 @@ const SatellitePage: Component = () => {
         </section>
 
         <section class="flex flex-col gap-3 min-w-0">
+          <Show when={selected()}>
+            {(row) => (
+              <SatelliteInfoPanel
+                sat={row().sat}
+                txs={row().txs}
+                amateur={isAmateur(row().txs)}
+              />
+            )}
+          </Show>
+
           <div class="sdr-panel p-3">
             <div class="flex items-center justify-between mb-2">
               <div class="text-[10px] uppercase tracking-wider text-text-secondary">Upcoming passes</div>

@@ -89,6 +89,71 @@ function unwrapTrack(points: GroundTrackPoint[]): Array<[number, number]> {
   return out;
 }
 
+type LatLonPoint = [number, number];
+
+function interpolate(a: LatLonPoint, b: LatLonPoint, t: number): LatLonPoint {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+}
+
+/**
+ * Split a track at the visible latitude limits instead of clamping it.
+ * Clamping produced a false straight line along the top/bottom map edge;
+ * clipped segments simply disappear past the edge and resume when they
+ * come back into view.
+ */
+function clipTrackToLatBand(
+  points: LatLonPoint[],
+  south: number,
+  north: number,
+): LatLonPoint[][] {
+  const segments: LatLonPoint[][] = [];
+  let current: LatLonPoint[] | null = null;
+  const EPS = 1e-9;
+
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    const dLat = b[0] - a[0];
+    let t0 = 0;
+    let t1 = 1;
+
+    if (Math.abs(dLat) < EPS) {
+      if (a[0] < south || a[0] > north) {
+        current = null;
+        continue;
+      }
+    } else {
+      let ta = (south - a[0]) / dLat;
+      let tb = (north - a[0]) / dLat;
+      if (ta > tb) [ta, tb] = [tb, ta];
+      t0 = Math.max(0, ta);
+      t1 = Math.min(1, tb);
+      if (t0 > t1) {
+        current = null;
+        continue;
+      }
+    }
+
+    const start = interpolate(a, b, t0);
+    const end = interpolate(a, b, t1);
+    const previous = current?.[current.length - 1];
+    const joinsPrevious = previous
+      && Math.abs(previous[0] - start[0]) < 1e-7
+      && Math.abs(previous[1] - start[1]) < 1e-7;
+
+    if (joinsPrevious && current) {
+      current.push(end);
+    } else {
+      current = [start, end];
+      segments.push(current);
+    }
+
+    if (t1 < 1 - EPS) current = null;
+  }
+
+  return segments.filter((segment) => segment.length > 1);
+}
+
 function stationIcon(): L.DivIcon {
   return L.divIcon({
     className: 'sat-map-station',
@@ -221,13 +286,7 @@ const SatelliteMap: Component<Props> = (props) => {
     const southLimit = Math.max(-MERCATOR_MAX, bounds.getSouth() + TRACK_MARGIN_DEG);
     if (!(northLimit > southLimit)) return;
 
-    const unwrapped = unwrapTrack(currentTrack).map(([lat, lon]) => {
-      const clamped = Math.max(
-        southLimit,
-        Math.min(northLimit, Math.max(-MERCATOR_MAX, Math.min(MERCATOR_MAX, lat))),
-      );
-      return [clamped, lon] as [number, number];
-    });
+    const unwrapped = unwrapTrack(currentTrack);
 
     // Place the track in the world copy nearest the current map centre. Using
     // the same shift for the target keeps the marker on the line when zooming
@@ -237,21 +296,24 @@ const SatelliteMap: Component<Props> = (props) => {
     trackShift = Math.round((map.getCenter().lng - trackCenter) / 360) * 360;
     trackCurrentLon = unwrapped[Math.floor(unwrapped.length / 2)][1];
 
-    const coords = unwrapped.map(
-      ([lat, lon]) => [lat, lon + trackShift] as L.LatLngTuple,
-    );
-    L.polyline(coords, {
-      color: TARGET,
-      weight: 6,
-      opacity: 0.12,
-      interactive: false,
-    }).addTo(trackGroup);
-    L.polyline(coords, {
-      color: TARGET,
-      weight: 1.6,
-      opacity: 0.85,
-      interactive: false,
-    }).addTo(trackGroup);
+    const segments = clipTrackToLatBand(unwrapped, southLimit, northLimit);
+    for (const segment of segments) {
+      const coords = segment.map(
+        ([lat, lon]) => [lat, lon + trackShift] as L.LatLngTuple,
+      );
+      L.polyline(coords, {
+        color: TARGET,
+        weight: 6,
+        opacity: 0.12,
+        interactive: false,
+      }).addTo(trackGroup);
+      L.polyline(coords, {
+        color: TARGET,
+        weight: 1.6,
+        opacity: 0.85,
+        interactive: false,
+      }).addTo(trackGroup);
+    }
 
     placeTarget();
   };

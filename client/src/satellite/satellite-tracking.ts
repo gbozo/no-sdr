@@ -430,6 +430,12 @@ export function footprintKm(heightKm: number): number {
   return EARTH_KM * Math.acos(EARTH_KM / Math.max(EARTH_KM, EARTH_KM + heightKm));
 }
 
+/** Maximum line-of-sight slant range for a satellite at this altitude. */
+export function horizonRangeKm(heightKm: number): number {
+  const orbital = EARTH_KM + Math.max(0, heightKm);
+  return Math.sqrt(orbital * orbital - EARTH_KM * EARTH_KM);
+}
+
 /** Map a SatNOGS modulation name to a no-sdr demod mode. */
 export function satelliteDemodMode(mode: string | null | undefined): string {
   const m = (mode ?? '').toLowerCase();

@@ -2,15 +2,17 @@
 // node-sdr — satellite sky plot (azimuth / elevation)
 // ============================================================
 
-import { Component, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
+import { Component, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import type { SatelliteLiveState, SatellitePass } from '~/shared';
 import type { PassTrackPoint } from './satellite-tracking.js';
+import SatelliteIcon, { type SatelliteIconKind } from './SatelliteIcon.js';
 
 interface Props {
   live: SatelliteLiveState | null;
   pass: SatellitePass | null;
   track: PassTrackPoint[];
   name: string;
+  kind?: SatelliteIconKind;
 }
 
 const RAD = Math.PI / 180;
@@ -44,6 +46,21 @@ const SatelliteSkyPlot: Component<Props> = (props) => {
     const az = azDeg * RAD;
     return { x: cx + Math.sin(az) * r, y: cy - Math.cos(az) * r };
   };
+
+  const iconAt = createMemo(() => {
+    const live = props.live;
+    const dims = size();
+    if (!live || dims.w < 2 || dims.h < 2) return null;
+    const cx = dims.w / 2;
+    const cy = dims.h / 2;
+    const radius = Math.max(24, Math.min(dims.w, dims.h) * 0.41);
+    const q = point(live.azimuth, live.elevation, cx, cy, radius);
+    return {
+      left: `${(q.x / dims.w) * 100}%`,
+      top: `${(q.y / dims.h) * 100}%`,
+      above: live.elevation > 0,
+    };
+  });
 
   createEffect(() => {
     const canvas = canvasRef;
@@ -155,25 +172,22 @@ const SatelliteSkyPlot: Component<Props> = (props) => {
       );
     }
 
-    // Current satellite.
+    // Current satellite. The high-quality icon is an HTML overlay; keep a
+    // soft positioning ring and the text on the canvas.
     if (props.live) {
       const q = point(props.live.azimuth, props.live.elevation, cx, cy, radius);
       const above = props.live.elevation > 0;
       ctx.save();
-      ctx.shadowColor = above ? 'rgba(0,229,255,0.95)' : 'rgba(255,43,214,0.65)';
-      ctx.shadowBlur = 12;
-      ctx.fillStyle = above ? '#00e5ff' : '#ff2bd6';
-      ctx.beginPath();
-      ctx.arc(q.x, q.y, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+      ctx.strokeStyle = above ? 'rgba(0,229,255,0.38)' : 'rgba(255,43,214,0.28)';
       ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(q.x, q.y, 14, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
       ctx.fillStyle = 'rgba(220,250,255,0.85)';
       ctx.font = '700 8px ui-monospace, monospace';
       ctx.textAlign = 'left';
-      ctx.fillText(`${props.name}  ${props.live.elevation.toFixed(0)}°`, q.x + 8, q.y - 7);
+      ctx.fillText(`${props.name}  ${props.live.elevation.toFixed(0)}°`, q.x + 18, q.y - 9);
     } else {
       ctx.fillStyle = 'rgba(160,190,200,0.5)';
       ctx.font = '9px ui-monospace, monospace';
@@ -189,11 +203,27 @@ const SatelliteSkyPlot: Component<Props> = (props) => {
   });
 
   return (
-    <canvas
-      ref={canvasRef}
-      class="w-full h-full block"
-      aria-label="Satellite azimuth and elevation sky plot"
-    />
+    <div class="relative w-full h-full">
+      <canvas
+        ref={canvasRef}
+        class="w-full h-full block"
+        aria-label="Satellite azimuth and elevation sky plot"
+      />
+      <Show when={iconAt()}>
+        {(icon) => (
+          <div
+            class="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
+            style={{ left: icon().left, top: icon().top }}
+          >
+            <SatelliteIcon
+              kind={props.kind ?? 'generic'}
+              size={28}
+              class={icon().above ? 'text-cyan' : 'text-[#ff2bd6] opacity-60'}
+            />
+          </div>
+        )}
+      </Show>
+    </div>
   );
 };
 
