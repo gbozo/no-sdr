@@ -246,6 +246,20 @@ const SatelliteTrackPanel: Component = () => {
                     Stop
                   </button>
                 </div>
+                <span
+                  class="block"
+                  title="Rig control will steer an external tracking rotator or rig. Not implemented yet."
+                >
+                  <button
+                    type="button"
+                    class="mil-btn w-full text-[9px] opacity-50 cursor-not-allowed"
+                    disabled
+                    aria-disabled="true"
+                    aria-label="Rig control — not implemented yet"
+                  >
+                    Rig Control
+                  </button>
+                </span>
                 <Show when={live() && Math.abs(live()!.correctedDownlinkHz - store.centerFrequency()) > store.sampleRate() / 2}>
                   <div class="text-[8px] font-mono text-amber">
                     Outside the current dongle span. Choose a profile covering this downlink.
