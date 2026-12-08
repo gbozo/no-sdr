@@ -33,6 +33,7 @@ client/src/styles/     → Tailwind v4 @theme (design tokens in CSS, no JS confi
 desktop/               → Electron shell + electron-builder packaging for Win/macOS/Linux
 config/config.yaml     → Dongle + profile definitions
 packaging/             → portable release archive builder + launchers + udev rule
+scripts/               → background release server + local nginx TLS helpers
 docker/Dockerfile.rust → multi-CPU Rust image (amd64 v1-v4, arm64 Pi cores)
 ```
 
@@ -151,6 +152,94 @@ npm run build                      # client tsc/vite → cargo release build (or
 npm run dev                        # Dev: Rust server (port 3000) + Vite (port 3001, proxies to 3000)
 npm run dev:demo                   # Dev with simulated signals (no hardware needed)
 ```
+
+### Default local dev with real USB hardware (HTTPS)
+
+Browser audio capture, microphone/STT and other secure-context APIs require
+HTTPS. For real dongle work use the release server behind the bundled nginx
+TLS proxy as the default local environment:
+
+```bash
+npm run build                  # client + release server binary
+npm run start:bg:ssl           # serverrs on 127.0.0.1:3100 + nginx on https://<host>:8443
+npm run server:status:ssl      # show both PIDs and the HTTPS URL
+npm run stop:ssl               # stop nginx then serverrs
+```
+
+- `scripts/server-ssl.sh` generates a throwaway nginx config and a
+  self-signed certificate under `serverrs/target/nginx/`.
+  - Certificate CN: `no-sdr.local`
+  - SAN: `localhost`, `127.0.0.1`, and the first host IPv4
+  - Accept the certificate once in the browser; audio then works.
+- Requires `nginx` and `openssl` on `PATH`.
+- Defaults: HTTP `127.0.0.1:3100`, HTTPS `0.0.0.0:8443`.
+  Override with `SERVER_PORT`, `TLS_PORT`, `TLS_CN`, `TLS_SAN_IP`;
+  `TLS_REGENERATE=1` rebuilds the certificate.
+- The Rust server is forced to loopback; nginx is the only LAN-facing
+  listener. Logs: `serverrs/target/server.log` and
+  `serverrs/target/nginx/error.log`.
+- `npm run start:bg` / `stop` / `server:status` are the same server without
+  TLS. `npm run dev` remains the Vite + debug-cargo loop for frontend work;
+  it is not the hardware default because it is plain HTTP.
+
+Use `npm run start:bg:ssl -- --demo` for the full TLS path with simulated
+signals.
+
+### Real RTL-SDR over USB
+
+`serverrs` talks to RTL2832U/R82xx dongles directly through `nusb` — no
+librtlsdr, no `rtl_tcp`.
+
+1. **Permissions** (Linux):
+
+   ```bash
+   sudo cp packaging/60-serverrs-rtlsdr.rules /usr/lib/udev/rules.d/
+   sudo udevadm control --reload
+   # headless/no active seat:
+   sudo groupadd -f plugdev && sudo usermod -aG plugdev "$USER"
+   ```
+
+   Log out/in (or replug) after installing the rule.
+
+2. **Config**: leave `source.type: local` and set `deviceIndex`/`serial`:
+
+   ```yaml
+   dongles:
+     - id: dongle-local
+       enabled: true
+       autoStart: true
+       source:
+         type: local
+         deviceIndex: 0
+         serial: ''
+       sampleRate: 3200000
+       gain: 0.0
+       profiles:
+         - id: hf-20m
+           name: 20m USB
+           centerFrequency: 14074000
+           sampleRate: 2400000
+           fftSize: 8192
+           fftFps: 12
+           defaultMode: usb
+           directSampling: 2   # 0 = tuner (VHF/UHF), 1 = I, 2 = Q (HF)
+   ```
+
+   `profile.directSampling` overrides the dongle-level value when non-zero.
+   HF below the R820T tuner floor needs direct sampling (`2` = Q branch,
+   `1` = I branch).
+
+3. **Build and start**:
+
+   ```bash
+   npm run build
+   cargo run --manifest-path serverrs/Cargo.toml --example rtlsdr_probe  # USB smoke test
+   npm run start:bg:ssl
+   ```
+
+4. Open `https://<host>:8443`, accept the self-signed certificate, then check
+   the FFT/waterfall and audio. `HOST`/`PORT` env vars only affect the server,
+   not the nginx listener.
 
 ### Rust commands
 
