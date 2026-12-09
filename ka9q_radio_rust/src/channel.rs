@@ -1127,14 +1127,15 @@ impl ChannelRuntime {
                 self.cfg.freq = f.abs();
             }
             ChannelCommand::SetSamprate(s) => {
+                // WFM output is fixed by its filter bank; out-of-range rates
+                // are ignored, as modes.c does.
+                if self.cfg.demod == DemodType::Wfm || s as f64 > self.input_rate {
+                    return false;
+                }
                 self.cfg.samprate =
                     crate::modes::round_samprate(s, blocktime, self.spec.overlap).max(1000);
                 self.filter_rate = self.cfg.samprate as f64;
-                self.audio_rate = if self.cfg.demod == DemodType::Wfm {
-                    WFM_OUTPUT_SAMPRATE
-                } else {
-                    self.cfg.samprate
-                };
+                self.audio_rate = self.cfg.samprate;
                 return true;
             }
             ChannelCommand::SetChannels(c) => {
