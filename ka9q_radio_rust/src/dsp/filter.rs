@@ -99,6 +99,29 @@ impl InputFrame {
         plan.inverse(&mut b);
         b[self.points - self.block_len..].to_vec()
     }
+
+    /// The whole `points`-sample overlap-save window, reconstructed from the
+    /// spectrum.  This is exactly the time-domain data the input FFT was run
+    /// on: the `(points - block_len)` history samples followed by the
+    /// `block_len` new samples whose first index is [`Self::sample_index`].
+    ///
+    /// `spectrum` is a complete, unnormalized complex DFT of that window
+    /// (`filter.c` keeps every bin), so the normalized inverse transform
+    /// recovers the samples up to float roundoff.  Used by the wideband
+    /// spectrum demodulator, which needs raw samples for windowing and
+    /// averaging like `wideband_poll()` in spectrum.c.
+    pub fn time_domain_full(&self) -> Vec<Complex32> {
+        let mut b = self.spectrum.clone();
+        let plan = plan(self.points);
+        plan.inverse(&mut b);
+        b
+    }
+
+    /// Number of history samples that precede the valid block in
+    /// [`Self::time_domain_full`] (the `M - 1` guard samples of overlap-save).
+    pub fn history_len(&self) -> usize {
+        self.points.saturating_sub(self.block_len)
+    }
 }
 
 /// Shared input half of the fast convolver.
