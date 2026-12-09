@@ -1,13 +1,21 @@
 //! Receiving and decoding RTP audio streams (shared by `monitor`,
 //! `pcmrecord`, `pcmcat`, `powers`, ...).
+//!
+//! Radiod sends a status beacon for every channel on the channel's data
+//! multicast group but on the status port (`DEFAULT_STAT_PORT`, 5006).  The
+//! beacon is the authoritative mapping from RTP payload type to sample rate,
+//! channel count and encoding, so the receiver joins that group as well and
+//! updates its payload table whenever a beacon arrives.  This mirrors
+//! `process_status()`/`add_pt()` in the C `pcmrecord`/`monitor` tools.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::audio::{decode_pcm, OpusDecoder};
 use crate::multicast::UdpReceiver;
-use crate::rtp::{Encoding, PayloadMap, RtpHeader, RtpReceiver};
-use crate::{Error, Result, PKTSIZE};
+use crate::rtp::{Encoding, PayloadInfo, PayloadMap, RtpHeader, RtpReceiver, RTP_MIN_SIZE};
+use crate::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
+use crate::{Error, Result, DEFAULT_STAT_PORT, PKTSIZE};
 
 #[derive(Debug, Clone)]
 pub struct AudioPacket {
@@ -25,10 +33,11 @@ pub struct AudioPacket {
 /// A receiver for one RTP audio stream.
 pub struct AudioStream {
     recv: UdpReceiver,
+    status: Option<UdpReceiver>,
     pub map: PayloadMap,
     pub rtp: RtpReceiver,
     decoder: Option<OpusDecoder>,
-    decoder_key: (u8, u32),
+    decoder_key: (u8, u32, u8),
     pub rate: u32,
     pub channels: u8,
     pub encoding: Encoding,
@@ -36,6 +45,9 @@ pub struct AudioStream {
     pub packets: u64,
     pub bytes: u64,
     pub drops: u64,
+    pub status_packets: u64,
+    pub frontend: FrontendStatus,
+    pub channel: ChannelStatus,
     pub last_error: Option<String>,
 }
 
@@ -43,32 +55,38 @@ impl AudioStream {
     pub fn join(dest: SocketAddr, iface: Option<&str>, rate: u32, channels: u8) -> Result<Self> {
         let recv = UdpReceiver::join(dest, iface)?;
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
-        Ok(Self {
+        Ok(Self::from_receiver(
             recv,
-            map: PayloadMap::new(),
-            rtp: RtpReceiver::new(),
-            decoder: None,
-            decoder_key: (0, 0),
+            status_socket(dest, iface),
             rate,
             channels,
-            encoding: Encoding::S16Be,
-            ssrc: 0,
-            packets: 0,
-            bytes: 0,
-            drops: 0,
-            last_error: None,
-        })
+        ))
     }
 
     pub fn bind(local: SocketAddr, iface: Option<&str>, rate: u32, channels: u8) -> Result<Self> {
         let recv = UdpReceiver::bind(local, None, iface)?;
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
-        Ok(Self {
+        Ok(Self::from_receiver(
             recv,
+            status_socket(local, iface),
+            rate,
+            channels,
+        ))
+    }
+
+    fn from_receiver(
+        recv: UdpReceiver,
+        status: Option<UdpReceiver>,
+        rate: u32,
+        channels: u8,
+    ) -> Self {
+        Self {
+            recv,
+            status,
             map: PayloadMap::new(),
             rtp: RtpReceiver::new(),
             decoder: None,
-            decoder_key: (0, 0),
+            decoder_key: (0, 0, 0),
             rate,
             channels,
             encoding: Encoding::S16Be,
@@ -76,8 +94,11 @@ impl AudioStream {
             packets: 0,
             bytes: 0,
             drops: 0,
+            status_packets: 0,
+            frontend: FrontendStatus::default(),
+            channel: ChannelStatus::default(),
             last_error: None,
-        })
+        }
     }
 
     pub fn socket(&self) -> &UdpReceiver {
@@ -96,6 +117,40 @@ impl AudioStream {
         );
     }
 
+    /// Decode one status beacon and apply the payload mapping it carries.
+    pub fn apply_status(&mut self, packet: &[u8]) -> bool {
+        update_payload_map(&mut self.map, &mut self.frontend, &mut self.channel, packet)
+    }
+
+    /// Drain pending status beacons without blocking the data path.
+    fn poll_status(&mut self) {
+        let mut buf = [0u8; PKTSIZE];
+        for _ in 0..16 {
+            let Some(sock) = self.status.as_ref() else {
+                return;
+            };
+            match sock.recv(&mut buf) {
+                Ok((n, _)) => {
+                    if update_payload_map(
+                        &mut self.map,
+                        &mut self.frontend,
+                        &mut self.channel,
+                        &buf[..n],
+                    ) {
+                        self.status_packets += 1;
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Receive one RTP packet and decode it.  Returns `None` on timeout.
     pub fn recv(&mut self) -> Result<Option<AudioPacket>> {
         let mut buf = [0u8; PKTSIZE];
@@ -109,13 +164,22 @@ impl AudioStream {
             }
             Err(e) => return Err(Error::Io(e)),
         };
+        if n < RTP_MIN_SIZE {
+            return Ok(None);
+        }
+        // Beacons can arrive slightly ahead of, or between, data packets.
+        // Refresh the payload table before decoding this packet.
+        self.poll_status();
         let Some((h, off)) = RtpHeader::parse(&buf[..n]) else {
             return Ok(None);
         };
         if h.version != 2 {
             return Ok(None);
         }
-        let payload = &buf[off..n];
+        let mut payload = &buf[off..n];
+        if h.padding {
+            payload = strip_padding(payload);
+        }
         self.packets += 1;
         self.bytes += payload.len() as u64;
         self.rtp.process(&h, payload.len());
@@ -147,11 +211,11 @@ impl AudioStream {
         let mut samples = Vec::new();
         match encoding {
             Encoding::Opus | Encoding::OpusVoip => {
-                if self.decoder_key != (h.payload_type, rate) {
+                if self.decoder_key != (h.payload_type, rate, channels) {
                     match OpusDecoder::new(rate, channels) {
                         Ok(d) => {
                             self.decoder = Some(d);
-                            self.decoder_key = (h.payload_type, rate);
+                            self.decoder_key = (h.payload_type, rate, channels);
                         }
                         Err(e) => {
                             self.last_error = Some(e.to_string());
@@ -202,9 +266,129 @@ impl AudioStream {
     }
 }
 
+/// Open the per-channel status socket (`group:5006`) used to learn the RTP
+/// payload mapping.  Returns `None` when the port is already the data port or
+/// the socket cannot be bound; callers then fall back to the static table.
+fn status_socket(dest: SocketAddr, iface: Option<&str>) -> Option<UdpReceiver> {
+    if dest.port() == DEFAULT_STAT_PORT {
+        return None;
+    }
+    let local = match dest {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_STAT_PORT),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_STAT_PORT),
+    };
+    let group = dest
+        .ip()
+        .is_multicast()
+        .then(|| SocketAddr::new(dest.ip(), DEFAULT_STAT_PORT));
+    let recv = UdpReceiver::bind(local, group, iface).ok()?;
+    // Never let status polling stall the audio path.
+    let _ = recv.set_read_timeout(Some(Duration::from_millis(1)));
+    let _ = recv.socket().set_nonblocking(true);
+    Some(recv)
+}
+
+/// Remove RTP padding bytes from the end of a payload (RFC 3550 §5.1).
+pub fn strip_padding(payload: &[u8]) -> &[u8] {
+    match payload.last() {
+        Some(&pad) if pad > 0 && pad as usize <= payload.len() => {
+            &payload[..payload.len() - pad as usize]
+        }
+        _ => payload,
+    }
+}
+
+/// Apply one status packet to a payload mapping table.
+///
+/// Only packets that are `STATUS` and carry a channel SSRC update the table;
+/// front-end-only beacons leave it untouched.  Returns `true` when the packet
+/// was a status beacon.
+pub fn update_payload_map(
+    map: &mut PayloadMap,
+    frontend: &mut FrontendStatus,
+    channel: &mut ChannelStatus,
+    packet: &[u8],
+) -> bool {
+    if packet.len() < 2 || packet[0] != PacketType::Status as u8 {
+        return false;
+    }
+    if decode_status(packet, frontend, channel).is_err() {
+        return false;
+    }
+    if channel.ssrc != 0 && channel.rtp_pt != 0 && channel.output_encoding != Encoding::NoEncoding {
+        map.set(
+            channel.rtp_pt,
+            PayloadInfo {
+                samprate: channel.output_samprate.max(0) as u32,
+                channels: channel.output_channels.clamp(0, 2) as u8,
+                encoding: channel.output_encoding,
+            },
+        );
+    }
+    true
+}
+
 /// Resolve an RTP destination with an optional status group.
 pub fn destinations(spec: &str, default_port: u16) -> Result<Vec<SocketAddr>> {
     let mut out = Vec::new();
     out.push(crate::multicast::parse_dest(spec, default_port)?);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::{Encoder, StatusType};
+
+    fn status_packet(ssrc: u32, pt: u32, rate: u32, channels: u32, enc: Encoding) -> Vec<u8> {
+        let mut e = Encoder::with_capacity(64);
+        e.buf.push(PacketType::Status as u8);
+        e.int32(StatusType::OUTPUT_SSRC, ssrc);
+        e.int32(StatusType::RTP_PT, pt);
+        e.int32(StatusType::OUTPUT_SAMPRATE, rate);
+        e.int32(StatusType::OUTPUT_CHANNELS, channels);
+        e.int32(StatusType::OUTPUT_ENCODING, enc as i32 as u32);
+        e.eol();
+        e.finish()
+    }
+
+    #[test]
+    fn strips_rtp_padding() {
+        // Two trailing padding bytes, so two octets of payload remain.
+        assert_eq!(strip_padding(&[1, 2, 3, 2]), &[1, 2]);
+        assert_eq!(strip_padding(&[1, 2, 3, 0]), &[1, 2, 3, 0]);
+        // Malformed: more padding than data must not panic.
+        assert_eq!(strip_padding(&[1, 9]), &[1, 9]);
+        assert_eq!(strip_padding(&[]), &[] as &[u8]);
+    }
+
+    #[test]
+    fn status_beacon_updates_payload_map() {
+        let mut map = PayloadMap::new();
+        let mut fe = FrontendStatus::default();
+        let mut ch = ChannelStatus::default();
+        let pkt = status_packet(0x1234_5678, 118, 96_000, 1, Encoding::F32Le);
+        assert!(update_payload_map(&mut map, &mut fe, &mut ch, &pkt));
+        let info = map.get(118);
+        assert_eq!(info.samprate, 96_000);
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.encoding, Encoding::F32Le);
+        assert_eq!(ch.ssrc, 0x1234_5678);
+    }
+
+    #[test]
+    fn frontend_only_beacon_does_not_set_payload() {
+        let mut map = PayloadMap::new();
+        let mut fe = FrontendStatus::default();
+        let mut ch = ChannelStatus::default();
+        let mut e = Encoder::with_capacity(32);
+        e.buf.push(PacketType::Status as u8);
+        e.int32(StatusType::RTP_PT, 118);
+        e.int32(StatusType::OUTPUT_SAMPRATE, 96_000);
+        e.int32(StatusType::OUTPUT_ENCODING, Encoding::F32Le as i32 as u32);
+        e.eol();
+        assert!(update_payload_map(&mut map, &mut fe, &mut ch, &e.buf));
+        // No OUTPUT_SSRC: leave the static table alone.
+        assert_eq!(map.get(118).samprate, 0);
+    }
 }

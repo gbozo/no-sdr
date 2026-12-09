@@ -2,10 +2,9 @@
 //!
 //! The C version plays audio through PortAudio.  This port records to a WAV
 //! file, writes raw PCM to stdout, or pipes raw PCM into a player process
-//! (`--exec 'aplay -f S16_LE -r 24000 -c 1'`), which keeps the build free of
+//! (`--exec 'aplay -f S16_LE -r 48000 -c 2'`), which keeps the build free of
 //! audio-backend dependencies.
 
-use std::fs::File;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,28 +17,36 @@ use ka9q_radio::netaudio::AudioStream;
 use ka9q_radio::util::f32_to_i16_sat;
 
 enum Sink {
-    Wav(WavWriter),
+    /// A WAV file opened on the first audio packet, once the stream's real
+    /// sample rate and channel count are known.
+    Wav {
+        path: PathBuf,
+        writer: Option<WavWriter>,
+    },
     RawStdout,
-    RawFile(File),
     Pipe(std::process::Child),
 }
 
 impl Sink {
-    fn write(&mut self, samples: &[f32]) -> io::Result<()> {
+    fn write(&mut self, samples: &[f32], rate: u32, channels: u8) -> io::Result<()> {
         match self {
-            Sink::Wav(w) => w.write_f32(samples),
+            Sink::Wav { path, writer } => {
+                if writer.is_none() {
+                    *writer = Some(WavWriter::create(
+                        &*path,
+                        channels.max(1) as u16,
+                        rate.max(1),
+                    )?);
+                    eprintln!("monitor: recording to {}", path.display());
+                }
+                writer.as_mut().unwrap().write_f32(samples)
+            }
             Sink::RawStdout => {
                 let mut out = io::stdout().lock();
                 for &s in samples {
                     out.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())?;
                 }
                 out.flush()
-            }
-            Sink::RawFile(f) => {
-                for &s in samples {
-                    f.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())?;
-                }
-                Ok(())
             }
             Sink::Pipe(child) => {
                 if let Some(stdin) = &mut child.stdin {
@@ -56,9 +63,11 @@ impl Sink {
 
     fn finish(self) -> io::Result<()> {
         match self {
-            Sink::Wav(w) => w.finish(),
+            Sink::Wav { writer, .. } => match writer {
+                Some(w) => w.finish(),
+                None => Ok(()),
+            },
             Sink::RawStdout => io::stdout().flush(),
-            Sink::RawFile(_) => Ok(()),
             Sink::Pipe(mut c) => {
                 drop(c.stdin.take());
                 let _ = c.wait();
@@ -73,18 +82,18 @@ fn usage() {
         "monitor {}\n\
          usage: monitor [options] [config.conf]\n\
          \n\
-           -s, --status NAME      radiod status group\n\
+           -s, --group NAME       radiod status group\n\
            -d, --data GROUP       audio multicast group (or config section with data=)\n\
            -c, --channel NAME     config section to read data= from\n\
            --iface IFACE          network interface\n\
-           --rate HZ              fallback sample rate\n\
-           --channels N           fallback channel count\n\
-           -o, --output FILE      WAV output file (default monitor-SSRC.wav)\n\
+           --rate HZ              fallback sample rate (default 48000)\n\
+           --channels N           fallback channel count (default 2)\n\
+           -o, --output FILE      WAV output file (default monitor-PID.wav)\n\
            --stdout               write raw S16LE to stdout\n\
            --exec CMD             pipe raw S16LE to a player process\n\
            --duration SEC         stop after this many seconds\n\
            --packets N            stop after N packets\n\
-           --status               also print status beacons\n",
+           --show-status          print periodic stream status\n",
         ka9q_radio::VERSION
     );
 }
@@ -94,8 +103,8 @@ fn main() {
     let mut data = None;
     let mut section = None;
     let mut iface = None;
-    let mut rate = 24_000u32;
-    let mut channels = 1u8;
+    let mut rate = 48_000u32;
+    let mut channels = 2u8;
     let mut output: Option<PathBuf> = None;
     let mut stdout = false;
     let mut exec = None;
@@ -121,7 +130,7 @@ fn main() {
                 println!("monitor {}", ka9q_radio::VERSION);
                 exit(0);
             }
-            "-s" | "--status" => status = Some(need(&mut it)),
+            "-s" | "--group" | "--status" => status = Some(need(&mut it)),
             "-d" | "--data" => data = Some(need(&mut it)),
             "-c" | "--channel" => section = Some(need(&mut it)),
             "--iface" => iface = Some(need(&mut it)),
@@ -132,7 +141,7 @@ fn main() {
             "--exec" => exec = Some(need(&mut it)),
             "--duration" => duration = Some(need(&mut it).parse::<f64>().unwrap_or(0.0)),
             "--packets" => max_packets = need(&mut it).parse().ok(),
-            "--status" => show_status = true,
+            "--show-status" => show_status = true,
             _ if a.starts_with('-') => {
                 eprintln!("unknown option {a}");
                 usage();
@@ -191,26 +200,14 @@ fn main() {
                 }
             }
         }
-        (Some(path), _, _) => match WavWriter::create(path, channels as u16, rate) {
-            Ok(w) => Sink::Wav(w),
-            Err(e) => {
-                eprintln!("monitor: {}: {e}", path.display());
-                exit(1);
-            }
+        (Some(path), _, _) => Sink::Wav {
+            path: path.clone(),
+            writer: None,
         },
-        (None, _, _) => {
-            let name = format!("monitor-{:.0}.wav", std::process::id());
-            match WavWriter::create(&name, channels as u16, rate) {
-                Ok(w) => {
-                    eprintln!("monitor: recording to {name}");
-                    Sink::Wav(w)
-                }
-                Err(e) => {
-                    eprintln!("monitor: {name}: {e}");
-                    exit(1);
-                }
-            }
-        }
+        (None, _, _) => Sink::Wav {
+            path: PathBuf::from(format!("monitor-{}.wav", std::process::id())),
+            writer: None,
+        },
     };
 
     let start = Instant::now();
@@ -227,7 +224,7 @@ fn main() {
             Ok(Some(pkt)) => {
                 packets += 1;
                 bytes += pkt.payload_len as u64;
-                if sink.write(&pkt.samples).is_err() {
+                if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
                     break;
                 }
                 if show_status && packets % 50 == 0 {

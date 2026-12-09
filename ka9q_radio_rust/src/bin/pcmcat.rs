@@ -1,12 +1,26 @@
 //! `pcmcat` — copy an RTP PCM stream to stdout (or a child process).
+//!
+//! The C version is obsolete in favour of `pcmrecord --stdout`, but it is
+//! still useful for piping a single stream.  Options mirror the C tool:
+//! `-s/--ssrc`, `-q/--quiet`, `-v/--verbose` and `-V/--version`.
 
 use std::io::Write;
 use std::net::SocketAddr;
 use std::process::{exit, Command, Stdio};
 
 use ka9q_radio::config::Dictionary;
+use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::AudioStream;
 use ka9q_radio::util::f32_to_i16_sat;
+
+fn usage() {
+    eprintln!(
+        "pcmcat {}\n\
+         usage: pcmcat [-h] [-v] [-q] [-s SSRC] [-b 0|1] [--exec CMD] [-d GROUP] [config.conf]\n\
+         mcast_address may also be given as a positional argument\n",
+        ka9q_radio::VERSION
+    );
+}
 
 fn main() {
     let mut data = None;
@@ -15,6 +29,9 @@ fn main() {
     let mut channels = 1u8;
     let mut exec = None;
     let mut config = None;
+    let mut ssrc_filter: Option<u32> = None;
+    let mut quiet = false;
+    let mut verbose = 0u8;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -25,15 +42,53 @@ fn main() {
         };
         match a.as_str() {
             "-h" | "--help" => {
-                println!("usage: pcmcat [-d GROUP] [--iface IF] [--exec CMD] [config.conf]");
+                usage();
                 exit(0);
+            }
+            "-V" | "--version" => {
+                println!("pcmcat {}", ka9q_radio::VERSION);
+                exit(0);
+            }
+            "-v" | "--verbose" => verbose += 1,
+            "-q" | "--quiet" => quiet = true,
+            "-s" | "--ssrc" => {
+                let v = need();
+                match parse_ssrc(&v) {
+                    Some(s) => ssrc_filter = Some(s),
+                    None => {
+                        eprintln!("pcmcat: invalid SSRC {v}");
+                        exit(2);
+                    }
+                }
+            }
+            "-b" | "--byteswap" => {
+                // Accepted for C CLI compatibility.  The RTP payload type
+                // table already selects the correct byte order.
+                let _ = need();
             }
             "-d" | "--data" => data = Some(need()),
             "--iface" => iface = Some(need()),
             "--rate" => rate = need().parse().unwrap_or(rate),
             "--channels" => channels = need().parse().unwrap_or(channels),
             "--exec" => exec = Some(need()),
-            _ => config = Some(std::path::PathBuf::from(a)),
+            _ if a.starts_with('-') => {
+                eprintln!("pcmcat: unknown option {a}");
+                usage();
+                exit(2);
+            }
+            _ => {
+                if data.is_some() {
+                    eprintln!("pcmcat: only one multicast address may be given");
+                    exit(2);
+                }
+                // The C tool takes the multicast address as a positional
+                // argument; keep accepting an INI path as a convenience.
+                if a.ends_with(".conf") || a.ends_with(".ini") {
+                    config = Some(std::path::PathBuf::from(a));
+                } else {
+                    data = Some(a);
+                }
+            }
         }
     }
     if let Some(path) = &config {
@@ -72,9 +127,35 @@ fn main() {
                 exit(1)
             })
     });
+    let mut first = true;
     loop {
         match stream.recv() {
             Ok(Some(pkt)) => {
+                if let Some(want) = ssrc_filter {
+                    if pkt.ssrc != want {
+                        continue;
+                    }
+                }
+                if first && !quiet {
+                    eprintln!(
+                        "pcmcat: new session from ssrc {:08x}, payload type {}, {} Hz, {} channel(s), {}",
+                        pkt.ssrc,
+                        pkt.payload_type,
+                        pkt.rate,
+                        pkt.channels,
+                        stream.encoding.name()
+                    );
+                    first = false;
+                }
+                if verbose > 1 {
+                    eprintln!(
+                        "pcmcat: seq {} ts {} pt {} {} samples",
+                        pkt.sequence,
+                        pkt.timestamp,
+                        pkt.payload_type,
+                        pkt.samples.len()
+                    );
+                }
                 if let Some(c) = &mut child {
                     if let Some(stdin) = &mut c.stdin {
                         for &s in &pkt.samples {

@@ -19,11 +19,11 @@ fn usage() {
            -c, --channel NAME    config section providing data=\n\
            -s, --status NAME     status group (accepted for compatibility)\n\
            --iface IFACE         network interface\n\
-           --rate HZ             sample rate (default 24000)\n\
-           --channels N          channels (default 1)\n\
+           --rate HZ             fallback sample rate (default 24000)\n\
+           --channels N          fallback channels (default 1)\n\
            -o, --output FILE     WAV file (default pcm-<time>.wav)\n\
-           --stdout              raw S16LE to stdout\n\
-           --exec CMD            pipe raw S16LE to a command\n\
+           --stdout, --catmode  raw S16LE to stdout\n\
+           -e, --exec CMD        pipe raw S16LE to a command\n\
            --duration SEC        stop after SEC\n\
            --count N             stop after N packets\n",
         ka9q_radio::VERSION
@@ -68,8 +68,8 @@ fn main() {
             "--rate" => rate = need().parse().unwrap_or(rate),
             "--channels" => channels = need().parse().unwrap_or(channels),
             "-o" | "--output" => output = Some(PathBuf::from(need())),
-            "--stdout" => to_stdout = true,
-            "--exec" => exec = Some(need()),
+            "--stdout" | "--catmode" => to_stdout = true,
+            "-e" | "--exec" => exec = Some(need()),
             "--duration" => duration = Some(need().parse::<f64>().unwrap_or(0.0)),
             "--count" => max_packets = need().parse().ok(),
             _ if a.starts_with('-') => {
@@ -110,10 +110,13 @@ fn main() {
             exit(1);
         }
     };
-    let mut wav = if to_stdout || exec.is_some() {
+    // Defer opening the WAV file until the first packet so the header uses
+    // the stream's real sample rate and channel count instead of the CLI
+    // fallback values (the C tool also derives these from status beacons).
+    let wav_path = if to_stdout || exec.is_some() {
         None
     } else {
-        let path = output.unwrap_or_else(|| {
+        Some(output.unwrap_or_else(|| {
             PathBuf::from(format!(
                 "pcm-{}.wav",
                 std::time::SystemTime::now()
@@ -121,18 +124,9 @@ fn main() {
                     .map(|d| d.as_secs())
                     .unwrap_or(0)
             ))
-        });
-        match WavWriter::create(&path, channels as u16, rate) {
-            Ok(w) => {
-                eprintln!("pcmrecord: writing {}", path.display());
-                Some(w)
-            }
-            Err(e) => {
-                eprintln!("pcmrecord: {}: {e}", path.display());
-                exit(1);
-            }
-        }
+        }))
     };
+    let mut wav: Option<WavWriter> = None;
     let mut child = exec.as_ref().map(|cmd| {
         let mut parts = cmd.split_whitespace();
         let prog = parts.next().unwrap_or("aplay");
@@ -156,8 +150,22 @@ fn main() {
         match stream.recv() {
             Ok(Some(pkt)) => {
                 packets += 1;
-                if let Some(w) = &mut wav {
-                    let _ = w.write_f32(&pkt.samples);
+                if let Some(path) = &wav_path {
+                    if wav.is_none() {
+                        match WavWriter::create(path, pkt.channels.max(1) as u16, pkt.rate.max(1)) {
+                            Ok(w) => {
+                                eprintln!("pcmrecord: writing {}", path.display());
+                                wav = Some(w);
+                            }
+                            Err(e) => {
+                                eprintln!("pcmrecord: {}: {e}", path.display());
+                                exit(1);
+                            }
+                        }
+                    }
+                    if let Some(w) = &mut wav {
+                        let _ = w.write_f32(&pkt.samples);
+                    }
                 } else if to_stdout {
                     let mut out = io::stdout().lock();
                     for &s in &pkt.samples {

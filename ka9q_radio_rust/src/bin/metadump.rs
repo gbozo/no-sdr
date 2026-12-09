@@ -5,17 +5,18 @@ use std::process::exit;
 use std::time::{Duration, Instant};
 
 use ka9q_radio::config::Dictionary;
+use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::modes::make_maddr;
 use ka9q_radio::multicast::UdpReceiver;
 use ka9q_radio::status::{
-    decode_status, ChannelStatus, FrontendStatus, PacketType, StatusType, TlvIter,
+    decode_status, get_ssrc, ChannelStatus, FrontendStatus, PacketType, StatusType, TlvIter,
 };
 use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, PKTSIZE};
 
 fn usage() {
     eprintln!(
         "metadump {}\n\
-         usage: metadump [-s STATUS] [--iface IF] [--raw] [--count N] [config.conf]\n",
+         usage: metadump [-s STATUS] [--iface IF] [-S SSRC|--all] [--raw] [--count N] [config.conf]\n",
         ka9q_radio::VERSION
     );
 }
@@ -26,6 +27,7 @@ fn main() {
     let mut raw = false;
     let mut count = 0usize;
     let mut config = None;
+    let mut ssrc_filter: Option<u32> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -44,9 +46,25 @@ fn main() {
                 exit(0);
             }
             "-s" | "--status" => status = Some(need()),
+            "-S" | "--ssrc" => {
+                let v = need();
+                match parse_ssrc(&v) {
+                    Some(s) => ssrc_filter = Some(s),
+                    None => {
+                        eprintln!("metadump: invalid SSRC {v}");
+                        exit(2);
+                    }
+                }
+            }
+            "-a" | "--all" => ssrc_filter = None,
             "--iface" => iface = Some(need()),
             "--raw" => raw = true,
             "--count" => count = need().parse().unwrap_or(0),
+            _ if a.starts_with('-') => {
+                eprintln!("metadump: unknown option {a}");
+                usage();
+                exit(2);
+            }
             _ => config = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -75,7 +93,10 @@ fn main() {
         );
         UdpReceiver::bind(
             local,
-            Some(SocketAddr::new(group.ip(), port)),
+            group
+                .ip()
+                .is_multicast()
+                .then(|| SocketAddr::new(group.ip(), port)),
             iface.as_deref(),
         )
         .ok()
@@ -98,6 +119,11 @@ fn main() {
             if let Ok((n, src)) = r.recv(&mut buf) {
                 if n < 2 || buf[0] != PacketType::Status as u8 {
                     continue;
+                }
+                if let Some(want) = ssrc_filter {
+                    if get_ssrc(&buf[..n]) != Some(want) {
+                        continue;
+                    }
                 }
                 seen += 1;
                 let mut ch = ChannelStatus::default();

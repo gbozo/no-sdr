@@ -6,7 +6,7 @@ use std::process::exit;
 use std::time::Duration;
 
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::control::{ControlClient, StatusEvent};
+use ka9q_radio::control::{channel_snr, parse_ssrc, ControlClient, StatusEvent};
 use ka9q_radio::modes::make_maddr;
 use ka9q_radio::rtp::Encoding;
 use ka9q_radio::status::{ChannelStatus, DemodType, FrontendStatus};
@@ -128,10 +128,13 @@ fn main() {
             "-c" | "--channel" => args.section = Some(need()),
             "--ssrc" => {
                 let v = need();
-                args.ssrc = Some(
-                    u32::from_str_radix(v.trim_start_matches("0x"), 16)
-                        .unwrap_or_else(|_| v.parse().unwrap_or(0)),
-                );
+                match parse_ssrc(&v) {
+                    Some(s) => args.ssrc = Some(s),
+                    None => {
+                        eprintln!("--ssrc: invalid value {v}");
+                        exit(2);
+                    }
+                }
             }
             "--iface" => args.iface = Some(need()),
             "--tag" => args.tag = need().parse().unwrap_or(0),
@@ -289,13 +292,7 @@ fn print_channel(c: &ChannelStatus) {
                 .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap())
         )
     );
-    let snr = if c.fm_snr.is_finite() && c.fm_snr > 0.0 {
-        power2dB(c.fm_snr)
-    } else if c.pll_snr.is_finite() && c.pll_snr > 0.0 {
-        power2dB(c.pll_snr)
-    } else {
-        power2dB(c.bb_power / c.n0.max(1e-30)).max(-99.0)
-    };
+    let snr = channel_snr(c);
     println!(
         "        bb {:.1} dB  n0 {:.1} dB  snr {:.1} dB  foff {:.1} Hz  out {:.1} dB  pkts {}",
         power2dB(c.bb_power),

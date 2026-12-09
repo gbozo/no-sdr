@@ -8,6 +8,7 @@ use std::process::exit;
 use std::time::{Duration, Instant};
 
 use ka9q_radio::config::Dictionary;
+use ka9q_radio::control::channel_snr;
 use ka9q_radio::modes::make_maddr;
 use ka9q_radio::multicast::UdpReceiver;
 use ka9q_radio::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
@@ -73,16 +74,27 @@ fn main() {
             eprintln!("powers: {e}");
             exit(1)
         });
-    let join2 = group
-        .ip()
-        .is_multicast()
-        .then(|| SocketAddr::new(group.ip(), DEFAULT_STAT_PORT));
-    let recv_chan = UdpReceiver::bind(local(DEFAULT_STAT_PORT), join2, iface.as_deref())
-        .unwrap_or_else(|e| {
-            eprintln!("powers: {e}");
-            exit(1)
-        });
-    for r in [&recv_ctl, &recv_chan] {
+    // When the caller names the status port explicitly, recv_ctl already
+    // covers it; a second socket on the same port would split the datagrams.
+    let recv_chan = if group.port() == DEFAULT_STAT_PORT {
+        None
+    } else {
+        let join2 = group
+            .ip()
+            .is_multicast()
+            .then(|| SocketAddr::new(group.ip(), DEFAULT_STAT_PORT));
+        Some(
+            UdpReceiver::bind(local(DEFAULT_STAT_PORT), join2, iface.as_deref()).unwrap_or_else(
+                |e| {
+                    eprintln!("powers: {e}");
+                    exit(1)
+                },
+            ),
+        )
+    };
+    let mut sockets = vec![recv_ctl];
+    sockets.extend(recv_chan);
+    for r in &sockets {
         let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
     }
     let mut out: Box<dyn Write> = match &csv {
@@ -107,7 +119,7 @@ fn main() {
                 break;
             }
         }
-        for r in [&recv_ctl, &recv_chan] {
+        for r in &sockets {
             let mut buf = [0u8; PKTSIZE];
             if let Ok((n, _)) = r.recv(&mut buf) {
                 if n < 2 || buf[0] != PacketType::Status as u8 {
@@ -116,9 +128,7 @@ fn main() {
                 let mut ch = ChannelStatus::default();
                 let _ = decode_status(&buf[..n], &mut frontend, &mut ch);
                 if ch.ssrc != 0 {
-                    let snr = power2dB(
-                        ch.bb_power / (ch.n0 * (ch.filter_high - ch.filter_low).abs()).max(1e-30),
-                    );
+                    let snr = channel_snr(&ch);
                     let _ = writeln!(
                         out,
                         "{},{:08x},{:.6},{:.2},{:.2},{:.2},{:.2},{:.2}",
