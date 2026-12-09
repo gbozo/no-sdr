@@ -109,6 +109,8 @@ pub struct SigGen {
     am_phase: f64,
     rng: StdRng,
     sample_index: u64,
+    gain_db: f32,
+    atten_db: f32,
 }
 
 impl SigGen {
@@ -124,6 +126,8 @@ impl SigGen {
             am_phase: 0.0,
             rng: StdRng::seed_from_u64(seed),
             sample_index: 0,
+            gain_db: 0.0,
+            atten_db: 0.0,
         }
     }
 
@@ -184,10 +188,20 @@ impl Source for SigGen {
         Ok(hz)
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
-        let g = 10f32.powf(db / 20.0);
+        let g = 10f32.powf((db - self.gain_db) / 20.0);
         for t in &mut self.cfg.tones {
             t.1 *= g;
         }
+        self.gain_db = db;
+        Ok(db)
+    }
+    fn set_attenuation(&mut self, db: f32) -> Result<f32> {
+        let db = db.abs();
+        let g = 10f32.powf(-(db - self.atten_db) / 20.0);
+        for t in &mut self.cfg.tones {
+            t.1 *= g;
+        }
+        self.atten_db = db;
         Ok(db)
     }
     fn samples(&self) -> u64 {
@@ -205,5 +219,23 @@ mod tests {
         let mut buf = vec![Complex32::new(0.0, 0.0); 1000];
         assert_eq!(s.read(&mut buf).unwrap(), 1000);
         assert!(buf.iter().any(|z| z.norm() > 0.1));
+    }
+
+    #[test]
+    fn rf_gain_and_attenuation_are_absolute() {
+        let cfg = SigGenConfig {
+            tones: vec![(0.0, 0.5)],
+            noise: 0.0,
+            ..Default::default()
+        };
+        let mut s = SigGen::new(cfg, 48_000.0, 100e6);
+        s.set_gain(6.0).unwrap();
+        s.set_gain(6.0).unwrap();
+        let expected = 0.5 * 10f32.powf(6.0 / 20.0);
+        assert!((s.cfg.tones[0].1 - expected).abs() < 1e-5);
+        s.set_attenuation(3.0).unwrap();
+        s.set_attenuation(3.0).unwrap();
+        let expected = expected * 10f32.powf(-3.0 / 20.0);
+        assert!((s.cfg.tones[0].1 - expected).abs() < 1e-5);
     }
 }

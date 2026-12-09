@@ -684,10 +684,25 @@ impl Radiod {
     /// Run until an error or a shutdown request.
     pub fn run(&mut self) -> Result<()> {
         self.send_frontend_status(None);
-        let source = self
+        let mut source = self
             .source
             .take()
             .ok_or_else(|| Error::other("front end already started"))?;
+        // Apply configured front-end gain/attenuation/bias before the reader
+        // starts, like the C driver setup path.
+        if let Some(gain) = self.frontend_cfg.gain {
+            if let Ok(actual) = source.set_gain(gain) {
+                self.frontend.lock().unwrap().rf_gain = actual;
+            }
+        }
+        if let Some(atten) = self.frontend_cfg.atten {
+            if let Ok(actual) = source.set_attenuation(atten.abs()) {
+                self.frontend.lock().unwrap().rf_atten = actual;
+            }
+        }
+        if self.frontend_cfg.bias {
+            let _ = source.set_bias_tee(true);
+        }
         let input = self
             .input
             .take()

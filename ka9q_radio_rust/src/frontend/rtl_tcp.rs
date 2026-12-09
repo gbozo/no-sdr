@@ -81,9 +81,15 @@ impl RtlTcpSource {
         if len > 16 * 1024 * 1024 {
             return Err(Error::frontend("rtl_tcp packet too large"));
         }
-        self.buf.resize(len, 0);
-        self.stream.read_exact(&mut self.buf)?;
-        self.pos = 0;
+        let mut payload = vec![0u8; len];
+        self.stream.read_exact(&mut payload)?;
+        // Keep any unread bytes from the previous packet; packet boundaries
+        // are irrelevant because rtl_tcp is a continuous IQ stream.
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.buf.extend_from_slice(&payload);
         Ok(())
     }
 }
@@ -112,7 +118,7 @@ impl Source for RtlTcpSource {
     }
     fn read(&mut self, out: &mut [Complex32]) -> Result<usize> {
         let need = out.len() * 2;
-        if self.buf.len() - self.pos < need {
+        while self.buf.len() - self.pos < need {
             self.fill()?;
         }
         let n = (out.len()).min((self.buf.len() - self.pos) / 2);
@@ -146,5 +152,47 @@ impl Source for RtlTcpSource {
     fn shutdown(&mut self) -> Result<()> {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn keeps_partial_packet_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut info = [0u8; 12];
+            info[..4].copy_from_slice(b"RTL0");
+            s.write_all(&info).unwrap();
+            for (seq, first) in [(1u32, 0u8), (2u32, 100u8)] {
+                let mut h = [0u8; 12];
+                h[..4].copy_from_slice(b"RTL0");
+                h[4..8].copy_from_slice(&seq.to_be_bytes());
+                h[8..12].copy_from_slice(&16u32.to_be_bytes());
+                s.write_all(&h).unwrap();
+                let mut payload = [0u8; 16];
+                for i in 0..8 {
+                    payload[i * 2] = first + i as u8;
+                    payload[i * 2 + 1] = first + i as u8;
+                }
+                s.write_all(&payload).unwrap();
+            }
+        });
+        let mut src = RtlTcpSource::connect(addr, 2_400_000.0, 100_000_000.0).unwrap();
+        let mut a = [Complex32::new(0.0, 0.0); 4];
+        assert_eq!(src.read(&mut a).unwrap(), 4);
+        assert!((a[0].re - (0.0 - 127.5) / 128.0).abs() < 1e-6);
+        let mut b = [Complex32::new(0.0, 0.0); 6];
+        assert_eq!(src.read(&mut b).unwrap(), 6);
+        // 4 samples left over from packet 1, then 2 from packet 2.
+        assert!((b[0].re - (4.0 - 127.5) / 128.0).abs() < 1e-6);
+        assert!((b[4].re - (100.0 - 127.5) / 128.0).abs() < 1e-6);
+        server.join().unwrap();
     }
 }

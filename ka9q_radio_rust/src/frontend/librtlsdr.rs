@@ -91,6 +91,7 @@ pub struct RtlSdrSource {
     samprate: f64,
     frequency: f64,
     buf: Vec<u8>,
+    pos: usize,
     samples: u64,
     name: String,
     ppm: i32,
@@ -126,6 +127,7 @@ impl RtlSdrSource {
             samprate,
             frequency,
             buf: Vec::new(),
+            pos: 0,
             samples: 0,
             name,
             ppm: 0,
@@ -146,12 +148,16 @@ impl RtlSdrSource {
     }
 
     fn read_block(&mut self, bytes: usize) -> Result<()> {
-        self.buf.resize(bytes, 0);
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let mut tmp = vec![0u8; bytes];
         let mut nread: c_int = 0;
         let rc = unsafe {
             (self.api.read_sync)(
                 self.dev,
-                self.buf.as_mut_ptr() as *mut c_void,
+                tmp.as_mut_ptr() as *mut c_void,
                 bytes as c_int,
                 &mut nread,
             )
@@ -159,7 +165,8 @@ impl RtlSdrSource {
         if rc < 0 {
             return Err(Error::frontend(format!("rtlsdr_read_sync: {rc}")));
         }
-        self.buf.truncate(nread.max(0) as usize);
+        tmp.truncate(nread.max(0) as usize);
+        self.buf.extend_from_slice(&tmp);
         Ok(())
     }
 }
@@ -181,16 +188,21 @@ impl Source for RtlSdrSource {
         format!("{} ({})", self.name, self.name)
     }
     fn read(&mut self, out: &mut [Complex32]) -> Result<usize> {
-        let bytes = (out.len() * 2 + 511) / 512 * 512;
-        self.read_block(bytes)?;
-        let n = out.len().min(self.buf.len() / 2);
-        for (i, s) in out.iter_mut().take(n).enumerate() {
-            let i0 = self.buf[i * 2];
-            let q0 = self.buf[i * 2 + 1];
+        let need = out.len() * 2;
+        while self.buf.len() - self.pos < need {
+            let want = need - (self.buf.len() - self.pos);
+            let bytes = (want + 511) / 512 * 512;
+            self.read_block(bytes)?;
+        }
+        for (i, s) in out.iter_mut().enumerate() {
+            let p = self.pos + i * 2;
+            let i0 = self.buf[p];
+            let q0 = self.buf[p + 1];
             *s = Complex32::new((i0 as f32 - 127.5) / 128.0, (q0 as f32 - 127.5) / 128.0);
         }
-        self.samples += n as u64;
-        Ok(n)
+        self.pos += need;
+        self.samples += out.len() as u64;
+        Ok(out.len())
     }
     fn tune(&mut self, hz: f64) -> Result<f64> {
         let rc = unsafe { (self.api.set_center_freq)(self.dev, hz as u32) };
