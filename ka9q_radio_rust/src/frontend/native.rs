@@ -388,6 +388,18 @@ impl Source for NativeSource {
     fn agc_enabled(&self) -> bool {
         self.agc
     }
+    fn set_direct_sampling(&mut self, mode: i32) -> Result<()> {
+        if let Some(cmd) = &self.cmd {
+            cmd_ok(cmd.set_direct_sampling(mode.max(0) as u32))?;
+        }
+        Ok(())
+    }
+    fn set_offset_tuning(&mut self, on: bool) -> Result<()> {
+        if let Some(cmd) = &self.cmd {
+            cmd_ok(cmd.set_offset_tuning(on as u32))?;
+        }
+        Ok(())
+    }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
         if !db.is_finite() {
             return Ok(db);

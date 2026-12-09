@@ -15,6 +15,8 @@ const CMD_SET_SAMPLE_RATE: u8 = 0x02;
 const CMD_SET_GAIN_MODE: u8 = 0x03;
 const CMD_SET_GAIN: u8 = 0x04;
 const CMD_SET_FREQ_CORRECTION: u8 = 0x05;
+const CMD_SET_DIRECT_SAMPLING: u8 = 0x09;
+const CMD_SET_OFFSET_TUNING: u8 = 0x0a;
 const CMD_SET_BIAS_TEE: u8 = 0x0e;
 
 pub struct RtlTcpSource {
@@ -147,6 +149,14 @@ impl Source for RtlTcpSource {
     }
     fn set_agc(&mut self, on: bool) -> Result<()> {
         self.command(CMD_SET_GAIN_MODE, if on { 0 } else { 1 });
+        Ok(())
+    }
+    fn set_direct_sampling(&mut self, mode: i32) -> Result<()> {
+        self.command(CMD_SET_DIRECT_SAMPLING, mode.max(0) as u32);
+        Ok(())
+    }
+    fn set_offset_tuning(&mut self, on: bool) -> Result<()> {
+        self.command(CMD_SET_OFFSET_TUNING, on as u32);
         Ok(())
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {

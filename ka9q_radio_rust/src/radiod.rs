@@ -707,6 +707,12 @@ impl Radiod {
         if self.frontend_cfg.calibrate != 0.0 {
             let _ = source.set_calibration(self.frontend_cfg.calibrate);
         }
+        if self.frontend_cfg.direct_sampling != 0 {
+            let _ = source.set_direct_sampling(self.frontend_cfg.direct_sampling);
+        }
+        if self.frontend_cfg.offset_tuning {
+            let _ = source.set_offset_tuning(true);
+        }
         if self.frontend_cfg.agc {
             let _ = source.set_agc(true);
         }

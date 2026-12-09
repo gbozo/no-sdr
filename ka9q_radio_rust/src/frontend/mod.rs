@@ -47,6 +47,14 @@ pub trait Source: Send {
     fn set_agc(&mut self, _on: bool) -> Result<()> {
         Ok(())
     }
+    /// Set RTL-SDR direct sampling mode (0/1/2).
+    fn set_direct_sampling(&mut self, _mode: i32) -> Result<()> {
+        Ok(())
+    }
+    /// Enable/disable offset tuning.
+    fn set_offset_tuning(&mut self, _on: bool) -> Result<()> {
+        Ok(())
+    }
     /// Whether hardware AGC is currently enabled, where the driver knows.
     fn agc_enabled(&self) -> bool {
         false
