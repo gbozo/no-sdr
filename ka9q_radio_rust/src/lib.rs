@@ -51,6 +51,9 @@ pub const NTP_EPOCH: u64 = 2_208_988_800;
 /// seconds; the original code tracks the leap-second table separately.
 pub const GPS_EPOCH_UNIX: i64 = 315_964_800;
 
+/// GPS is ahead of UTC by the current leap-second offset (18 s since 2017).
+pub const GPS_UTC_OFFSET: u64 = 18;
+
 /// Default operating block time in seconds (20 ms, a legal Opus frame).
 pub const DEFAULT_BLOCKTIME: f64 = 0.020;
 

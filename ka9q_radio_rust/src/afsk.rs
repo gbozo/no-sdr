@@ -20,6 +20,8 @@ pub struct Afsk1200 {
     space_corr: Complex32,
     samples: u32,
     samples_per_bit: f64,
+    /// Previous mark-minus-space discriminator value (NRZI reference).
+    last_val: f32,
     hdlc: HdlcDecoder,
 }
 
@@ -41,6 +43,7 @@ impl Afsk1200 {
             space_corr: Complex32::new(0.0, 0.0),
             samples: 0,
             samples_per_bit: fs / 1200.0,
+            last_val: 0.0,
             hdlc: HdlcDecoder::new(),
         }
     }
@@ -52,6 +55,7 @@ impl Afsk1200 {
         self.mark_corr = Complex32::new(0.0, 0.0);
         self.space_corr = Complex32::new(0.0, 0.0);
         self.samples = 0;
+        self.last_val = 0.0;
         self.hdlc.reset();
     }
 
@@ -67,7 +71,12 @@ impl Afsk1200 {
         let mut out = Vec::new();
         if self.bit_phase >= 1.0 {
             self.bit_phase -= 1.0;
-            let bit = self.mark_corr.norm_sqr() >= self.space_corr.norm_sqr();
+            // Bell 202 AX.25 is NRZI: no transition is a 1, a transition is
+            // a 0.  C compares the current discriminator sign with the
+            // previous symbol (packetd.c).
+            let cur_val = self.mark_corr.norm_sqr() - self.space_corr.norm_sqr();
+            let bit = cur_val * self.last_val >= 0.0;
+            self.last_val = cur_val;
             if self.hdlc.push_bit(bit) {
                 if let Some(frame) = self.hdlc.frames.pop() {
                     out.push(frame);
@@ -107,8 +116,13 @@ pub fn modulate(data: &[u8], sample_rate: u32) -> Vec<f32> {
     let spb = fs / 1200.0;
     let mut out = Vec::with_capacity((data.len() * 8 + 32) * spb as usize);
     let mut phase = 0.0f64;
+    // NRZI: 1 = no transition, 0 = transition.  Start on mark.
+    let mut tone = true;
     let mut push_bit = |bit: bool, out: &mut Vec<f32>, phase: &mut f64| {
-        let freq = if bit { 1200.0 } else { 2200.0 };
+        if !bit {
+            tone = !tone;
+        }
+        let freq = if tone { 1200.0 } else { 2200.0 };
         let n = spb.round() as usize;
         for _ in 0..n {
             out.push((*phase).sin() as f32 * 0.5);

@@ -35,6 +35,8 @@ pub enum ChannelCommand {
         high: f32,
         kaiser: Option<f32>,
     },
+    SetLowEdge(f32),
+    SetHighEdge(f32),
     SetSquelch {
         open_db: Option<f32>,
         close_db: Option<f32>,
@@ -68,6 +70,8 @@ pub enum ChannelCommand {
     SetTtl(u8),
     SetLifetime(i64),
     SetUpdate(i32),
+    SetMaxDelay(i32),
+    SetFilter2(i32),
     SetOutputDest(SocketAddr),
     SetOptions(u64),
     ClearOptions(u64),
@@ -143,23 +147,13 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
                 poll_only = false;
                 cmds.push(ChannelCommand::SetDemod(DemodType::from_i32(t.as_i32())));
             }
-            StatusType::LOW_EDGE | StatusType::HIGH_EDGE => {
+            StatusType::LOW_EDGE => {
                 poll_only = false;
-                // Handled as a pair below in apply; encode a single-side command.
-                let v = t.as_f32();
-                if ty == StatusType::LOW_EDGE {
-                    cmds.push(ChannelCommand::SetFilter {
-                        low: v,
-                        high: v,
-                        kaiser: None,
-                    });
-                } else {
-                    cmds.push(ChannelCommand::SetFilter {
-                        low: v,
-                        high: v,
-                        kaiser: None,
-                    });
-                }
+                cmds.push(ChannelCommand::SetLowEdge(t.as_f32()));
+            }
+            StatusType::HIGH_EDGE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetHighEdge(t.as_f32()));
             }
             StatusType::KAISER_BETA => {
                 poll_only = false;
@@ -305,9 +299,19 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
                 poll_only = false;
                 cmds.push(ChannelCommand::SetUpdate(t.as_i32()));
             }
+            StatusType::MAXDELAY => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetMaxDelay(t.as_i32()));
+            }
+            StatusType::FILTER2 => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetFilter2(t.as_i32()));
+            }
             StatusType::OUTPUT_DATA_DEST_SOCKET => {
                 poll_only = false;
-                if let Some(sa) = t.as_socket() {
+                if let Some(mut sa) = t.as_socket() {
+                    // radio_status.c forces the RTP data port.
+                    sa.set_port(crate::DEFAULT_RTP_PORT);
                     cmds.push(ChannelCommand::SetOutputDest(sa));
                 }
             }
@@ -371,6 +375,15 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             }
             _ => {}
         }
+    }
+    // radio_status.c applies PRESET in a first pass so frequency/filter TLVs
+    // in the same packet override the preset instead of being overwritten.
+    if let Some(i) = cmds
+        .iter()
+        .position(|c| matches!(c, ChannelCommand::SetPreset(_)))
+    {
+        let preset = cmds.remove(i);
+        cmds.insert(0, preset);
     }
     CommandPacket {
         source,
@@ -458,6 +471,7 @@ pub struct ChannelRuntime {
     pub output_channels: u8,
     pub data_packet: Vec<u8>,
     pub samples: u64,
+    pub input_samples: u64,
     pub output_samples: u64,
     pub packets: u64,
     pub packets_in: u64,
@@ -653,6 +667,7 @@ impl ChannelRuntime {
             output_channels: cfg.channels.max(1).min(2),
             data_packet: Vec::new(),
             samples: 0,
+            input_samples: 0,
             output_samples: 0,
             packets: 0,
             packets_in: 0,
@@ -726,6 +741,7 @@ impl ChannelRuntime {
     }
 
     pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<Vec<f32>>> {
+        self.input_samples = self.input_samples.wrapping_add(frame.block_len as u64);
         let sweep = self.sweep_offset(frame.jobnum);
         self.filter.set_sweep_rate(self.cfg.sweep_rate);
         self.tune_to(frontend_freq, sweep);
@@ -990,7 +1006,7 @@ impl ChannelRuntime {
             packets_in: self.packets_in,
             lifetime: self.lifetime,
             clocktime: self.clocktime,
-            input_samples: self.samples,
+            input_samples: self.input_samples,
             tune_freq: self.cfg.freq,
             second_lo: self.cfg.second_lo,
             shift: self.cfg.shift,
@@ -1056,7 +1072,8 @@ impl ChannelRuntime {
                 .as_ref()
                 .map(|f| f.output.kaiser_beta)
                 .unwrap_or(self.cfg.kaiser_beta),
-            squelch_enable: self.cfg.snr_squelch,
+            // wfm.c enables its power squelch unconditionally.
+            squelch_enable: self.cfg.snr_squelch || self.cfg.demod == DemodType::Wfm,
             squelch_open: self.cfg.squelch_open,
             squelch_close: self.cfg.squelch_close,
             fm_snr: stats.fm_snr,
@@ -1078,6 +1095,8 @@ impl ChannelRuntime {
             opus_application: self.cfg.opus_application,
             opus_fec: self.cfg.opus_fec,
             opus_dtx: self.cfg.opus_dtx,
+            maxdelay: self.cfg.buffer.clamp(0, 4) as i32,
+            output_errors: self.errors,
             spectrum: self.spectrum.clone(),
             bin_bytes: self.bin_bytes.clone(),
             ..Default::default()
@@ -1137,6 +1156,18 @@ impl ChannelRuntime {
                 }
                 self.filter
                     .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+            }
+            ChannelCommand::SetLowEdge(v) => {
+                self.cfg.low = v;
+                self.filter
+                    .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+                return true;
+            }
+            ChannelCommand::SetHighEdge(v) => {
+                self.cfg.high = v;
+                self.filter
+                    .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+                return true;
             }
             ChannelCommand::SetSquelch {
                 open_db,
@@ -1252,6 +1283,13 @@ impl ChannelRuntime {
                     let _ = out.set_ttl(v);
                 }
             }
+            ChannelCommand::SetMaxDelay(v) => {
+                self.cfg.buffer = v.clamp(0, 4);
+            }
+            ChannelCommand::SetFilter2(v) => {
+                self.cfg.filter2 = v.clamp(0, 10);
+                return true;
+            }
             ChannelCommand::SetLifetime(v) => {
                 self.lifetime = v;
                 if v <= 0 {
@@ -1312,6 +1350,7 @@ impl ChannelRuntime {
         let lifetime = self.lifetime;
         let was_silent = self.was_silent;
         let samples = self.samples;
+        let input_samples = self.input_samples;
         let output_samples = self.output_samples;
         let status_packets = self.status_packets;
         let packets = self.packets;
@@ -1358,6 +1397,7 @@ impl ChannelRuntime {
         self.out_queue.clear();
         self.queue_age = 0;
         self.samples = samples;
+        self.input_samples = input_samples;
         self.output_samples = output_samples;
         self.status_packets = status_packets;
         self.packets = packets;

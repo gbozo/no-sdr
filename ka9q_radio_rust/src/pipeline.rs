@@ -752,20 +752,21 @@ fn send_status(
     global: Option<&UdpSender>,
 ) {
     let fe_packet = encode_channel_status(frontend, status);
+    // C sends channel status from the RTP data socket so consumers see one
+    // (source address, source port, ssrc) session.
+    let sender = runtime.out.as_ref().or(runtime.status_out.as_ref());
     match reply {
         Some(dst) => {
-            if let Some(s) = global {
+            if let Some(s) = sender {
                 let _ = s.send_to(&fe_packet, &dst);
-            }
-            if let Some(s) = &runtime.status_out {
+            } else if let Some(s) = global {
                 let _ = s.send_to(&fe_packet, &dst);
             }
         }
         None => {
-            if let Some(s) = &runtime.status_out {
-                let _ = s.send(&fe_packet);
-            }
-            if let Some(s) = global {
+            if let Some(s) = sender {
+                let _ = s.send_to(&fe_packet, stat_addr);
+            } else if let Some(s) = global {
                 let _ = s.send_to(&fe_packet, stat_addr);
             }
         }

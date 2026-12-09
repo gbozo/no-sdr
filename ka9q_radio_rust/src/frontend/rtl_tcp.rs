@@ -26,6 +26,7 @@ pub struct RtlTcpSource {
     seq: u32,
     samples: u64,
     header: [u8; 12],
+    calibrate: f64,
 }
 
 impl RtlTcpSource {
@@ -48,6 +49,7 @@ impl RtlTcpSource {
             seq: 0,
             samples: 0,
             header: [0; 12],
+            calibrate: 0.0,
         };
         s.command(CMD_SET_SAMPLE_RATE, samprate as u32);
         s.command(CMD_SET_FREQ, frequency as u32);
@@ -131,10 +133,21 @@ impl Source for RtlTcpSource {
         self.samples += n as u64;
         Ok(n)
     }
+    fn set_calibration(&mut self, cal: f64) -> Result<()> {
+        self.calibrate = cal;
+        let hz = self.frequency;
+        self.tune(hz)?;
+        Ok(())
+    }
     fn tune(&mut self, hz: f64) -> Result<f64> {
         self.frequency = hz;
-        self.command(CMD_SET_FREQ, hz as u32);
+        let device_hz = hz / (1.0 + self.calibrate);
+        self.command(CMD_SET_FREQ, device_hz as u32);
         Ok(hz)
+    }
+    fn set_agc(&mut self, on: bool) -> Result<()> {
+        self.command(CMD_SET_GAIN_MODE, if on { 0 } else { 1 });
+        Ok(())
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
         // rtl_tcp gain is in tenths of a dB.
@@ -170,6 +183,11 @@ mod tests {
             let mut info = [0u8; 12];
             info[..4].copy_from_slice(b"RTL0");
             s.write_all(&info).unwrap();
+            // Consume the sample-rate and frequency commands so closing the
+            // socket does not reset the client's receive path.
+            let mut cmd = [0u8; 5];
+            s.read_exact(&mut cmd).unwrap();
+            s.read_exact(&mut cmd).unwrap();
             for (seq, first) in [(1u32, 0u8), (2u32, 100u8)] {
                 let mut h = [0u8; 12];
                 h[..4].copy_from_slice(b"RTL0");

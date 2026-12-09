@@ -30,6 +30,7 @@ pub struct NativeSource {
     is_real: bool,
     pending: Vec<u8>,
     pending_pos: usize,
+    calibrate: f64,
 }
 
 impl NativeSource {
@@ -37,7 +38,7 @@ impl NativeSource {
         let rate = cfg.samprate.round() as u32;
         let dcfg = dongle_config(cfg, rate);
         let profile = DongleProfile {
-            center_frequency: cfg.frequency as i64,
+            center_frequency: (cfg.frequency / (1.0 + cfg.calibrate)) as i64,
             sample_rate: rate as i32,
             ..DongleProfile::default()
         };
@@ -212,6 +213,7 @@ impl NativeSource {
             is_real: cfg.is_real,
             pending: Vec::new(),
             pending_pos: 0,
+            calibrate: cfg.calibrate,
         })
     }
 }
@@ -292,14 +294,28 @@ impl Source for NativeSource {
     }
     fn tune(&mut self, hz: f64) -> Result<f64> {
         if let Some(cmd) = &self.cmd {
-            cmd.set_frequency(hz.round() as u32)
+            let device_hz = hz / (1.0 + self.calibrate);
+            cmd.set_frequency(device_hz.round() as u32)
                 .map_err(|e| Error::frontend(e.to_string()))?;
         }
         self.frequency = hz;
         Ok(hz)
     }
+    fn set_calibration(&mut self, cal: f64) -> Result<()> {
+        self.calibrate = cal;
+        let hz = self.frequency;
+        self.tune(hz)?;
+        Ok(())
+    }
+    fn set_agc(&mut self, on: bool) -> Result<()> {
+        if let Some(cmd) = &self.cmd {
+            let _ = cmd.set_gain_mode(if on { 0 } else { 1 });
+        }
+        Ok(())
+    }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
         if let Some(cmd) = &self.cmd {
+            let _ = cmd.set_gain_mode(1);
             let _ = cmd.set_gain((db * 10.0).max(0.0) as u32);
         }
         Ok(db)

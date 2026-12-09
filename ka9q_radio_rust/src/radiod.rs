@@ -113,7 +113,7 @@ pub struct Radiod {
 impl Radiod {
     pub fn new(cfg: RadiodConfig) -> Result<Self> {
         let dict = Dictionary::load_with_dropins(&cfg.config_file)?;
-        let blocktime = dict
+        let mut blocktime = dict
             .get("global", "blocktime")
             .and_then(parse_number)
             .unwrap_or(cfg.blocktime);
@@ -138,11 +138,11 @@ impl Radiod {
         }
         let source = create_source(&frontend_cfg)?;
 
-        // Fundamental FFT block length.  Align to a multiple of 8 so the
-        // common output rates divide it evenly.
-        let mut l = (source.sample_rate() * blocktime).round() as usize;
-        l = ((l + 7) / 8) * 8;
-        l = l.max(64);
+        // Fundamental FFT block length; blocktime is recomputed from the
+        // actual integer L like radio.c, rather than assumed.
+        let l = ((source.sample_rate() * blocktime).round() as usize).max(64);
+        blocktime = l as f64 / source.sample_rate();
+        cfg.blocktime = blocktime;
         let mut input = FilterInput::new(l, source.sample_rate(), overlap);
         input.set_real_input(source.is_real());
         let spec = input.spec();
@@ -154,10 +154,11 @@ impl Radiod {
             calibrate: frontend_cfg.calibrate,
             isreal: source.is_real(),
             bitspersample: source.bits_per_sample() as i32,
-            min_if: -(source.sample_rate() as f32 / 2.0),
-            max_if: source.sample_rate() as f32 / 2.0,
+            min_if: -frontend_cfg.if_fraction * source.sample_rate() as f32,
+            max_if: frontend_cfg.if_fraction * source.sample_rate() as f32,
             filter_blocksize: input.block_len as i32,
             filter_fir_length: input.impulse_len as i32,
+            lock: dict.get(&frontend_cfg.hardware, "frequency").is_some(),
             ..Default::default()
         };
         frontend.if_power = 0.0;
@@ -174,13 +175,12 @@ impl Radiod {
         // Build the template from [global] settings, including the global preset.
         let mut template = ChannelConfig::default();
         template.name = "template".into();
-        if let Some(mode) = dict
+        let mode = dict
             .get("global", "mode")
             .or_else(|| dict.get("global", "preset"))
-        {
-            if preset_table.section(mode).is_some() {
-                template.apply_section(&preset_table, mode, blocktime);
-            }
+            .unwrap_or("am");
+        if preset_table.section(mode).is_some() {
+            template.apply_section(&preset_table, mode, blocktime);
         }
         template.apply_section(&dict, "global", blocktime);
         template.freq = frontend.frequency;
@@ -303,6 +303,9 @@ impl Radiod {
                 continue;
             };
             let is_channel = sec.contains("freq")
+                || sec.contains("raster")
+                || sec.contains("except")
+                || sec.contains("tone")
                 || sec.contains("demod")
                 || sec.contains("mode")
                 || sec.contains("preset")
@@ -334,6 +337,16 @@ impl Radiod {
             if freqs.is_empty() {
                 freqs.push((cfg.freq.max(fe_freq), 0.0));
             }
+            // All frequencies expanded from one section share the section's
+            // multicast destination (modes.c); only the SSRC differs.
+            let section_data = cfg.data.clone().or_else(|| {
+                let global = self.dict.get_string("global", "data", "");
+                if !global.is_empty() {
+                    Some(global.to_string())
+                } else {
+                    Some(format!("{}.local", section.replace(' ', "-")))
+                }
+            });
             for (i, (freq, tone)) in freqs.into_iter().enumerate() {
                 let mut c = cfg.clone();
                 c.freq = freq;
@@ -344,16 +357,7 @@ impl Radiod {
                     format!("{section}-{i}")
                 };
                 if c.data.is_none() {
-                    let global = self.dict.get_string("global", "data", "");
-                    if !global.is_empty() {
-                        c.data = Some(if i == 0 {
-                            global.to_string()
-                        } else {
-                            format!("{global}-{i}")
-                        });
-                    } else {
-                        c.data = Some(format!("{}.local", c.name.replace(' ', "-")));
-                    }
+                    c.data = section_data.clone();
                 }
                 c.resolve_dest(crate::DEFAULT_RTP_PORT);
                 let ssrc = self.alloc_ssrc(c.freq);
@@ -528,8 +532,12 @@ impl Radiod {
         }
         let ssrc = pkt.ssrc;
         if ssrc == 0 {
+            let locked = self.frontend.lock().unwrap().lock;
             for cmd in pkt.commands {
                 if let ChannelCommand::SetFirstLo(f) = cmd {
+                    if locked {
+                        continue;
+                    }
                     let tx = self.reader_cmd_tx()?;
                     let actual = tune_source(&tx, f.abs())?;
                     self.frontend.lock().unwrap().frequency = actual;
@@ -590,12 +598,7 @@ impl Radiod {
     }
 
     fn create_dynamic(&mut self, ssrc: u32, pkt: &CommandPacket) -> Result<()> {
-        let mut template = self.template.clone();
-        if let Some(p) = self.dict.get("global", "mode") {
-            if self.preset_table.section(p).is_some() {
-                template.apply_section(&self.preset_table, p, self.cfg.blocktime);
-            }
-        }
+        let template = self.template.clone();
         let mut cfg = dynamic_config(&self.dict, ssrc, &template, self.cfg.blocktime);
         cfg.freq = self.frontend.lock().unwrap().frequency;
         for cmd in &pkt.commands {
@@ -688,8 +691,14 @@ impl Radiod {
             .source
             .take()
             .ok_or_else(|| Error::other("front end already started"))?;
-        // Apply configured front-end gain/attenuation/bias before the reader
+        // Apply configured calibration/gain/attenuation/bias before the reader
         // starts, like the C driver setup path.
+        if self.frontend_cfg.calibrate != 0.0 {
+            let _ = source.set_calibration(self.frontend_cfg.calibrate);
+        }
+        if self.frontend_cfg.agc {
+            let _ = source.set_agc(true);
+        }
         if let Some(gain) = self.frontend_cfg.gain {
             if let Ok(actual) = source.set_gain(gain) {
                 self.frontend.lock().unwrap().rf_gain = actual;
@@ -863,7 +872,10 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
         let Some(value) = sec.get(&key) else {
             continue;
         };
-        let tokens: Vec<f64> = value.split_whitespace().filter_map(parse_number).collect();
+        let tokens: Vec<f64> = value
+            .split_whitespace()
+            .filter_map(|t| crate::config::parse_frequency(t, true))
+            .collect();
         if tokens.len() < 3 || tokens[0] <= 0.0 || tokens[1] <= 0.0 || tokens[2] <= 0.0 {
             continue;
         }
@@ -890,7 +902,7 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
         };
         let t = tone(i);
         for token in value.split_whitespace() {
-            if let Some(f) = parse_number(token) {
+            if let Some(f) = crate::config::parse_frequency(token, true) {
                 if f >= 0.0 {
                     freqs.push((f, t));
                 }
@@ -906,7 +918,11 @@ fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
             format!("except{i}")
         };
         if let Some(value) = sec.get(&key) {
-            excluded.extend(value.split_whitespace().filter_map(parse_number));
+            excluded.extend(
+                value
+                    .split_whitespace()
+                    .filter_map(|t| crate::config::parse_frequency(t, true)),
+            );
         }
     }
     if !excluded.is_empty() {

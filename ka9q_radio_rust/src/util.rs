@@ -4,7 +4,7 @@ use num_complex::Complex32;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{GPS_EPOCH_UNIX, NTP_EPOCH};
+use crate::{GPS_EPOCH_UNIX, GPS_UTC_OFFSET, NTP_EPOCH};
 
 /// Power ratio → dB.
 #[inline]
@@ -100,7 +100,9 @@ pub fn unix_time_ns() -> u64 {
 /// Current time in nanoseconds since the GPS epoch (1980-01-06), ignoring
 /// leap seconds as the original code does.
 pub fn gps_time_ns() -> u64 {
-    unix_time_ns().saturating_add((GPS_EPOCH_UNIX as u64) * 1_000_000_000)
+    unix_time_ns()
+        .saturating_add((GPS_EPOCH_UNIX as u64) * 1_000_000_000)
+        .saturating_add(GPS_UTC_OFFSET * 1_000_000_000)
 }
 
 /// NTP timestamp (seconds since 1900, 32.32 fixed point) for an instant

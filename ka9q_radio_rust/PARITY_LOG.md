@@ -15,8 +15,8 @@ Working rules for this pass:
 | Threaded reader / FFT pool / ring / channel workers | done | `src/pipeline.rs` |
 | Fast-convolution filter, overlap, exact geometry | done | `src/dsp/filter.rs` |
 | Noise estimator, real-input gain, IQ correction hooks | done | `src/dsp/noise.rs`, filter |
-| Linear / FM / WFM / RDS / spectrum demods | mostly | RDS tail still differs from `rdsd` |
-| WFM stereo pilot, squelch, RDS feed | done | `src/demod/wfm.rs` |
+| Linear / FM / WFM / RDS / spectrum demods | mostly | RDS group parser now handles sync correction, 2A/2B, AF/clock/DI/ECC/PTYN |
+| WFM stereo pilot, squelch, RDS feed | done | pilot-cubed coherent RDS feed |
 | Spectrum wideband/narrowband, goodchoice/lcm, bytes | mostly | history reconstructed from blocks |
 | Status encode/decode, RTCP, SAP, RTP queue | done | `src/status.rs`, `src/pipeline.rs` |
 | RF gain/atten, sweep, prio, affinity | done | `src/radiod.rs`, `src/channel.rs` |
@@ -38,22 +38,27 @@ Working rules for this pass:
 - `f4192e7` narrowband/windowed spectrum.
 - `cd07d43` goodchoice/lcm + history averaging.
 - `f064640` ring-gap blocks + sweep NCO chirp.
-- checkpoint: front-end stream buffering, sig-gen absolute RF gain/atten,
+- `b048ba9` front-end stream buffering, sig-gen absolute RF gain/atten,
   startup gain/atten/bias application.
+- `ba5dcef` direct sampling forwarded to native front ends.
+- parity subagent pass: RDS group decoding/sync correction, config/modes/status
+  defaults and TLVs, tool status/payload handling, AFSK NRZI, GPS+18 s,
+  startup calibration/AGC, edges/ports/presets/blocktime/raster fixes.
 
 ## Open items
 
-1. RDS: closer behavioral parity with `rdsd`/`rds.c` (group handling, AF,
-   clock, RT+ persistence, error correction).
-2. Config/modes: verify every C key and default, especially global keys,
-   preset expansion, sample-rate rounding, band-plan edges.
-3. Tools: `control`, `monitor`, `pcmrecord`, `pcmcat`, `powers`, `metadump`
-   option coverage and status decoding.
-4. Front-end backends: tuning range, gain/attenuation/AGC, direct sampling,
-   bias-T, sample-rate handling per driver.  rtl_tcp/librtlsdr now retain
-   partial packet samples; sig_gen gain/attenuation are absolute; configured
-   gain/atten/bias applied before reader start; `direct_sampling` config is
-   forwarded to native RTL-SDR.  Native/Soapy AGC and per-driver capability
-   handling still need audit.
-5. Decoder bridge: raw decoder lifecycle, rates, bandwidth, DB retention.
-6. Tests: add parity-focused unit/integration tests for each fixed item.
+1. RDS: group 14A EON, programme-item/language, TA/M/S flags and accented
+   character translation remain unimplemented.  RDS is still in-process, not a
+   status TLV or standalone `rdsd` stream.
+2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
+   parsed; `advertise`/`dns` parsed but not consumed.
+3. Tools: `powers` is still a status CSV logger, not C's rtl_power-compatible
+   spectrum poller.  `pcmrecord` has no Ogg Opus/segmentation/raw modes;
+   `metadump` and `control` are simplified CLIs.  `pcmcat` still writes S16LE
+   and ignores `-b` byte swapping.
+4. Front-end backends: Soapy channel/format/antenna/AGC/atten/gaincal and
+   `if-fraction` pass-through still incomplete; native per-driver
+   capabilities need audit.  IF power calibration is not scaled to ADC bits.
+5. Packetd: output SSRC is constant across inputs, no status-driven join.
+6. Receiver: RTP loss gaps are not padded in monitor/pcmrecord/pcmcat.
+7. Tests: expand parity-focused coverage for config expansion and tools.

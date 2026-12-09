@@ -95,6 +95,7 @@ pub struct RtlSdrSource {
     samples: u64,
     name: String,
     ppm: i32,
+    calibrate: f64,
 }
 
 // The device handle is only used from the owning thread.
@@ -131,6 +132,7 @@ impl RtlSdrSource {
             samples: 0,
             name,
             ppm: 0,
+            calibrate: 0.0,
         };
         unsafe {
             (s.api.set_sample_rate)(s.dev, samprate as u32);
@@ -204,8 +206,15 @@ impl Source for RtlSdrSource {
         self.samples += out.len() as u64;
         Ok(out.len())
     }
+    fn set_calibration(&mut self, cal: f64) -> Result<()> {
+        self.calibrate = cal;
+        let hz = self.frequency;
+        self.tune(hz)?;
+        Ok(())
+    }
     fn tune(&mut self, hz: f64) -> Result<f64> {
-        let rc = unsafe { (self.api.set_center_freq)(self.dev, hz as u32) };
+        let device_hz = hz / (1.0 + self.calibrate);
+        let rc = unsafe { (self.api.set_center_freq)(self.dev, device_hz as u32) };
         if rc < 0 {
             return Err(Error::frontend(format!("set_center_freq: {rc}")));
         }
@@ -214,6 +223,12 @@ impl Source for RtlSdrSource {
             (self.api.reset_buffer)(self.dev);
         }
         Ok(hz)
+    }
+    fn set_agc(&mut self, on: bool) -> Result<()> {
+        unsafe {
+            (self.api.set_gain_mode)(self.dev, if on { 0 } else { 1 });
+        }
+        Ok(())
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
         unsafe {

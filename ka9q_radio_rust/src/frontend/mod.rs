@@ -39,6 +39,14 @@ pub trait Source: Send {
     fn read(&mut self, buf: &mut [Complex32]) -> Result<usize>;
     /// Tune to a new frequency.  Returns the actual frequency.
     fn tune(&mut self, hz: f64) -> Result<f64>;
+    /// Set fractional frequency calibration (`calibrate`).
+    fn set_calibration(&mut self, _cal: f64) -> Result<()> {
+        Ok(())
+    }
+    /// Enable/disable hardware AGC.
+    fn set_agc(&mut self, _on: bool) -> Result<()> {
+        Ok(())
+    }
     /// Set gain in dB.  Returns the actual gain.
     fn set_gain(&mut self, _db: f32) -> Result<f32> {
         Ok(0.0)
@@ -76,11 +84,13 @@ pub struct FrontendConfig {
     pub iface: Option<String>,
     pub gain: Option<f32>,
     pub atten: Option<f32>,
+    pub agc: bool,
     pub bias: bool,
     pub is_real: bool,
     pub bits: u32,
     /// RTL-SDR direct sampling: 0 = tuner, 1 = I, 2 = Q.
     pub direct_sampling: i32,
+    pub if_fraction: f32,
     pub min_if: f32,
     pub max_if: f32,
     pub device_index: usize,
@@ -104,10 +114,12 @@ impl Default for FrontendConfig {
             iface: None,
             gain: None,
             atten: None,
+            agc: false,
             bias: false,
             is_real: false,
             bits: 16,
             direct_sampling: 0,
+            if_fraction: 0.5,
             min_if: -0.5,
             max_if: 0.5,
             device_index: 0,
@@ -134,6 +146,11 @@ impl FrontendConfig {
         };
         let mut cfg = Self::default();
         cfg.hardware = hardware.clone();
+        cfg.if_fraction = if matches!(hardware.as_str(), "rtlsdr" | "rtl-sdr" | "rtl" | "soapy") {
+            0.47
+        } else {
+            0.5
+        };
         cfg.description = dict
             .get_string("global", "description", "ka9q-radio")
             .to_string();
@@ -166,11 +183,23 @@ impl FrontendConfig {
         if let Some(v) = dict.get(&hardware, "calibrate").and_then(parse_number) {
             cfg.calibrate = v;
         }
+        if let Some(v) = dict
+            .get(&hardware, "if-fraction")
+            .or_else(|| dict.get(&hardware, "if_fraction"))
+            .and_then(parse_number)
+        {
+            if v > 0.0 && v <= 0.5 {
+                cfg.if_fraction = v as f32;
+            }
+        }
         if let Some(v) = dict.get(&hardware, "gain").and_then(parse_number) {
             cfg.gain = Some(v as f32);
         }
         if let Some(v) = dict.get(&hardware, "atten").and_then(parse_number) {
             cfg.atten = Some(v as f32);
+        }
+        if let Some(v) = dict.get(&hardware, "agc") {
+            cfg.agc = crate::config::parse_bool(v);
         }
         if let Some(v) = dict.get(&hardware, "bias") {
             cfg.bias = crate::config::parse_bool(v);
