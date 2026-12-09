@@ -185,6 +185,19 @@ impl FrameCursor {
 /// Commands sent to the front-end reader thread.  Keeping the blocking
 /// `Source::read` on its own thread means tuning never has to wait for the
 /// demodulators and vice versa.
+/// Best-effort SCHED_FIFO like sched.c `realtime()`; failure is ignored.
+pub fn apply_priority(prio: i32) {
+    if prio <= 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut p: libc::sched_param = std::mem::zeroed();
+        p.sched_priority = prio;
+        libc::sched_setscheduler(0, libc::SCHED_FIFO, &p);
+    }
+}
+
 pub enum SourceCommand {
     Tune(f64, Sender<Result<f64>>),
     SetGain(f32, Sender<Result<f32>>),
@@ -204,10 +217,12 @@ pub fn spawn_reader(
     raw_tx: Option<Sender<RawChunk>>,
     fft_tx: Option<Sender<TimeBlock>>,
     pace: bool,
+    prio: i32,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("radio input".into())
         .spawn(move || {
+            apply_priority(prio + 2);
             let sample_rate = source.sample_rate().max(1.0);
             let mut readbuf = vec![Complex32::new(0.0, 0.0); 16384];
             let pace_start = Instant::now();
@@ -324,10 +339,12 @@ pub fn spawn_fft_worker(
     rx: Receiver<TimeBlock>,
     shared: Arc<SharedInput>,
     running: Arc<AtomicBool>,
+    prio: i32,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("radio fft".into())
         .spawn(move || {
+            apply_priority(prio + 1);
             while running.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(block) => shared.publish(block.complete()),
@@ -369,8 +386,10 @@ pub fn spawn_channel(
     iface: Option<String>,
     source_cmd: Option<Sender<SourceCommand>>,
     rtcp: bool,
+    sap: bool,
     hostname: Arc<String>,
     running: Arc<AtomicBool>,
+    prio: i32,
 ) -> JoinHandle<()> {
     let ssrc = runtime.ssrc;
     let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
@@ -383,6 +402,23 @@ pub fn spawn_channel(
     } else {
         None
     };
+    // sap.mcast.net:9875
+    let sap_out = if sap {
+        match UdpSender::new(
+            "224.2.127.254:9875".parse().unwrap(),
+            runtime.cfg.ttl,
+            true,
+            iface.as_deref(),
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("sap socket: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let stat_addr = {
         let mut a = status_addr;
         a.set_port(DEFAULT_STAT_PORT);
@@ -391,10 +427,15 @@ pub fn spawn_channel(
     thread::Builder::new()
         .name(name)
         .spawn(move || {
+            apply_priority(prio);
             let mut update_counter = 0i32;
             let mut last_dropped = 0u64;
             let rtcp_start = gps_time_ns();
             let mut last_rtcp = Instant::now();
+            let sap_start = unix_time_ns() / 1_000_000_000 + crate::NTP_EPOCH;
+            let sap_id = (ssrc ^ sap_start as u32) as u16;
+            // sap_send() announces immediately, then every 5 s.
+            let mut last_sap = Instant::now() - Duration::from_secs(5);
             loop {
                 if !running.load(Ordering::Relaxed) {
                     break;
@@ -403,6 +444,13 @@ pub fn spawn_channel(
                     if last_rtcp.elapsed() >= Duration::from_secs(1) {
                         last_rtcp = Instant::now();
                         send_rtcp(out, &runtime, rtcp_start, hostname.as_str());
+                    }
+                }
+                if let Some(out) = &sap_out {
+                    if last_sap.elapsed() >= Duration::from_secs(5) {
+                        last_sap = Instant::now();
+                        let fe = frontend.lock().unwrap().clone();
+                        send_sap(out, &runtime, &fe, hostname.as_str(), sap_start, sap_id);
                     }
                 }
                 // 1. Service commands.
@@ -555,6 +603,71 @@ fn send_rtcp(out: &UdpSender, runtime: &ChannelRuntime, start_gps_ns: u64, hostn
         (runtime.rtp.ssrc, SdesType::Tool, "KA9Q Radio Program"),
     ]));
     let _ = out.send(&packet);
+}
+
+/// Build and send a SAP/SDP announcement like rtcp.c `sap_send()`.
+fn send_sap(
+    out: &UdpSender,
+    runtime: &ChannelRuntime,
+    frontend: &FrontendStatus,
+    hostname: &str,
+    start_time: u64,
+    id: u16,
+) {
+    let Some(dest) = runtime.cfg.dest else {
+        return;
+    };
+    let src_ip = runtime
+        .out
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.ip())
+        .or_else(|| match dest {
+            std::net::SocketAddr::V4(_) => {
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            }
+            std::net::SocketAddr::V6(_) => {
+                Some(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED))
+            }
+        })
+        .unwrap();
+    let src = match src_ip {
+        std::net::IpAddr::V4(ip) => ip.octets(),
+        std::net::IpAddr::V6(_) => [0, 0, 0, 0],
+    };
+    let mut pkt = Vec::with_capacity(1024);
+    pkt.push(0x20); // SAP v1, IPv4, announce, uncompressed
+    pkt.push(0); // no authentication
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&src);
+    pkt.extend_from_slice(b"application/sdp\0");
+
+    let user = std::env::var("USER").unwrap_or_else(|_| "-".into());
+    let c_ip = match dest.ip() {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(_) => "0.0.0.0".into(),
+    };
+    let rate = if runtime.opus.is_some() {
+        runtime.opus_rate
+    } else {
+        runtime.audio_rate
+    };
+    let channels = if runtime.opus.is_some() {
+        runtime.opus_channels
+    } else {
+        runtime.demod_channels()
+    };
+    let sdp = format!(
+        "v=0\r\no={user} {start_time} 1 IN IP4 {hostname}\r\ns=radio {desc}\r\ni=PCM output stream from ka9q-radio on {desc}\r\nc=IN IP4 {c_ip}/{ttl}\r\nt={start_time} 0\r\nm=audio 5004/1 RTP/AVP {pt}\r\na=rtpmap:{pt} {enc}/{rate}/{channels}\r\n",
+        desc = frontend.description,
+        ttl = runtime.cfg.ttl,
+        pt = runtime.payload_type,
+        enc = runtime.cfg.encoding.name(),
+    );
+    pkt.extend_from_slice(sdp.as_bytes());
+    if let Err(e) = out.send(&pkt) {
+        eprintln!("sap send: {e}");
+    }
 }
 
 fn send_source_command<F>(tx: &Option<Sender<SourceCommand>>, make: F)

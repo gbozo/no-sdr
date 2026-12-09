@@ -458,6 +458,7 @@ pub struct ChannelRuntime {
     pub output_channels: u8,
     pub data_packet: Vec<u8>,
     pub samples: u64,
+    pub output_samples: u64,
     pub packets: u64,
     pub packets_in: u64,
     pub errors: u64,
@@ -474,6 +475,9 @@ pub struct ChannelRuntime {
     pub output_power: f32,
     pub silence: bool,
     was_silent: bool,
+    /// Audio waiting to fill an output packet (`chan->output.queue`).
+    out_queue: Vec<f32>,
+    queue_age: i32,
     pub started: bool,
     pub lifetime: i64,
     pub deleted: bool,
@@ -627,6 +631,7 @@ impl ChannelRuntime {
             output_channels: cfg.channels.max(1).min(2),
             data_packet: Vec::new(),
             samples: 0,
+            output_samples: 0,
             packets: 0,
             packets_in: 0,
             errors: 0,
@@ -640,6 +645,8 @@ impl ChannelRuntime {
             output_power: f32::NAN,
             silence: true,
             was_silent: false,
+            out_queue: Vec::new(),
+            queue_age: 0,
             started: false,
             lifetime,
             deleted: false,
@@ -745,6 +752,9 @@ impl ChannelRuntime {
         let stats = self.demod.stats();
         if stats.output_channels != 0 && stats.output_channels != self.output_channels {
             self.output_channels = stats.output_channels;
+            // C flushes the pending packet queue on a channel-count change.
+            self.out_queue.clear();
+            self.queue_age = 0;
             if let Some(pt) = crate::rtp::PayloadMap::new().find_or_alloc(
                 self.audio_rate,
                 self.output_channels,
@@ -779,96 +789,113 @@ impl ChannelRuntime {
         Ok(Some(block.samples))
     }
 
-    /// Encode and transmit one demodulated block, splitting it into RTP
-    /// packets of at most `BYTES_PER_PKT` like audio.c's `send_output()`.
+    /// Encode and transmit one demodulated block.  This follows
+    /// audio.c `send_output()`: audio is queued until a full packet is
+    /// available or `buffer`/maxdelay expires, packets are limited to
+    /// `BYTES_PER_PKT` (1440), and silence advances the timestamp without
+    /// sending anything.
     pub fn send(&mut self, samples: &[f32], silent: bool) -> Result<()> {
-        let Some(out) = &self.out else {
-            return Ok(());
-        };
-        let channels = self.demod_channels().max(1) as usize;
-        let frames = samples.len() / channels;
-        if frames == 0 {
+        if self.out.is_none() {
             return Ok(());
         }
-        // RTP marker marks the first packet after a muted/silent period.
-        let mut marker = self.was_silent && !silent;
-        let mut payload = Vec::new();
         let mut opus = self.opus.take();
-        let mut sent_any = false;
-
-        if let Some(enc) = &mut opus {
+        let (rate, channels, data): (u32, usize, Vec<f32>) = if opus.is_some() {
+            let och = self.opus_channels.max(1) as usize;
             let mut pcm = if let Some(rs) = &mut self.resampler {
                 rs.process(samples)
             } else {
                 samples.to_vec()
             };
             if pcm.is_empty() {
-                pcm = vec![0.0; self.opus_channels.max(1) as usize * 960];
+                pcm = vec![0.0; och * 960];
             }
-            let och = self.opus_channels.max(1) as usize;
-            let total = pcm.len() / och;
-            // Legal Opus frame sizes at 48 kHz, in samples.
-            const OPUS_FRAMES: [usize; 7] = [120, 240, 480, 960, 1920, 2880, 5760];
-            let mut pos = 0usize;
-            while pos < total {
-                let remaining = total - pos;
-                let chunk = OPUS_FRAMES
+            (self.opus_rate, och, pcm)
+        } else {
+            (
+                self.audio_rate,
+                self.demod_channels().max(1) as usize,
+                samples.to_vec(),
+            )
+        };
+        if data.len() / channels == 0 {
+            self.opus = opus;
+            return Ok(());
+        }
+
+        if silent {
+            // C's mute path only advances the timestamp.
+            let frames = (data.len() / channels) as u32;
+            self.rtp.timestamp = self.rtp.timestamp.wrapping_add(frames);
+            self.was_silent = true;
+            self.opus = opus;
+            return Ok(());
+        }
+
+        self.out_queue.extend_from_slice(&data);
+        let max_frames = match self.cfg.encoding {
+            Encoding::S16Le | Encoding::S16Be | Encoding::F16Le | Encoding::F16Be => {
+                (1440 / (2 * channels)).max(1)
+            }
+            Encoding::F32Le | Encoding::F32Be => (1440 / (4 * channels)).max(1),
+            Encoding::MuLaw | Encoding::ALaw => (1440 / channels).max(1),
+            Encoding::Opus | Encoding::OpusVoip => ((rate as f32 * 0.12).round() as usize).max(1),
+            _ => usize::MAX,
+        };
+        let maxdelay = self.cfg.buffer.clamp(0, 4);
+        let mut marker = self.was_silent;
+        let mut payload = Vec::new();
+        let mut sent_any = false;
+        let out = self.out.as_ref().unwrap();
+        loop {
+            let queued = self.out_queue.len() / channels;
+            if queued == 0 {
+                break;
+            }
+            if queued < max_frames && self.queue_age < maxdelay {
+                break;
+            }
+            let mut chunk = queued.min(max_frames);
+            if opus.is_some() {
+                // Opus packets must use a legal frame size.
+                const OPUS_FRAMES: [usize; 7] = [120, 240, 480, 960, 1920, 2880, 5760];
+                chunk = OPUS_FRAMES
                     .iter()
                     .rev()
                     .copied()
-                    .find(|&n| n <= remaining)
-                    .unwrap_or(remaining);
+                    .find(|&n| n <= chunk)
+                    .unwrap_or(0);
                 if chunk == 0 {
                     break;
                 }
-                let end = (pos + chunk) * och;
-                enc.encode(&pcm[pos * och..end], &mut payload)?;
-                if !payload.is_empty() {
-                    self.rtp
-                        .packet(&payload, chunk as u32, marker, &mut self.data_packet);
-                    marker = false;
-                    if let Err(e) = out.send(&self.data_packet) {
-                        self.errors += 1;
-                    } else {
-                        self.packets += 1;
-                        sent_any = true;
-                    }
-                }
-                pos += chunk;
             }
-        } else {
-            let encoding = self.cfg.encoding;
-            // BYTES_PER_PKT in audio.c is 1440.
-            let max_frames = match encoding {
-                Encoding::S16Le | Encoding::S16Be | Encoding::F16Le | Encoding::F16Be => {
-                    (1440 / (2 * channels)).max(1)
-                }
-                Encoding::F32Le | Encoding::F32Be => (1440 / (4 * channels)).max(1),
-                Encoding::MuLaw | Encoding::ALaw => (1440 / channels).max(1),
-                _ => frames.max(1),
-            };
-            let mut pos = 0usize;
-            while pos < frames {
-                let chunk = max_frames.min(frames - pos);
-                let start = pos * channels;
-                let end = (pos + chunk) * channels;
-                encode_pcm(&samples[start..end], encoding, &mut payload);
-                if !payload.is_empty() {
-                    self.rtp
-                        .packet(&payload, chunk as u32, marker, &mut self.data_packet);
-                    marker = false;
-                    if let Err(e) = out.send(&self.data_packet) {
-                        self.errors += 1;
-                    } else {
-                        self.packets += 1;
-                        sent_any = true;
-                    }
-                }
-                pos += chunk;
+            let take = chunk * channels;
+            let block: Vec<f32> = self.out_queue.drain(0..take).collect();
+            if let Some(enc) = &mut opus {
+                enc.encode(&block, &mut payload)?;
+            } else {
+                encode_pcm(&block, self.cfg.encoding, &mut payload);
             }
+            self.output_samples += chunk as u64;
+            if !payload.is_empty() {
+                self.rtp
+                    .packet(&payload, chunk as u32, marker, &mut self.data_packet);
+                marker = false;
+                if let Err(e) = out.send(&self.data_packet) {
+                    self.errors += 1;
+                } else {
+                    self.packets += 1;
+                    sent_any = true;
+                }
+            }
+            self.queue_age = 0;
         }
+        if self.out_queue.is_empty() {
+            self.queue_age = 0;
+        } else {
+            self.queue_age += 1;
+        }
+        self.was_silent = false;
         self.opus = opus;
-        self.was_silent = silent;
         let _ = sent_any;
         Ok(())
     }
@@ -970,7 +997,7 @@ impl ChannelRuntime {
             deemphasis_gain: self.cfg.deemph_gain,
             threshold_extend: self.cfg.threshold_extend,
             output_level: self.output_power,
-            output_samples: self.samples,
+            output_samples: self.output_samples,
             rtp_timesnap: self.rtp.timestamp,
             data_packets: self.packets,
             metadata_packets: self.packets_in,
@@ -1215,6 +1242,7 @@ impl ChannelRuntime {
         let lifetime = self.lifetime;
         let was_silent = self.was_silent;
         let samples = self.samples;
+        let output_samples = self.output_samples;
         let packets = self.packets;
         let errors = self.errors;
         let mut fresh = ChannelRuntime::new(
@@ -1256,7 +1284,10 @@ impl ChannelRuntime {
         self.clocktime = clocktime;
         self.lifetime = lifetime;
         self.was_silent = was_silent;
+        self.out_queue.clear();
+        self.queue_age = 0;
         self.samples = samples;
+        self.output_samples = output_samples;
         self.packets = packets;
         self.errors = errors;
         Ok(())

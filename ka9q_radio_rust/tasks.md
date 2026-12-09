@@ -61,20 +61,26 @@
 - **RTCP sender reports**: `[global] rtcp = yes` starts a per-channel 1 s
   SR+SDES compound packet on port 5005, using the C CNAME/NAME/EMAIL/TOOL
   fields and GPS-based RTP timestamp.
+- **SAP/SDP announcements**: `[global] sap = yes` sends an immediate and then
+  5 s announcement to `224.2.127.254:9875`, matching the C SDP fields.
+- **Thread priority**: `[global] prio = N` opts into SCHED_FIFO priority N
+  (reader N+2, FFT N+1, channels N); failures fall back silently to normal
+  scheduling.
 - **Spectrum control TLVs**: `RESOLUTION_BW`, `BIN_COUNT`, `CROSSOVER`,
   `WINDOW_TYPE`, `SPECTRUM_SHAPE`, `SPECTRUM_AVG` and `SPECTRUM_OVERLAP`
   are decoded and restart the spectrum channel; `bin-count`/`resolution-bw`
   work as config keys too.
-- **RTP packet sizing**: PCM/float/mu-law/A-law output is split at
-  `BYTES_PER_PKT = 1440` like `audio.c`; Opus is split into legal Opus frame
-  sizes up to 120 ms. This stops WFM (3840-byte) packets from fragmenting.
+- **RTP packet sizing and queueing**: PCM/float/mu-law/A-law output is split
+  at `BYTES_PER_PKT = 1440`; Opus uses legal frame sizes up to 120 ms.
+  `buffer`/maxdelay queueing now matches `send_output()`: audio is held until
+  a full packet is available or the queue is `buffer` blocks old. Silence
+  advances the RTP timestamp without sending packets.
 - **`control` front-end gain**: added `--rf-gain DB`, `--rf-atten DB` and
   interactive `rfgain`/`rfatten` commands, wired through `RF_GAIN`/`RF_ATTEN`.
 
 ### Remaining known differences
 
-- No CPU affinity / realtime priority (`affinity`, `prio`).
-- SAP announcements and queue/maxdelay pacing are not implemented.
+- No CPU affinity (`affinity`) yet; `prio` SCHED_FIFO is available.
 - The spectrum demodulator is still the simplified noncoherent implementation.
 - Ring-lap drops skip to the newest block instead of emitting a zero block.
 - Front-end gain/attenuation commands are not decoded from TLV packets.

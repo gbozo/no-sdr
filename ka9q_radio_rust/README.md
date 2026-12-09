@@ -163,9 +163,10 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
   `fft-gen` tool measures the same sizes and writes `fft.log`.
 * Audio playback is delegated to a player (`monitor --exec 'aplay ...'`) or a
   WAV file instead of linking PortAudio.
-* SAP announcements and the output queue/`maxdelay` pacing are not
-  implemented.  Optional RTCP SR/SDES reports are available with
-  `[global] rtcp = yes`.
+* Optional RTCP SR/SDES reports and SAP/SDP announcements are available with
+  `[global] rtcp = yes` and `[global] sap = yes`.
+* CPU affinity (`affinity`) is not implemented; `[global] prio = N` opts into
+  SCHED_FIFO priorities.
 
 See [PORTING.md](PORTING.md) for a file-by-file map from the C sources.
 

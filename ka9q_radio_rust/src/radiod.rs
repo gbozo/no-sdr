@@ -103,7 +103,9 @@ pub struct Radiod {
     source_rate: f64,
     source_cmd_tx: Option<Sender<SourceCommand>>,
     rtcp: bool,
+    sap: bool,
     hostname: Arc<String>,
+    prio: i32,
 }
 
 impl Radiod {
@@ -197,7 +199,18 @@ impl Radiod {
         let bus = SharedInput::new(nd, spec.points);
         let (finish_tx, finish_rx) = unbounded();
         let rtcp = radiod_rtcp_enabled(&dict);
+        let sap = dict
+            .get("global", "sap")
+            .map(crate::config::parse_bool)
+            .unwrap_or(false);
         let hostname = Arc::new(local_hostname());
+        // Only opt-in: a realtime priority can starve the machine if the user
+        // did not intend it.  C defaults channels to priority 1, but that
+        // requires SCHED_FIFO privileges anyway.
+        let prio = dict
+            .get("global", "prio")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
 
         let mut radiod = Self {
             cfg,
@@ -226,7 +239,9 @@ impl Radiod {
             source_rate: 0.0,
             source_cmd_tx: None,
             rtcp,
+            sap,
             hostname,
+            prio,
         };
         radiod.iface = radiod.frontend_cfg.iface.clone();
         radiod.source_rate = radiod.frontend.lock().unwrap().samprate;
@@ -622,8 +637,10 @@ impl Radiod {
             self.iface.clone(),
             self.source_cmd_tx.clone(),
             self.rtcp,
+            self.sap,
             self.hostname.clone(),
             self.running.clone(),
+            self.prio,
         );
         self.channels[index].join = Some(handle);
     }
@@ -679,6 +696,7 @@ impl Radiod {
             raw_tx,
             fft_tx,
             pace,
+            self.prio,
         );
         let mut fft_workers = Vec::new();
         if let Some(rx) = fft_rx {
@@ -687,6 +705,7 @@ impl Radiod {
                     rx.clone(),
                     self.bus.clone(),
                     self.running.clone(),
+                    self.prio,
                 ));
             }
         }
