@@ -1,6 +1,13 @@
 //! `packetd` — decode 1200 baud AFSK AX.25 from PCM RTP and re-multicast the
 //! frames as RTP AX.25.
+//!
+//! Each input RTP SSRC keeps its own output SSRC, sequence number and
+//! timestamp, as `packetd.c` does.  The input sample rate is taken from the
+//! first packet (the stream learns it from radiod status beacons), not a
+//! single process-wide constant.  RTP timestamp gaps are padded with silence
+//! (capped like the C tool) before the AFSK demodulator.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::exit;
 use std::time::Duration;
@@ -9,8 +16,11 @@ use ka9q_radio::afsk::AfskBank;
 use ka9q_radio::audio::stereo_to_mono;
 use ka9q_radio::ax25::Ax25Frame;
 use ka9q_radio::multicast::{parse_dest, UdpSender};
-use ka9q_radio::netaudio::AudioStream;
+use ka9q_radio::netaudio::{gap_silence, AudioStream};
 use ka9q_radio::rtp::{RtpSender, AX25_PT};
+
+/// C packetd pads at most this many samples across a gap.
+const MAX_GAP_PAD: u32 = 1920;
 
 fn usage() {
     eprintln!(
@@ -18,7 +28,7 @@ fn usage() {
          usage: packetd [options] -I PCM_GROUP... [-R AX25_GROUP]\n\
            -I, --pcm-in GROUP    input PCM multicast group (repeatable)\n\
            -R, --ax25-out GROUP  output AX.25 RTP group\n\
-           --rate HZ             input sample rate hint (default 24000)\n\
+           --rate HZ             fallback input sample rate (default 24000)\n\
            --iface IFACE         network interface\n\
            --ttl N               output TTL\n\
            -v, --verbose         print decoded frames\n",
@@ -75,7 +85,7 @@ fn main() {
         eprintln!("packetd: {e}");
         exit(1)
     });
-    let mut streams: Vec<(AudioStream, AfskBank)> = inputs
+    let mut streams: Vec<(AudioStream, Option<AfskBank>)> = inputs
         .iter()
         .map(|g| {
             let dest = parse_dest(g, 5004).unwrap_or_else(|e| {
@@ -86,16 +96,18 @@ fn main() {
                 eprintln!("packetd: {e}");
                 exit(1)
             });
-            (stream, AfskBank::new(rate))
+            // Defer AfskBank creation until the first packet so a status
+            // beacon can supply the real sample rate.
+            (stream, None)
         })
         .collect();
-    let mut sender = UdpSender::new(out_dest, ttl, true, iface.as_deref()).unwrap_or_else(|e| {
+    let sender = UdpSender::new(out_dest, ttl, true, iface.as_deref()).unwrap_or_else(|e| {
         eprintln!("packetd: {e}");
         exit(1)
     });
-    let mut rtp = RtpSender::new(0x5041_434b, AX25_PT);
+    // One output RTP stream per input SSRC, matching C packetd's sessions.
+    let mut senders: HashMap<u32, RtpSender> = HashMap::new();
     let mut packet = Vec::new();
-    let mut count = 0u64;
     loop {
         for (stream, bank) in &mut streams {
             match stream.recv_timeout(Duration::from_millis(200)) {
@@ -105,15 +117,36 @@ fn main() {
                     } else {
                         pkt.samples.clone()
                     };
-                    for frame in bank.push_samples(&mono) {
+                    let bank = bank.get_or_insert_with(|| {
+                        if verbose {
+                            eprintln!(
+                                "packetd: ssrc {:08x} {} Hz, {} channel(s)",
+                                pkt.ssrc, pkt.rate, pkt.channels
+                            );
+                        }
+                        AfskBank::new(pkt.rate.max(1000))
+                    });
+                    let mut frames = Vec::new();
+                    // Pad short gaps so HDLC bit timing survives a lost RTP
+                    // packet.  The C tool caps this at 1920 samples.
+                    if pkt.gap_samples > 0 {
+                        let silence = gap_silence(pkt.gap_samples, 1, MAX_GAP_PAD);
+                        frames.extend(bank.push_samples(&silence));
+                    }
+                    frames.extend(bank.push_samples(&mono));
+                    for frame in frames {
                         let Some(ax) = Ax25Frame::parse(&frame) else {
                             continue;
                         };
-                        rtp.packet(&frame, 1, false, &mut packet);
+                        let out = senders
+                            .entry(pkt.ssrc)
+                            .or_insert_with(|| RtpSender::new(pkt.ssrc, AX25_PT));
+                        // C advances the output timestamp by the frame length
+                        // in bytes, not by audio samples.
+                        out.packet(&frame, frame.len() as u32, false, &mut packet);
                         let _ = sender.send(&packet);
-                        count += 1;
                         if verbose {
-                            println!("{}", ax.tnc2());
+                            println!("{:08x} {}", pkt.ssrc, ax.tnc2());
                         }
                     }
                 }
@@ -121,9 +154,5 @@ fn main() {
                 Err(e) => eprintln!("packetd: {e}"),
             }
         }
-    }
-    #[allow(unreachable_code)]
-    {
-        eprintln!("packetd: {count} frames");
     }
 }

@@ -441,9 +441,12 @@ pub struct RtpReceiver {
     pub drops: u64,
     pub dupes: u64,
     pub init: bool,
-    expected: Option<u16>,
     last_seq: Option<u16>,
     last_timestamp: u32,
+    /// Next RTP timestamp expected if packets are contiguous.
+    expected_timestamp: u32,
+    /// Samples per packet observed for this stream (0 until known).
+    samples_per_packet: u32,
 }
 
 impl RtpReceiver {
@@ -451,10 +454,32 @@ impl RtpReceiver {
         Self::default()
     }
 
-    /// Process a header and payload length.  Returns the number of samples
-    /// skipped (for timestamp continuity) and sets `dropped`/`dupe`.
-    pub fn process(&mut self, h: &RtpHeader, payload_len: usize) -> RtpEvent {
-        let mut ev = RtpEvent::default();
+    /// Samples represented by one RTP packet, as last observed.
+    pub fn samples_per_packet(&self) -> u32 {
+        self.samples_per_packet
+    }
+
+    /// Process a header and payload length plus the number of audio samples
+    /// per channel carried by this packet.  Returns the timing/loss event;
+    /// a positive `samples_skipped` means the sender skipped that many
+    /// samples (a network loss or an intentional discontinuity).
+    pub fn process(
+        &mut self,
+        h: &RtpHeader,
+        payload_len: usize,
+        samples_per_packet: u32,
+    ) -> RtpEvent {
+        let mut ev = RtpEvent {
+            marker: h.marker,
+            ..RtpEvent::default()
+        };
+        // Prefer this packet's sample count; fall back to the last observed
+        // one so a packet with an unknown codec does not look like a jump.
+        let spp = if samples_per_packet > 0 {
+            samples_per_packet
+        } else {
+            self.samples_per_packet
+        };
         if !self.init || self.ssrc != h.ssrc {
             // New stream/SSRC: restart sequence and loss accounting.
             *self = Self {
@@ -465,6 +490,8 @@ impl RtpReceiver {
                 timestamp: h.timestamp,
                 last_seq: Some(h.seq),
                 last_timestamp: h.timestamp,
+                expected_timestamp: h.timestamp.wrapping_add(spp),
+                samples_per_packet: spp,
                 packets: 1,
                 bytes: payload_len as u64,
                 ..Self::default()
@@ -472,6 +499,9 @@ impl RtpReceiver {
             return ev;
         }
         self.bytes += payload_len as u64;
+        if samples_per_packet > 0 {
+            self.samples_per_packet = samples_per_packet;
+        }
         let prev = self.last_seq.unwrap_or(h.seq);
         let diff = h.seq.wrapping_sub(prev) as i16;
         if diff == 0 {
@@ -491,24 +521,34 @@ impl RtpReceiver {
             ev.dropped = lost as u32;
         }
         ev.sequence_gap = lost as u32;
-        let expected_ts = self
-            .last_timestamp
-            .wrapping_add(self.estimated_samples_per_packet());
-        if h.timestamp != expected_ts {
-            ev.timestamp_jump = true;
+        // Compare against the timestamp the previous packet implied.  A
+        // positive step is missing input (pad with silence); a negative step
+        // is an overlapping/redundant packet.  Skip this when the codec does
+        // not tell us how many samples a packet carries.
+        if spp > 0 {
+            let time_step = h.timestamp.wrapping_sub(self.expected_timestamp) as i32;
+            if time_step > 0 {
+                ev.silence = true;
+                ev.timestamp_jump = true;
+                ev.samples_skipped = time_step as u32;
+            } else if time_step < 0 {
+                ev.timestamp_jump = true;
+                ev.overlap = (-(time_step as i64)).min(u32::MAX as i64) as u32;
+            }
         }
+        if h.marker {
+            // A marker denotes a discontinuity that the sender has already
+            // accounted for; do not synthesize silence across it.
+            ev.samples_skipped = 0;
+            ev.silence = false;
+        }
+        self.expected_timestamp = h.timestamp.wrapping_add(spp);
         self.last_seq = Some(h.seq);
         self.last_timestamp = h.timestamp;
         self.seq = h.seq;
         self.timestamp = h.timestamp;
         self.packets += 1;
         ev
-    }
-
-    fn estimated_samples_per_packet(&self) -> u32 {
-        // Without decoder feedback we assume a 20 ms packet at 48 kHz when the
-        // timestamp increments are unavailable.
-        0
     }
 }
 
@@ -520,6 +560,10 @@ pub struct RtpEvent {
     pub marker: bool,
     pub timestamp_jump: bool,
     pub sequence_gap: u32,
+    /// Missing samples implied by a positive RTP timestamp jump.
+    pub samples_skipped: u32,
+    /// Redundant/overlapping samples implied by a negative timestamp jump.
+    pub overlap: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -891,5 +935,48 @@ mod tests {
         assert_eq!(pt, 122);
         let pt2 = m.find_or_alloc(12_000, 1, Encoding::S16Be).unwrap();
         assert_eq!(pt, pt2);
+    }
+
+    fn header(seq: u16, timestamp: u32) -> RtpHeader {
+        RtpHeader {
+            version: 2,
+            payload_type: 116,
+            seq,
+            timestamp,
+            ssrc: 0x1234_5678,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn contiguous_timestamps_have_no_gap() {
+        let mut r = RtpReceiver::new();
+        assert_eq!(r.process(&header(1000, 1000), 320, 160).samples_skipped, 0);
+        assert_eq!(r.process(&header(1001, 1160), 320, 160).samples_skipped, 0);
+        assert_eq!(r.process(&header(1002, 1320), 320, 160).samples_skipped, 0);
+        assert_eq!(r.drops, 0);
+    }
+
+    #[test]
+    fn missing_packet_reports_timestamp_gap() {
+        let mut r = RtpReceiver::new();
+        r.process(&header(1000, 1000), 320, 160);
+        // Skip sequence 1001 and its 160 samples.
+        let ev = r.process(&header(1002, 1320), 320, 160);
+        assert_eq!(ev.dropped, 1);
+        assert_eq!(ev.samples_skipped, 160);
+        assert!(ev.silence && ev.timestamp_jump);
+    }
+
+    #[test]
+    fn marker_suppresses_silence_padding() {
+        let mut r = RtpReceiver::new();
+        r.process(&header(1000, 1000), 320, 160);
+        let mut h = header(1002, 1320);
+        h.marker = true;
+        let ev = r.process(&h, 320, 160);
+        assert_eq!(ev.dropped, 1);
+        assert_eq!(ev.samples_skipped, 0);
+        assert!(ev.marker);
     }
 }

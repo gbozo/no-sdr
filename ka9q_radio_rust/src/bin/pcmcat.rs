@@ -10,7 +10,7 @@ use std::process::{exit, Command, Stdio};
 
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
-use ka9q_radio::netaudio::AudioStream;
+use ka9q_radio::netaudio::{gap_silence, AudioStream};
 use ka9q_radio::util::f32_to_i16_sat;
 
 fn usage() {
@@ -156,24 +156,17 @@ fn main() {
                         pkt.samples.len()
                     );
                 }
-                if let Some(c) = &mut child {
-                    if let Some(stdin) = &mut c.stdin {
-                        for &s in &pkt.samples {
-                            let _ = stdin.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
-                        }
-                        let _ = stdin.flush();
+                if pkt.gap_samples > 0 {
+                    let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
+                    if verbose > 1 {
+                        eprintln!("pcmcat: padding {} gap samples", silence.len());
                     }
-                } else {
-                    let mut out = std::io::stdout().lock();
-                    for &s in &pkt.samples {
-                        if out
-                            .write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())
-                            .is_err()
-                        {
-                            return;
-                        }
+                    if !emit(&silence, &mut child) {
+                        return;
                     }
-                    let _ = out.flush();
+                }
+                if !emit(&pkt.samples, &mut child) {
+                    return;
                 }
             }
             Ok(None) => {}
@@ -183,5 +176,31 @@ fn main() {
     if let Some(mut c) = child {
         drop(c.stdin.take());
         let _ = c.wait();
+    }
+}
+
+/// Write interleaved f32 samples as S16LE to the child or stdout.  Returns
+/// false when stdout is closed.
+fn emit(samples: &[f32], child: &mut Option<std::process::Child>) -> bool {
+    if let Some(c) = child {
+        if let Some(stdin) = &mut c.stdin {
+            for &s in samples {
+                let _ = stdin.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
+            }
+            let _ = stdin.flush();
+        }
+        true
+    } else {
+        let mut out = std::io::stdout().lock();
+        for &s in samples {
+            if out
+                .write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let _ = out.flush();
+        true
     }
 }

@@ -1,5 +1,10 @@
 //! `pcmrecord` — record an RTP PCM/Opus stream to WAV, raw stdout, or a
 //! child process.
+//!
+//! Opus streams are decoded to PCM and stored as 16-bit WAV (not Ogg Opus);
+//! this keeps the tool dependency-light and matches the raw-PCM consumers.
+//! RTP timestamp gaps are filled with silence, and the WAV header is written
+//! from the first packet's actual rate/channel count.
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -8,7 +13,7 @@ use std::process::{exit, Command, Stdio};
 
 use ka9q_radio::audio::WavWriter;
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::netaudio::AudioStream;
+use ka9q_radio::netaudio::{gap_silence, AudioStream};
 use ka9q_radio::util::f32_to_i16_sat;
 
 fn usage() {
@@ -150,36 +155,29 @@ fn main() {
         match stream.recv() {
             Ok(Some(pkt)) => {
                 packets += 1;
-                if let Some(path) = &wav_path {
-                    if wav.is_none() {
-                        match WavWriter::create(path, pkt.channels.max(1) as u16, pkt.rate.max(1)) {
-                            Ok(w) => {
-                                eprintln!("pcmrecord: writing {}", path.display());
-                                wav = Some(w);
-                            }
-                            Err(e) => {
-                                eprintln!("pcmrecord: {}: {e}", path.display());
-                                exit(1);
-                            }
-                        }
-                    }
-                    if let Some(w) = &mut wav {
-                        let _ = w.write_f32(&pkt.samples);
-                    }
-                } else if to_stdout {
-                    let mut out = io::stdout().lock();
-                    for &s in &pkt.samples {
-                        let _ = out.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
-                    }
-                    let _ = out.flush();
-                } else if let Some(c) = &mut child {
-                    if let Some(stdin) = &mut c.stdin {
-                        for &s in &pkt.samples {
-                            let _ = stdin.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
-                        }
-                        let _ = stdin.flush();
-                    }
+                // The WAV/stream timeline follows RTP timestamps; fill short
+                // network gaps with silence before writing this packet.
+                if pkt.gap_samples > 0 {
+                    let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
+                    write_samples(
+                        &silence,
+                        pkt.rate,
+                        pkt.channels,
+                        &wav_path,
+                        &mut wav,
+                        to_stdout,
+                        &mut child,
+                    );
                 }
+                write_samples(
+                    &pkt.samples,
+                    pkt.rate,
+                    pkt.channels,
+                    &wav_path,
+                    &mut wav,
+                    to_stdout,
+                    &mut child,
+                );
                 if let Some(max) = max_packets {
                     if packets >= max {
                         break;
@@ -201,4 +199,50 @@ fn main() {
         let _ = c.wait();
     }
     eprintln!("pcmrecord: {packets} packets");
+}
+
+/// Write interleaved f32 samples to the WAV file, stdout or child process.
+/// The WAV header is created on the first write from the packet's actual
+/// sample rate and channel count.
+fn write_samples(
+    samples: &[f32],
+    rate: u32,
+    channels: u8,
+    wav_path: &Option<PathBuf>,
+    wav: &mut Option<WavWriter>,
+    to_stdout: bool,
+    child: &mut Option<std::process::Child>,
+) {
+    if let Some(path) = wav_path {
+        if wav.is_none() {
+            // The caller only creates a WAV path when it has a first packet,
+            // so rate/channels are meaningful here.
+            match WavWriter::create(path, channels.max(1) as u16, rate.max(1)) {
+                Ok(w) => {
+                    eprintln!("pcmrecord: writing {}", path.display());
+                    *wav = Some(w);
+                }
+                Err(e) => {
+                    eprintln!("pcmrecord: {}: {e}", path.display());
+                    exit(1);
+                }
+            }
+        }
+        if let Some(w) = wav {
+            let _ = w.write_f32(samples);
+        }
+    } else if to_stdout {
+        let mut out = io::stdout().lock();
+        for &s in samples {
+            let _ = out.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
+        }
+        let _ = out.flush();
+    } else if let Some(c) = child {
+        if let Some(stdin) = &mut c.stdin {
+            for &s in samples {
+                let _ = stdin.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
+            }
+            let _ = stdin.flush();
+        }
+    }
 }

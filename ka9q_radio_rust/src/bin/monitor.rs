@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use ka9q_radio::audio::WavWriter;
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::netaudio::AudioStream;
+use ka9q_radio::netaudio::{gap_silence, AudioStream};
 use ka9q_radio::util::f32_to_i16_sat;
 
 enum Sink {
@@ -224,6 +224,14 @@ fn main() {
             Ok(Some(pkt)) => {
                 packets += 1;
                 bytes += pkt.payload_len as u64;
+                // Fill network loss / sender discontinuities with silence so
+                // the recorded timeline stays aligned with RTP timestamps.
+                if pkt.gap_samples > 0 {
+                    let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
+                    if sink.write(&silence, pkt.rate, pkt.channels).is_err() {
+                        break;
+                    }
+                }
                 if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
                     break;
                 }

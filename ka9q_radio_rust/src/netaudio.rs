@@ -28,6 +28,8 @@ pub struct AudioPacket {
     pub channels: u8,
     pub samples: Vec<f32>,
     pub payload_len: usize,
+    /// Missing input samples before this packet, from an RTP timestamp jump.
+    pub gap_samples: u32,
 }
 
 /// A receiver for one RTP audio stream.
@@ -182,9 +184,6 @@ impl AudioStream {
         }
         self.packets += 1;
         self.bytes += payload.len() as u64;
-        self.rtp.process(&h, payload.len());
-        // `rtp.drops` is cumulative, not a per-packet delta.
-        self.drops = self.rtp.drops;
         self.ssrc = h.ssrc;
         let info = self.map.get(h.payload_type);
         let mut rate = if info.samprate > 0 {
@@ -237,6 +236,14 @@ impl AudioStream {
             }
             _ => decode_pcm(payload, encoding, &mut samples),
         }
+        let spp = if channels > 0 {
+            (samples.len() / channels as usize) as u32
+        } else {
+            0
+        };
+        let ev = self.rtp.process(&h, payload.len(), spp);
+        // `rtp.drops` is cumulative, not a per-packet delta.
+        self.drops = self.rtp.drops;
         Ok(Some(AudioPacket {
             ssrc: h.ssrc,
             payload_type: h.payload_type,
@@ -247,6 +254,7 @@ impl AudioStream {
             channels,
             samples,
             payload_len: payload.len(),
+            gap_samples: ev.samples_skipped,
         }))
     }
 
@@ -296,6 +304,13 @@ pub fn strip_padding(payload: &[u8]) -> &[u8] {
         }
         _ => payload,
     }
+}
+
+/// Interleaved silence for an RTP timestamp gap, capped to `max_frames` so a
+/// malformed timestamp cannot make a recorder allocate unbounded memory.
+pub fn gap_silence(gap_frames: u32, channels: u8, max_frames: u32) -> Vec<f32> {
+    let frames = gap_frames.min(max_frames) as usize;
+    vec![0.0; frames * channels.max(1) as usize]
 }
 
 /// Apply one status packet to a payload mapping table.
@@ -390,5 +405,14 @@ mod tests {
         assert!(update_payload_map(&mut map, &mut fe, &mut ch, &e.buf));
         // No OUTPUT_SSRC: leave the static table alone.
         assert_eq!(map.get(118).samprate, 0);
+    }
+
+    #[test]
+    fn gap_silence_is_bounded_and_interleaved() {
+        assert_eq!(gap_silence(10, 1, 100).len(), 10);
+        assert_eq!(gap_silence(10, 2, 100).len(), 20);
+        // A bogus timestamp gap is capped by the consumer.
+        assert_eq!(gap_silence(u32::MAX, 2, 100).len(), 200);
+        assert!(gap_silence(10, 2, 100).iter().all(|s| *s == 0.0));
     }
 }

@@ -1,26 +1,123 @@
-//! `powers` — log front-end and channel power measurements from status
-//! beacons as CSV.
+//! `powers` — spectrum power measurements from a ka9q-radio SPECT_DEMOD
+//! channel, in the `rtl_power` CSV style used by `powers.c`.
+//!
+//! The default mode creates/selects a spectrum channel with command packets,
+//! polls it with a unique command tag, matches the reply by SSRC/tag, decodes
+//! `BIN_DATA` (linear power floats), averages the requested number of FFTs
+//! and prints one CSV line per update.
+//!
+//! `--status-csv` keeps the older status-beacon power logger as a fallback.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{Duration, Instant};
 
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::control::channel_snr;
+use ka9q_radio::control::{parse_ssrc, ControlClient};
 use ka9q_radio::modes::make_maddr;
 use ka9q_radio::multicast::UdpReceiver;
-use ka9q_radio::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
+use ka9q_radio::status::{
+    decode_status, ChannelStatus, DemodType, FrontendStatus, PacketType, StatusType,
+};
 use ka9q_radio::util::{gps_time_ns, power2dB};
-use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, PKTSIZE};
+use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, GPS_EPOCH_UNIX, PKTSIZE};
+
+struct SpectrumArgs {
+    target: String,
+    iface: Option<String>,
+    ssrc: u32,
+    average: u32,
+    bins: i32,
+    count: i64,
+    crossover: f32,
+    details: bool,
+    frequency: Option<f64>,
+    interval: f64,
+    source_ip: Option<std::net::IpAddr>,
+    timeout: f64,
+    verbose: u8,
+    rbw: f32,
+}
+
+struct LegacyArgs {
+    status: String,
+    csv: Option<String>,
+    duration: Option<f64>,
+    iface: Option<String>,
+}
+
+struct RawArgs {
+    legacy: bool,
+    s_value: Option<String>,
+    o_value: Option<String>,
+    status_group: Option<String>,
+    csv: Option<String>,
+    average: u32,
+    bins: i32,
+    count: i64,
+    crossover: f32,
+    details: bool,
+    frequency: Option<f64>,
+    interval: f64,
+    timeout: f64,
+    verbose: u8,
+    rbw: f32,
+    duration: Option<f64>,
+    iface: Option<String>,
+    config: Option<PathBuf>,
+    target: Option<String>,
+}
+
+fn usage() {
+    eprintln!(
+        "powers {}\n\
+         Spectrum mode (default), compatible with powers.c:\n\
+           powers [-v] [-V] [-f FREQ] [-w RBW] [-b BINS] [-a AVG] [-c COUNT]\n\
+                  [-i INTERVAL] [-T TIMEOUT] [-d] -s SSRC TARGET [-o SOURCE]\n\
+           -f, --frequency FREQ   tune frequency (Hz or 14.074m)\n\
+           -w, --bin-width HZ     requested resolution bandwidth\n\
+           -b, --bins N           requested bin count\n\
+           -a, --average N        FFTs to average (default 1)\n\
+           -c, --count N          updates (default 1; <=0 = forever)\n\
+           -C, --crossover HZ     wide/narrow crossover (default 200)\n\
+           -i, --interval SEC     seconds between updates (default 5)\n\
+           -T, --timeout SEC      reply timeout (default 1)\n\
+           -d, --details          bin index/frequency/dB lines\n\
+           -s, --ssrc SSRC        channel SSRC (default random)\n\
+           -o, --source NAME      only accept status from this source\n\
+           --iface IFACE          multicast interface\n\
+         Legacy status logger:\n\
+           powers --status-csv [--status-group NAME] [--csv FILE]\n\
+                  [--duration SEC] [--iface IF] [config.conf]\n",
+        ka9q_radio::VERSION
+    );
+}
 
 fn main() {
-    let mut status = None;
-    let mut iface = None;
-    let mut csv = None;
-    let mut duration = None;
-    let mut config = None;
+    let mut raw = RawArgs {
+        legacy: false,
+        s_value: None,
+        o_value: None,
+        status_group: None,
+        csv: None,
+        average: 1,
+        bins: 0,
+        count: 1,
+        crossover: 200.0,
+        details: false,
+        frequency: None,
+        interval: 5.0,
+        timeout: 1.0,
+        verbose: 0,
+        rbw: 0.0,
+        duration: None,
+        iface: None,
+        config: None,
+        target: None,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -31,28 +128,403 @@ fn main() {
         };
         match a.as_str() {
             "-h" | "--help" => {
-                println!("usage: powers [-s STATUS] [-o CSV] [--duration SEC] [config.conf]");
+                usage();
                 exit(0);
             }
-            "-s" | "--status" => status = Some(need()),
-            "--iface" => iface = Some(need()),
-            "-o" | "--csv" => csv = Some(need()),
-            "--duration" => duration = Some(need().parse::<f64>().unwrap_or(0.0)),
-            _ => config = Some(std::path::PathBuf::from(a)),
-        }
-    }
-    if let Some(path) = &config {
-        if let Ok(d) = Dictionary::load(path) {
-            if status.is_none() {
-                status = Some(d.get_string("global", "status", "radiod.local").to_string());
+            "-V" | "--version" => {
+                println!("powers {}", ka9q_radio::VERSION);
+                exit(0);
+            }
+            "--status-csv" | "--legacy" => raw.legacy = true,
+            "-a" | "--average" => raw.average = need().parse::<i64>().unwrap_or(1).abs() as u32,
+            "-b" | "--bins" => raw.bins = need().parse::<i64>().unwrap_or(0).abs() as i32,
+            "-c" | "--count" => raw.count = need().parse().unwrap_or(1),
+            "-C" | "--crossover" => raw.crossover = need().parse::<f32>().unwrap_or(200.0).abs(),
+            "-d" | "--details" => raw.details = true,
+            "-f" | "--frequency" => {
+                let v = need();
+                raw.frequency = ka9q_radio::config::parse_number(&v)
+                    .or_else(|| v.parse::<f64>().ok())
+                    .map(f64::abs);
+            }
+            "-i" | "--interval" => raw.interval = need().parse::<f64>().unwrap_or(5.0).abs(),
+            "-o" | "--source" => raw.o_value = Some(need()),
+            "--csv" => raw.csv = Some(need()),
+            "-s" | "--ssrc" => raw.s_value = Some(need()),
+            "--status-group" => raw.status_group = Some(need()),
+            "-T" | "--timeout" => raw.timeout = need().parse::<f64>().unwrap_or(1.0).abs(),
+            "-v" | "--verbose" => raw.verbose += 1,
+            "-w" | "--bin-width" => raw.rbw = need().parse::<f32>().unwrap_or(0.0).abs(),
+            "--duration" => raw.duration = Some(need().parse::<f64>().unwrap_or(0.0)),
+            "--iface" => raw.iface = Some(need()),
+            _ if a.starts_with('-') => {
+                eprintln!("powers: unknown option {a}");
+                usage();
+                exit(2);
+            }
+            _ => {
+                if a.ends_with(".conf") || a.ends_with(".ini") {
+                    raw.config = Some(PathBuf::from(a));
+                } else {
+                    raw.target = Some(a);
+                }
             }
         }
     }
-    let spec = status.unwrap_or_else(|| "radiod.local".into());
-    let group = match ka9q_radio::multicast::parse_dest(&spec, DEFAULT_MCAST_PORT) {
+
+    // Support the old `powers -s STATUS [-o file.csv]` spelling when the
+    // `-s` value clearly is not an SSRC, or when legacy-only options appear.
+    if !raw.legacy {
+        if raw.csv.is_some() || raw.status_group.is_some() || raw.duration.is_some() {
+            raw.legacy = true;
+        } else if let Some(s) = &raw.s_value {
+            if parse_ssrc(s).is_none() {
+                if raw
+                    .o_value
+                    .as_deref()
+                    .map_or(false, |o| o.ends_with(".csv"))
+                {
+                    raw.legacy = true;
+                } else if raw.target.is_none() {
+                    raw.target = Some(s.clone());
+                    raw.s_value = None;
+                }
+            }
+        }
+    }
+
+    if raw.legacy {
+        let status = raw
+            .status_group
+            .or(raw.s_value)
+            .or(raw.target)
+            .or_else(|| raw.config.as_deref().and_then(status_from_config))
+            .unwrap_or_else(|| "radiod.local".to_string());
+        let csv = raw.csv.or(raw.o_value);
+        let args = LegacyArgs {
+            status,
+            csv,
+            duration: raw.duration,
+            iface: raw.iface,
+        };
+        if let Err(e) = run_legacy(args) {
+            eprintln!("powers: {e}");
+            exit(1);
+        }
+        return;
+    }
+
+    let target = raw
+        .status_group
+        .or(raw.target)
+        .or_else(|| raw.config.as_deref().and_then(status_from_config))
+        .unwrap_or_else(|| {
+            eprintln!("powers: specify a status/control group");
+            usage();
+            exit(2);
+        });
+    let ssrc = match raw.s_value.as_deref() {
+        Some(v) => match parse_ssrc(v) {
+            Some(s) => s,
+            None => {
+                eprintln!("powers: invalid SSRC {v}");
+                exit(2);
+            }
+        },
+        None => {
+            let mut s = rand::random::<u32>();
+            if s == 0 || s == u32::MAX {
+                s = 12_345_678;
+            }
+            s
+        }
+    };
+    let source_ip = raw.o_value.as_deref().and_then(|s| {
+        ka9q_radio::multicast::parse_dest(s, 0)
+            .ok()
+            .map(|sa| sa.ip())
+            .or_else(|| s.parse().ok())
+    });
+    let args = SpectrumArgs {
+        target,
+        iface: raw.iface,
+        ssrc,
+        average: raw.average.max(1),
+        bins: raw.bins,
+        count: raw.count,
+        crossover: raw.crossover,
+        details: raw.details,
+        frequency: raw.frequency,
+        interval: raw.interval,
+        source_ip,
+        timeout: raw.timeout.max(0.05),
+        verbose: raw.verbose,
+        rbw: raw.rbw,
+    };
+    if let Err(e) = run_spectrum(args) {
+        eprintln!("powers: {e}");
+        exit(1);
+    }
+}
+
+fn status_from_config(path: &Path) -> Option<String> {
+    Dictionary::load(path)
+        .ok()
+        .map(|d| d.get_string("global", "status", "radiod.local").to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Spectrum mode
+// ---------------------------------------------------------------------------
+
+struct SpectrumReply {
+    gps_ns: i64,
+    freq: f64,
+    rbw: f32,
+    bins: Vec<f32>,
+}
+
+fn run_spectrum(args: SpectrumArgs) -> Result<(), String> {
+    let mut client =
+        ControlClient::connect(&args.target, args.iface.as_deref()).map_err(|e| format!("{e}"))?;
+    client.verbose = args.verbose;
+    if let Some(ip) = args.source_ip {
+        if args.verbose > 0 {
+            eprintln!("powers: source filter {ip}");
+        }
+    }
+
+    // C limits wideband averaging to the ~80 ms A/D ring and divides the
+    // requested average into that many pieces.
+    let wideband = args.rbw > args.crossover;
+    let averaging_time = if args.rbw > 0.0 {
+        args.average as f32 / args.rbw
+    } else {
+        f32::INFINITY
+    };
+    let mut pieces = 1u32;
+    if wideband && averaging_time > 0.08 {
+        let piece_average = (0.08 * args.rbw).floor() as u32;
+        if piece_average > 0 {
+            pieces = (args.average / piece_average).max(1);
+        }
+    }
+
+    let mut remaining = args.count;
+    loop {
+        let reply = acquire_spectrum(&mut client, &args)?;
+        let mut bins = reply.bins;
+        let scale = 1.0 / pieces as f32;
+        if pieces > 1 {
+            for p in &mut bins {
+                *p *= scale;
+            }
+        }
+        print_spectrum(reply.gps_ns, reply.freq, reply.rbw, &bins, args.details);
+        if remaining > 0 {
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if args.interval > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(args.interval));
+        }
+    }
+    Ok(())
+}
+
+fn acquire_spectrum(
+    client: &mut ControlClient,
+    args: &SpectrumArgs,
+) -> Result<SpectrumReply, String> {
+    let target_avg = args.average.max(1);
+    let mut powers: Vec<f32> = Vec::new();
+    let mut tot_avg = 0u32;
+    loop {
+        let mut tag = rand::random::<u32>();
+        if tag == 0 {
+            tag = 1;
+        }
+        client
+            .send_raw(args.ssrc, tag as u64, |e| {
+                e.int(StatusType::DEMOD_TYPE, DemodType::Spectrum as i64);
+                // C uses twice the polling interval in 50 Hz blocks.
+                e.int(StatusType::LIFETIME, (args.interval * 2.0 * 50.0) as i64);
+                if let Some(f) = args.frequency {
+                    e.double(StatusType::RADIO_FREQUENCY, f);
+                }
+                if args.bins > 0 {
+                    e.int(StatusType::BIN_COUNT, args.bins as i64);
+                }
+                if args.rbw > 0.0 {
+                    e.float(StatusType::RESOLUTION_BW, args.rbw);
+                }
+                e.float(StatusType::CROSSOVER, args.crossover);
+                e.int(StatusType::SPECTRUM_AVG, target_avg as i64);
+                e.float(StatusType::SPECTRUM_OVERLAP, 0.0);
+            })
+            .map_err(|e| format!("{e}"))?;
+
+        let deadline = Instant::now() + Duration::from_secs_f64(args.timeout);
+        let mut got: Option<ChannelStatus> = None;
+        while Instant::now() < deadline {
+            if let Some(ev) = client.recv() {
+                if let Some(ip) = args.source_ip {
+                    if ev.source.ip() != ip {
+                        continue;
+                    }
+                }
+                let Some(ch) = ev.channel else { continue };
+                if ch.ssrc != args.ssrc {
+                    continue;
+                }
+                // Match the command tag when the daemon echoes it; accept a
+                // periodic status packet with tag 0 as a fallback.
+                if ch.tag != tag as u64 && ch.tag != 0 {
+                    continue;
+                }
+                if ch.demod_type != DemodType::Spectrum || ch.spectrum.bins.is_empty() {
+                    continue;
+                }
+                got = Some(ch);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Some(ch) = got else {
+            if args.verbose > 0 {
+                eprintln!(
+                    "powers: no spectrum reply for ssrc {:08x}, retrying",
+                    args.ssrc
+                );
+            }
+            continue;
+        };
+        let n = ch.spectrum.bins.len();
+        if powers.len() < n {
+            powers.resize(n, 0.0);
+        }
+        for (i, &p) in ch.spectrum.bins.iter().enumerate() {
+            if p.is_finite() {
+                powers[i] += p;
+            }
+        }
+        let avg = ch.spectrum.fft_avg.max(1) as u32;
+        tot_avg = tot_avg.saturating_add(avg);
+        if tot_avg >= target_avg {
+            let rbw = if ch.spectrum.rbw > 0.0 {
+                ch.spectrum.rbw
+            } else {
+                args.rbw
+            };
+            return Ok(SpectrumReply {
+                gps_ns: if ch.clocktime != 0 {
+                    ch.clocktime
+                } else {
+                    gps_time_ns() as i64
+                },
+                freq: ch.tune_freq,
+                rbw,
+                bins: powers,
+            });
+        }
+        // Wait for fresh A/D data before asking for the next piece.
+        if ch.spectrum.rbw > 0.0 {
+            let wait = avg as f64 / ch.spectrum.rbw as f64;
+            if wait > 0.0 && wait < 10.0 {
+                std::thread::sleep(Duration::from_secs_f64(wait));
+            }
+        }
+    }
+}
+
+fn print_spectrum(gps_ns: i64, freq: f64, rbw: f32, bins: &[f32], details: bool) {
+    let n = bins.len();
+    if n == 0 {
+        return;
+    }
+    // FFT order is DC, positive frequencies, negative frequencies.  Emit
+    // negative-frequency bins first as C powers does.
+    let first_neg = (n + 1) / 2;
+    let base = freq - rbw as f64 * (n / 2) as f64;
+    let lowest = bins
+        .iter()
+        .copied()
+        .filter(|p| *p > 0.0 && p.is_finite())
+        .fold(f32::INFINITY, f32::min);
+    let min_db = if lowest.is_finite() {
+        power2dB(lowest)
+    } else {
+        0.0
+    };
+    let db = |p: f32| {
+        if p == 0.0 || !p.is_finite() {
+            min_db
+        } else {
+            power2dB(p)
+        }
+    };
+    if details {
+        println!("{},", format_gps_iso8601(gps_ns));
+        let mut f = base;
+        for i in first_neg..n {
+            println!("{} {:.6} {:.2}", i, f, db(bins[i]));
+            f += rbw as f64;
+        }
+        for i in 0..first_neg {
+            println!("{} {:.6} {:.2}", i, f, db(bins[i]));
+            f += rbw as f64;
+        }
+        return;
+    }
+    print!("{},", format_gps_iso8601(gps_ns));
+    print!(
+        " {:.0}, {:.0}, {:.0}, {}",
+        base,
+        base + rbw as f64 * (n as f64 - 1.0),
+        rbw,
+        n
+    );
+    for i in first_neg..n {
+        print!(", {:.2}", db(bins[i]));
+    }
+    for i in 0..first_neg {
+        print!(", {:.2}", db(bins[i]));
+    }
+    println!();
+}
+
+/// Format GPS nanoseconds as `YYYY-MM-DD, HH:MM:SS` in UTC.
+fn format_gps_iso8601(gps_ns: i64) -> String {
+    let unix_secs =
+        gps_ns.saturating_sub(GPS_EPOCH_UNIX.saturating_mul(1_000_000_000)) / 1_000_000_000;
+    let t = unix_secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::gmtime_r(&t as *const libc::time_t, &mut tm) };
+    if ok.is_null() {
+        return format!("{unix_secs}");
+    }
+    format!(
+        "{:04}-{:02}-{:02}, {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Legacy status-beacon CSV logger
+// ---------------------------------------------------------------------------
+
+fn run_legacy(args: LegacyArgs) -> Result<(), String> {
+    let group = match ka9q_radio::multicast::parse_dest(&args.status, DEFAULT_MCAST_PORT) {
         Ok(g) => g,
         Err(_) => SocketAddr::new(
-            std::net::Ipv4Addr::from(make_maddr(&spec)).into(),
+            std::net::Ipv4Addr::from(make_maddr(&args.status)).into(),
             DEFAULT_MCAST_PORT,
         ),
     };
@@ -69,13 +541,8 @@ fn main() {
         .ip()
         .is_multicast()
         .then(|| SocketAddr::new(group.ip(), group.port()));
-    let recv_ctl =
-        UdpReceiver::bind(local(group.port()), join, iface.as_deref()).unwrap_or_else(|e| {
-            eprintln!("powers: {e}");
-            exit(1)
-        });
-    // When the caller names the status port explicitly, recv_ctl already
-    // covers it; a second socket on the same port would split the datagrams.
+    let recv_ctl = UdpReceiver::bind(local(group.port()), join, args.iface.as_deref())
+        .map_err(|e| format!("{e}"))?;
     let recv_chan = if group.port() == DEFAULT_STAT_PORT {
         None
     } else {
@@ -84,12 +551,8 @@ fn main() {
             .is_multicast()
             .then(|| SocketAddr::new(group.ip(), DEFAULT_STAT_PORT));
         Some(
-            UdpReceiver::bind(local(DEFAULT_STAT_PORT), join2, iface.as_deref()).unwrap_or_else(
-                |e| {
-                    eprintln!("powers: {e}");
-                    exit(1)
-                },
-            ),
+            UdpReceiver::bind(local(DEFAULT_STAT_PORT), join2, args.iface.as_deref())
+                .map_err(|e| format!("{e}"))?,
         )
     };
     let mut sockets = vec![recv_ctl];
@@ -97,13 +560,10 @@ fn main() {
     for r in &sockets {
         let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
     }
-    let mut out: Box<dyn Write> = match &csv {
+    let mut out: Box<dyn Write> = match &args.csv {
         Some(path) => match File::create(path) {
             Ok(f) => Box::new(BufWriter::new(f)),
-            Err(e) => {
-                eprintln!("powers: {path}: {e}");
-                exit(1);
-            }
+            Err(e) => return Err(format!("{path}: {e}")),
         },
         None => Box::new(std::io::stdout()),
     };
@@ -114,7 +574,7 @@ fn main() {
     let start = Instant::now();
     let mut frontend = FrontendStatus::default();
     loop {
-        if let Some(d) = duration {
+        if let Some(d) = args.duration {
             if d > 0.0 && start.elapsed().as_secs_f64() >= d {
                 break;
             }
@@ -128,7 +588,7 @@ fn main() {
                 let mut ch = ChannelStatus::default();
                 let _ = decode_status(&buf[..n], &mut frontend, &mut ch);
                 if ch.ssrc != 0 {
-                    let snr = channel_snr(&ch);
+                    let snr = ka9q_radio::control::channel_snr(&ch);
                     let _ = writeln!(
                         out,
                         "{},{:08x},{:.6},{:.2},{:.2},{:.2},{:.2},{:.2}",
@@ -150,4 +610,5 @@ fn main() {
             }
         }
     }
+    Ok(())
 }

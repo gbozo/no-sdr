@@ -549,12 +549,15 @@ impl OpusDecoder {
     pub fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>, fec: bool) -> Result<usize> {
         let max = 5760 * self.channels as usize;
         out.resize(max, 0.0);
-        let n = self
+        let frames = self
             .inner
             .decode_float(packet, out, fec)
             .map_err(|e| Error::other(format!("opus decode: {e}")))?;
-        out.truncate(n);
-        Ok(n)
+        // libopus reports samples per channel; the output buffer is
+        // interleaved, so keep `frames * channels` floats.
+        let interleaved = frames * self.channels as usize;
+        out.truncate(interleaved.min(max));
+        Ok(interleaved)
     }
 }
 
@@ -666,5 +669,21 @@ mod tests {
             let y = f16_to_f32(h.to_bits());
             assert!((x - y).abs() < 1e-2, "{x} -> {y}");
         }
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_stereo_decode_keeps_interleaved_length() {
+        let frames = 960; // 20 ms at 48 kHz
+        let input: Vec<f32> = (0..frames * 2)
+            .map(|i| if i % 2 == 0 { 0.1 } else { -0.1 })
+            .collect();
+        let mut enc = OpusEncoder::default_for(48_000, 2).unwrap();
+        let mut packet = Vec::new();
+        enc.encode(&input, &mut packet).unwrap();
+        let mut dec = OpusDecoder::new(48_000, 2).unwrap();
+        let mut out = Vec::new();
+        dec.decode(&packet, &mut out, false).unwrap();
+        assert_eq!(out.len(), frames * 2, "stereo output must be interleaved");
     }
 }
