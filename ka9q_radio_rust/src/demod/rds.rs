@@ -80,17 +80,33 @@ pub struct RdsData {
     pub pi: u16,
     pub pty: u8,
     pub tp: bool,
+    /// Traffic announcement flag from group 0.
+    pub ta: bool,
+    /// Music/speech flag from group 0 (true = music).
+    pub ms: bool,
     pub ps: String,
     pub rt: String,
     /// Alternative-frequency channel codes (1..=204).  Use
     /// [`RdsData::af_frequencies_mhz`] for the corresponding frequencies.
     pub af: Vec<u8>,
+    /// True once an AF Method B list header (AF count or LF/MF marker) is seen.
+    pub af_method_b: bool,
+    /// Number of AFs advertised by an AF Method B header (1..=25).
+    pub af_count: Option<u8>,
+    /// True when the AF Method B list says LF/MF frequencies follow.
+    pub af_lf_mf: bool,
     /// Decoder identification bits, d3..d0 mapped to bits 3..0.
     pub di: u8,
-    /// Extended country code from group 1A.
+    /// Extended country code from group 1A slow labelling variant 0.
     pub ecc: Option<u8>,
+    /// Language code from group 1A slow labelling variant 3.
+    pub language: Option<u8>,
+    /// Programme item number (start day/hour/minute) from group 1.
+    pub pin: Option<RdsProgrammeItem>,
     /// Programme type name from group 10A.
     pub ptyn: String,
+    /// Enhanced Other Networks entries from group 14A.
+    pub eon: Vec<EonEntry>,
     pub synced: bool,
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
@@ -104,11 +120,39 @@ impl RdsData {
 
     /// Decode the stored AF channel codes to MHz.
     pub fn af_frequencies_mhz(&self) -> Vec<f32> {
-        self.af
-            .iter()
-            .map(|&code| 87.6 + code as f32 * 0.1)
-            .collect()
+        decode_af_frequencies(&self.af)
     }
+}
+
+fn decode_af_frequencies(codes: &[u8]) -> Vec<f32> {
+    codes
+        .iter()
+        .map(|&code| ((87.6 + code as f32 * 0.1) * 10.0).round() / 10.0)
+        .collect()
+}
+
+/// One Enhanced Other Networks entry (group 14A).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EonEntry {
+    pub pi: u16,
+    pub tp: bool,
+    pub ps: String,
+    /// Mapped AF channel codes (1..=204); see [`EonEntry::af_frequencies_mhz`].
+    pub af: Vec<u8>,
+}
+
+impl EonEntry {
+    pub fn af_frequencies_mhz(&self) -> Vec<f32> {
+        decode_af_frequencies(&self.af)
+    }
+}
+
+/// Programme item number from group 1A/1B.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RdsProgrammeItem {
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -329,6 +373,14 @@ impl BlockSync {
     }
 }
 
+#[derive(Clone, Default)]
+struct EonState {
+    tp: bool,
+    ps_buf: [u8; 8],
+    ps: String,
+    af: Vec<u8>,
+}
+
 struct Pipeline {
     acc: f64,
     phase: f64,
@@ -347,6 +399,7 @@ struct Pipeline {
     rt_ab: Option<bool>,
     ptyn_buf: [u8; 8],
     ptyn_ab: Option<bool>,
+    eon: HashMap<u16, EonState>,
     missing_pi: u8,
 }
 
@@ -373,6 +426,7 @@ impl Pipeline {
             rt_ab: None,
             ptyn_buf: [b' '; 8],
             ptyn_ab: None,
+            eon: HashMap::new(),
             missing_pi: 0,
         }
     }
@@ -414,12 +468,21 @@ impl Pipeline {
         self.rt_ab = None;
         self.ptyn_buf = [b' '; 8];
         self.ptyn_ab = None;
+        self.eon.clear();
         self.data.ps.clear();
         self.data.rt.clear();
+        self.data.ta = false;
+        self.data.ms = false;
         self.data.af.clear();
+        self.data.af_method_b = false;
+        self.data.af_count = None;
+        self.data.af_lf_mf = false;
         self.data.di = 0;
         self.data.ecc = None;
+        self.data.language = None;
+        self.data.pin = None;
         self.data.ptyn.clear();
+        self.data.eon.clear();
         self.data.clock = None;
         self.missing_pi = 0;
     }
@@ -462,14 +525,11 @@ impl Pipeline {
 
         match (group_type, version) {
             (0, _) => self.parse_group0(b, c, d),
-            (1, 0) => {
-                if let Some(c) = c {
-                    self.data.ecc = Some((c & 0xff) as u8);
-                }
-            }
+            (1, _) => self.parse_group1(version, c, d),
             (2, _) => self.parse_group2(b, version, c, d),
             (4, 0) => self.parse_group4a(b, c, d),
             (10, 0) => self.parse_group10a(b, c, d),
+            (14, 0) => self.parse_group14a(b, c, d),
             _ => {}
         }
     }
@@ -490,15 +550,15 @@ impl Pipeline {
 
         // Group 0 block B: TA (bit 4), M/S (bit 3), DI bit (bit 2) and the
         // two-bit segment address (bits 1..0).  Segment 0 carries d3.
+        self.data.ta = ((b >> 4) & 1) != 0;
+        self.data.ms = ((b >> 3) & 1) != 0;
         let di_mask = 1u8 << (3 - segment);
         self.data.di = (self.data.di & !di_mask) | (di << (3 - segment));
 
         if version == 0 {
             if let Some(c) = c {
                 for code in [(c >> 8) as u8, c as u8] {
-                    if (1..=204).contains(&code) && !self.data.af.contains(&code) {
-                        self.data.af.push(code);
-                    }
+                    self.add_af_code(code);
                 }
             }
         }
@@ -512,6 +572,107 @@ impl Pipeline {
                 self.data.ps = decode_text(&self.ps_buf, false);
             }
         }
+    }
+
+    fn add_af_code(&mut self, code: u8) {
+        match code {
+            1..=204 => {
+                if !self.data.af.contains(&code) {
+                    self.data.af.push(code);
+                }
+            }
+            205 => {} // filler
+            224 => {
+                // No AF exists.
+                self.data.af.clear();
+                self.data.af_method_b = false;
+                self.data.af_count = Some(0);
+                self.data.af_lf_mf = false;
+            }
+            225..=249 => {
+                // AF Method B header: number of AFs in the list.
+                self.data.af_method_b = true;
+                self.data.af_count = Some(code - 224);
+            }
+            250 => {
+                // AF Method B: LF/MF frequencies follow.
+                self.data.af_method_b = true;
+                self.data.af_lf_mf = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_group1(&mut self, version: u8, c: Option<u16>, d: Option<u16>) {
+        if version == 0 {
+            if let Some(c) = c {
+                // Block C: LA (bit 15), slow-labelling variant (bits 14..12),
+                // variant data (bits 11..0).
+                let variant = (c >> 12) & 0x7;
+                match variant {
+                    0 => self.data.ecc = Some((c & 0xff) as u8),
+                    3 => self.data.language = Some((c & 0xff) as u8),
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(d) = d {
+            if d == 0 {
+                self.data.pin = None;
+            } else {
+                let day = ((d >> 11) & 0x1f) as u8;
+                let hour = ((d >> 6) & 0x1f) as u8;
+                let minute = (d & 0x3f) as u8;
+                if (1..=31).contains(&day) && hour <= 24 && minute <= 59 {
+                    self.data.pin = Some(RdsProgrammeItem { day, hour, minute });
+                }
+            }
+        }
+    }
+
+    fn parse_group14a(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
+        let on_pi = match d {
+            Some(d) => d,
+            None => return,
+        };
+        let variant = (b & 0xf) as usize;
+        let tp = ((b >> 4) & 1) != 0;
+
+        let entry = self.eon.entry(on_pi).or_default();
+        entry.tp = tp;
+        if let Some(c) = c {
+            match variant {
+                0..=3 => {
+                    let pos = variant * 2;
+                    entry.ps_buf[pos] = (c >> 8) as u8;
+                    entry.ps_buf[pos + 1] = c as u8;
+                    entry.ps = decode_text(&entry.ps_buf, false);
+                }
+                4 => {
+                    // Mapped AF list for the other network.
+                    for code in [(c >> 8) as u8, c as u8] {
+                        if (1..=204).contains(&code) && !entry.af.contains(&code) {
+                            entry.af.push(code);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut list: Vec<EonEntry> = self
+            .eon
+            .iter()
+            .map(|(&pi, e)| EonEntry {
+                pi,
+                tp: e.tp,
+                ps: e.ps.clone(),
+                af: e.af.clone(),
+            })
+            .collect();
+        list.sort_by_key(|e| e.pi);
+        self.data.eon = list;
     }
 
     fn parse_group2(&mut self, b: u16, version: u8, c: Option<u16>, d: Option<u16>) {
@@ -611,12 +772,38 @@ impl Pipeline {
 /// Map the printable 8-bit RDS character subset.  CR is preserved so the
 /// RadioText builder can use it as a terminator; other control bytes become
 /// spaces.
-fn text_char(b: u8) -> u8 {
+/// RDS character set, EN 50067:1998 Annex E (G0), codes 0x80-0xFF.
+const RDS_HIGH: [char; 128] = [
+    'á', 'à', 'é', 'è', 'í', 'ì', 'ó', 'ò', 'ú', 'ù', 'Ñ', 'Ç', 'Ş', 'β', '¡', 'Ĳ', 'â', 'ä', 'ê',
+    'ë', 'î', 'ï', 'ô', 'ö', 'û', 'ü', 'ñ', 'ç', 'ş', 'ǧ', 'ı', 'ĳ', 'ª', 'α', '©', '‰', 'Ǧ', 'ě',
+    'ň', 'ő', 'π', '€', '£', '$', '←', '↑', '→', '↓', 'º', '¹', '²', '³', '±', 'İ', 'ń', 'ű', 'µ',
+    '¿', '÷', '°', '¼', '½', '¾', '§', 'Á', 'À', 'É', 'È', 'Í', 'Ì', 'Ó', 'Ò', 'Ú', 'Ù', 'Ř', 'Č',
+    'Š', 'Ž', 'Ð', 'Ŀ', 'Â', 'Ä', 'Ê', 'Ë', 'Î', 'Ï', 'Ô', 'Ö', 'Û', 'Ü', 'ř', 'č', 'š', 'ž', 'đ',
+    'ŀ', 'Ã', 'Å', 'Æ', 'Œ', 'ŷ', 'Ý', 'Õ', 'Ø', 'Þ', 'Ŋ', 'Ŕ', 'Ć', 'Ś', 'Ź', 'Ŧ', 'ð', 'ã', 'å',
+    'æ', 'œ', 'ŵ', 'ý', 'õ', 'ø', 'þ', 'ŋ', 'ŕ', 'ć', 'ś', 'ź', 'ŧ', ' ',
+];
+
+/// Translate one RDS character-set byte to Unicode.
+fn rds_char(b: u8) -> char {
     match b {
-        0x20..=0x7e => b,
-        0x0d => b'\r',
-        _ => b' ',
+        0x0a => '\n',
+        0x0d => '\r',
+        0x1f => '\u{00AD}', // soft hyphen
+        0x24 => '¤',
+        0x5e => '―',
+        0x60 => '‖',
+        0x7e => '¯',
+        0x20..=0x7d => b as char,
+        0x7f => ' ',
+        0x80..=0xff => RDS_HIGH[(b - 0x80) as usize],
+        _ => ' ',
     }
+}
+
+/// Text buffers keep the raw RDS code bytes; translation happens when the
+/// string is built so multi-byte accents are not lost.
+fn text_char(b: u8) -> u8 {
+    b
 }
 
 /// Build a display string, optionally stopping at the RadioText CR
@@ -627,7 +814,11 @@ fn decode_text(bytes: &[u8], stop_at_cr: bool) -> String {
         if stop_at_cr && (b == b'\r' || b == 0) {
             break;
         }
-        out.push(if b == 0 || b == b'\r' { ' ' } else { b as char });
+        out.push(if b == 0 || b == b'\r' {
+            ' '
+        } else {
+            rds_char(b)
+        });
     }
     out.trim_end_matches(|c: char| c == ' ' || c == '\u{0}' || c == '\r')
         .to_string()
@@ -959,6 +1150,8 @@ mod tests {
             (0, Offset::D),
         ];
         feed_group(&mut pipeline, &group);
+        assert_eq!(pipeline.data.af_count, Some(0));
+        assert!(!pipeline.data.af_method_b);
         let group = vec![
             (0x1234, Offset::A),
             (block_b(0, 0, false, 0, 0), Offset::B),
@@ -966,6 +1159,9 @@ mod tests {
             (0, Offset::D),
         ];
         feed_group(&mut pipeline, &group);
+        assert!(pipeline.data.af_method_b);
+        assert_eq!(pipeline.data.af_count, Some(1));
+        assert!(pipeline.data.af_lf_mf);
         let group = vec![
             (0x1234, Offset::A),
             (block_b(0, 0, false, 0, 0), Offset::B),
@@ -974,6 +1170,32 @@ mod tests {
         ];
         feed_group(&mut pipeline, &group);
         assert_eq!(pipeline.data.af, vec![1, 2]);
+        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![87.7, 87.8]);
+    }
+
+    #[test]
+    fn ta_and_ms_flags_decode() {
+        let mut pipeline = Pipeline::new(0.0);
+        let group = vec![
+            (0x1234, Offset::A),
+            // TA = 1, M/S = 1 (music), DI = 0, segment 0.
+            (block_b(0, 0, true, 10, (1 << 4) | (1 << 3)), Offset::B),
+            (0, Offset::C),
+            (((b'A' as u16) << 8) | b'B' as u16, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert!(pipeline.data.ta);
+        assert!(pipeline.data.ms);
+
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(0, 0, true, 10, 0), Offset::B),
+            (0, Offset::C),
+            (0, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert!(!pipeline.data.ta);
+        assert!(!pipeline.data.ms);
     }
 
     fn group2a(pi: u16, ab: bool, segment: u8, text: &[u8; 4]) -> Vec<(u16, Offset)> {
@@ -1128,6 +1350,92 @@ mod tests {
         ];
         feed_group(&mut pipeline, &group);
         assert_eq!(pipeline.data.ptyn, "SPORTS");
+    }
+
+    #[test]
+    fn group1_pin_and_language_decode() {
+        let mut pipeline = Pipeline::new(0.0);
+        // Slow-labelling variant 3: block C low byte is the language code.
+        let language = 0x05u16;
+        let c = (3u16 << 12) | language;
+        // PIN: day 12, hour 13, minute 45.
+        let pin = (12u16 << 11) | (13u16 << 6) | 45;
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(1, 0, false, 0, 0), Offset::B),
+            (c, Offset::C),
+            (pin, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert_eq!(pipeline.data.language, Some(language as u8));
+        assert_eq!(
+            pipeline.data.pin,
+            Some(RdsProgrammeItem {
+                day: 12,
+                hour: 13,
+                minute: 45,
+            })
+        );
+
+        // PIN 0 means "no programme item number".
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(1, 0, false, 0, 0), Offset::B),
+            (c, Offset::C),
+            (0, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert!(pipeline.data.pin.is_none());
+    }
+
+    #[test]
+    fn accented_charset_translates() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group0(0x1234, 0, b"\x80\x81", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 1, b"\x24\x7e", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 2, b"  ", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 3, b"  ", None, false));
+        assert_eq!(pipeline.data.ps, "áà¤¯");
+        assert_eq!(rds_char(0x9d), 'ǧ');
+        assert_eq!(rds_char(0x7e), '¯');
+        assert_eq!(rds_char(0x0d), '\r');
+    }
+
+    #[test]
+    fn eon_14a_decodes_ps_and_mapped_af() {
+        let mut pipeline = Pipeline::new(0.0);
+        for (variant, ps) in [b"OT", b"HE", b"R ", b"  "].iter().enumerate() {
+            let group = vec![
+                (0x1234, Offset::A),
+                // Bit 4 is the other network's TP flag.
+                (
+                    block_b(14, 0, false, 0, (1 << 4) | variant as u16),
+                    Offset::B,
+                ),
+                (((ps[0] as u16) << 8) | ps[1] as u16, Offset::C),
+                (0x4321, Offset::D),
+            ];
+            feed_group(&mut pipeline, &group);
+        }
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(14, 0, false, 0, (1 << 4) | 4), Offset::B),
+            ((95u16 << 8) | 100, Offset::C),
+            (0x4321, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+
+        assert_eq!(pipeline.data.eon.len(), 1);
+        let eon = &pipeline.data.eon[0];
+        assert_eq!(eon.pi, 0x4321);
+        assert!(eon.tp);
+        assert_eq!(eon.ps, "OTHER");
+        assert_eq!(eon.af, vec![95, 100]);
+        assert_eq!(eon.af_frequencies_mhz(), vec![97.1, 97.6]);
+
+        // A new station clears accumulated EON state.
+        feed_group(&mut pipeline, &group0(0x9999, 0, b"AB", None, false));
+        assert!(pipeline.data.eon.is_empty());
     }
 
     #[test]
