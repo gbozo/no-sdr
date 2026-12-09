@@ -42,6 +42,9 @@ pub enum ChannelCommand {
         enable: Option<bool>,
     },
     SetGainDb(f32),
+    /// Front-end RF gain / attenuation (radio_status.c RF_GAIN/RF_ATTEN).
+    SetRfGain(f32),
+    SetRfAttenuation(f32),
     SetHeadroomDb(f32),
     SetThresholdDb(f32),
     SetHangtime(f32),
@@ -190,6 +193,14 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             StatusType::GAIN => {
                 poll_only = false;
                 cmds.push(ChannelCommand::SetGainDb(t.as_f32()));
+            }
+            StatusType::RF_GAIN => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetRfGain(t.as_f32()));
+            }
+            StatusType::RF_ATTEN => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetRfAttenuation(t.as_f32().abs()));
             }
             StatusType::HEADROOM => {
                 poll_only = false;
@@ -405,6 +416,7 @@ pub struct ChannelRuntime {
     pub resampler: Option<LinearResampler>,
     pub opus_rate: u32,
     pub opus_channels: u8,
+    pub output_channels: u8,
     pub data_packet: Vec<u8>,
     pub samples: u64,
     pub packets: u64,
@@ -573,6 +585,7 @@ impl ChannelRuntime {
             resampler,
             opus_rate,
             opus_channels,
+            output_channels: cfg.channels.max(1).min(2),
             data_packet: Vec::new(),
             samples: 0,
             packets: 0,
@@ -691,6 +704,16 @@ impl ChannelRuntime {
             }
         }
         let stats = self.demod.stats();
+        if stats.output_channels != 0 && stats.output_channels != self.output_channels {
+            self.output_channels = stats.output_channels;
+            if let Some(pt) = crate::rtp::PayloadMap::new().find_or_alloc(
+                self.audio_rate,
+                self.output_channels,
+                self.cfg.encoding,
+            ) {
+                self.payload_type = pt;
+            }
+        }
         self.output_power = stats.output_power;
         self.spectrum = SpectrumStatus::default();
         if let Demod::Spectrum(s) = &self.demod {
@@ -763,10 +786,7 @@ impl ChannelRuntime {
     }
 
     pub fn demod_channels(&self) -> u8 {
-        match self.demod {
-            Demod::Wfm(_) => 2,
-            _ => self.cfg.channels.max(1),
-        }
+        self.output_channels.max(1)
     }
 
     pub fn stats(&self) -> DemodStats {
@@ -955,6 +975,8 @@ impl ChannelRuntime {
                 self.cfg.agc = false;
                 return true;
             }
+            // Handled by the channel worker (routed to the front-end reader).
+            ChannelCommand::SetRfGain(_) | ChannelCommand::SetRfAttenuation(_) => {}
             ChannelCommand::SetHeadroomDb(x) => {
                 self.cfg.headroom = crate::util::dB2voltage(-x.abs());
                 return true;
@@ -1097,6 +1119,7 @@ impl ChannelRuntime {
         self.decoder = fresh.decoder;
         self.last_decodes = fresh.last_decodes;
         self.audio_rate = fresh.audio_rate;
+        self.output_channels = fresh.output_channels;
         self.out = fresh.out;
         self.status_out = fresh.status_out;
         self.opus = fresh.opus;

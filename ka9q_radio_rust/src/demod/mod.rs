@@ -27,6 +27,9 @@ pub struct DemodStats {
     pub output_power: f32,
     /// Actual output gain (amplitude ratio) after AGC / mode scaling.
     pub gain: f32,
+    /// Current audio channel count when the demodulator can change it
+    /// (WFM stereo/mono); 0 means "unchanged".
+    pub output_channels: u8,
     pub squelch_open: bool,
     pub output_samples: u64,
 }
@@ -46,6 +49,7 @@ impl Default for DemodStats {
             pl_deviation: 0.0,
             output_power: f32::NAN,
             gain: f32::NAN,
+            output_channels: 0,
             squelch_open: true,
             output_samples: 0,
         }

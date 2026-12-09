@@ -614,6 +614,7 @@ impl Radiod {
             self.channels[index].status.clone(),
             self.status_addr,
             self.iface.clone(),
+            self.source_cmd_tx.clone(),
             self.running.clone(),
         );
         self.channels[index].join = Some(handle);

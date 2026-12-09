@@ -598,15 +598,23 @@ pub fn round_samprate(x: u32, blocktime: f64, overlap: usize) -> u32 {
 
 /// Stable multicast address from a name, matching `make_maddr()` in misc.c.
 pub fn make_maddr(name: &str) -> u32 {
-    // Fowler–Noll–Vo is not what the C code uses (it hashes the string with
-    // a 32-bit CRC-like loop), but stability across restarts is the important
-    // property for a locally defined stream name.
+    // Exact `fnv1hash()` from multicast.c: FNV-1 (multiply, then xor), not
+    // FNV-1a.  This keeps name-derived multicast groups identical to the C
+    // programs.
     let mut h: u32 = 0x811c_9dc5;
     for b in name.bytes() {
-        h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
+        h ^= b as u32;
     }
-    0xef00_0000 | (h & 0x00ff_ffff)
+    let mut addr = 0xef00_0000 | (h & 0x00ff_ffff);
+    // Avoid 239.0.0.0/24 and 239.128.0.0/24, which alias 224.0.0.0/24.
+    if (addr & 0x007f_ff00) == 0 {
+        addr |= (addr & 0xff) << 8;
+    }
+    if (addr & 0x007f_ff00) == 0 {
+        addr |= 0x0010_0000;
+    }
+    addr
 }
 
 /// Built-in presets embedded from `data/presets.conf`.
@@ -700,6 +708,8 @@ mod tests {
     #[test]
     fn hash_is_stable() {
         assert_eq!(make_maddr("test.local"), make_maddr("test.local"));
+        // Matches multicast.c fnv1hash() + 239/24 avoidance.
+        assert_eq!(make_maddr("test.local"), 0xefdd_27ea);
         assert_ne!(make_maddr("a"), make_maddr("b"));
     }
 }

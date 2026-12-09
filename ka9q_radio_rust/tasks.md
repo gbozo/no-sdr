@@ -46,12 +46,22 @@
   the squelch is open, instead of always using the simple power/N0 estimate.
 - **Linear PLL bandwidth** now honours `pll-bw` instead of a hardcoded 50 Hz.
 - **S16 export** clamps to ±32767 (not -32768) like `import.h`.
+- **Front-end RF gain/attenuation commands** (`RF_GAIN`, `RF_ATTEN`) are
+  decoded and routed through the reader to `Source::set_gain` /
+  `set_attenuation`, with the front-end status updated.
+- **WFM power squelch** now uses the C hysteresis/tail sequencer
+  (`bb_power/(n0*bw)-1`, open/close thresholds, tail) and reports
+  `fm_snr` from the same estimate.
+- **WFM pilot-presence mono/stereo switch** implemented: the pilot filter
+  power selects 1 or 2 output channels, the RTP payload type is reallocated,
+  and `DemodStats.output_channels` drives the packetiser/status.
+- **Bounded FFT job queue** so multiple FFT workers cannot lap the ring.
+- **`make_maddr` now matches C exactly**: FNV-1 (not FNV-1a) plus the
+  239.0.0.0/24 and 239.128.0.0/24 alias avoidance.
 
 ### Remaining known differences
 
 - No CPU affinity / realtime priority (`affinity`, `prio`).
-- WFM still lacks the pilot-presence mono/stereo switch and power squelch
-  state machine.
 - No per-channel RTCP/SAP threads; queue/maxdelay pacing is not implemented.
 - Ring-lap drops skip to the newest block instead of emitting a zero block.
 - Front-end gain/attenuation commands are not decoded from TLV packets.

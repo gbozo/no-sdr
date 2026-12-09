@@ -63,6 +63,11 @@ pub struct WfmDemod {
     bw: f32,
     output_gain: f32,
     foffset_alpha: f32,
+    audio_len: usize,
+    squelch_open: f32,
+    squelch_close: f32,
+    squelch_tail: i32,
+    squelch_state: i32,
     deemph_rate: f32,
     deemph_gain: f32,
     deemph_l: f32,
@@ -74,6 +79,7 @@ pub struct WfmDemod {
     lminusr: WfmFilter,
     rds_filter: WfmFilter,
     rds: Option<RdsDecoder>,
+    stereo_enable: bool,
     stats: DemodStats,
 }
 
@@ -119,6 +125,11 @@ impl WfmDemod {
             bw,
             output_gain,
             foffset_alpha: 1.0 - (-(blocktime as f32) / 1.0).exp(),
+            audio_len,
+            squelch_open: cfg.squelch_open,
+            squelch_close: cfg.squelch_close,
+            squelch_tail: cfg.squelch_tail,
+            squelch_state: 0,
             deemph_rate: cfg.deemph_rate(audio_rate),
             deemph_gain: cfg.deemph_gain,
             deemph_l: 0.0,
@@ -130,6 +141,7 @@ impl WfmDemod {
             lminusr,
             rds_filter,
             rds: Some(RdsDecoder::new(audio as f32)),
+            stereo_enable: cfg.channels != 1,
             stats: DemodStats::default(),
         }
     }
@@ -138,6 +150,7 @@ impl WfmDemod {
         self.previous = Complex32::new(0.0, 0.0);
         self.deemph_l = 0.0;
         self.deemph_r = 0.0;
+        self.squelch_state = 0;
         self.composite.reset();
         if let Some(r) = &mut self.rds {
             r.reset();
@@ -152,6 +165,28 @@ impl WfmDemod {
         let inv_n = 1.0 / n as f32;
         self.stats.n0 = n0;
         self.stats.bb_power = baseband.iter().map(|z| z.norm_sqr()).sum::<f32>() * inv_n;
+        let snr = if n0 > 0.0 {
+            (self.stats.bb_power / (n0 * self.bw) - 1.0).max(0.0)
+        } else {
+            f32::INFINITY
+        };
+        self.stats.fm_snr = snr;
+        // Power squelch with the same hysteresis/tail sequencer as wfm.c.
+        let max_state = self.squelch_tail + 1;
+        if snr >= self.squelch_open || (self.squelch_state > 0 && snr >= self.squelch_close) {
+            self.squelch_state = max_state;
+        } else if self.squelch_state > 0 {
+            self.squelch_state -= 1;
+        } else {
+            self.squelch_state = 0;
+        }
+        if self.squelch_state == 0 {
+            self.stats.output_power = 0.0;
+            self.stats.gain = self.output_gain;
+            self.stats.squelch_open = false;
+            return DemodBlock::silence(self.audio_len, 2);
+        }
+        self.stats.squelch_open = true;
 
         // FM discriminator: phase difference in cycles, then scale to Hz.
         let mut mpx = Vec::with_capacity(n);
@@ -181,6 +216,7 @@ impl WfmDemod {
         let mut out = Vec::with_capacity(frames.len() * self.audio_rate as usize / 50 * 2);
         let mut energy = 0.0f32;
         let mut out_frames = 0usize;
+        let mut block_channels = if self.stereo_enable { 2 } else { 1 };
         let mut mono_buf = Vec::new();
         let mut pilot_buf = Vec::new();
         let mut lr_buf = Vec::new();
@@ -191,6 +227,14 @@ impl WfmDemod {
             self.lminusr.process(frame, &mut lr_buf);
             self.rds_filter.process(frame, &mut rds_buf);
             let count = self.mono.filter.block_len.min(mono_buf.len());
+            // wfm.c uses the average pilot power to decide mono vs stereo.
+            let pilot_power = if self.stereo_enable && count > 0 {
+                pilot_buf[..count].iter().map(|z| z.norm_sqr()).sum::<f32>() / count as f32
+            } else {
+                0.0
+            };
+            let stereo = self.stereo_enable && pilot_power > 1e-6;
+            block_channels = if stereo { 2 } else { 1 };
             for i in 0..count {
                 let p = pilot_buf.get(i).copied().unwrap_or_default();
                 let pn = p.norm().max(1e-9);
@@ -200,10 +244,10 @@ impl WfmDemod {
                 // C: 2 * imag(conj(subc) * lminusr)
                 let lr_diff = 2.0 * (subc.conj() * lr).im;
                 let mono = mono_buf[i].re;
-                let (mut left, mut right) = if pn < 1e-3 {
-                    (mono, mono)
-                } else {
+                let (mut left, mut right) = if stereo {
                     (mono + lr_diff, mono - lr_diff)
+                } else {
+                    (mono, mono)
                 };
                 if self.deemph_rate != 1.0 {
                     let r = self.deemph_rate;
@@ -216,8 +260,12 @@ impl WfmDemod {
                 let l = (left * self.output_gain).clamp(-1.0, 1.0);
                 let r = (right * self.output_gain).clamp(-1.0, 1.0);
                 out.push(l);
-                out.push(r);
-                energy += l * l + r * r;
+                if stereo {
+                    out.push(r);
+                    energy += l * l + r * r;
+                } else {
+                    energy += l * l;
+                }
                 out_frames += 1;
                 if let Some(rds) = &mut self.rds {
                     // The RDS filter has already mixed 57 kHz to DC, so the
@@ -236,17 +284,12 @@ impl WfmDemod {
             0.0
         };
         self.stats.gain = self.output_gain;
+        self.stats.output_channels = block_channels;
         self.stats.output_samples = self.stats.output_samples.wrapping_add(out_frames as u64);
-        // `stats.foffset` was updated with the 0.5 half-cycle scaling above.
-        self.stats.fm_snr = if n0 > 0.0 {
-            (self.stats.bb_power / (n0 * self.bw) - 1.0).max(0.0)
-        } else {
-            f32::INFINITY
-        };
-        self.stats.squelch_open = true;
+        // `stats.foffset` and `stats.fm_snr` were updated above.
         DemodBlock {
             samples: out,
-            channels: 2,
+            channels: block_channels,
             silent: false,
         }
     }
@@ -271,6 +314,7 @@ mod tests {
         let cfg = ChannelConfig {
             demod: DemodType::Wfm,
             samprate: 256_000,
+            channels: 2,
             ..Default::default()
         };
         let mut d = WfmDemod::new(&cfg, 0.02, 256_000);

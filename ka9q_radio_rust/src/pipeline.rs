@@ -23,7 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use num_complex::Complex32;
 
 use crate::channel::{ChannelCommand, ChannelRuntime};
@@ -187,6 +187,7 @@ impl FrameCursor {
 pub enum SourceCommand {
     Tune(f64, Sender<Result<f64>>),
     SetGain(f32, Sender<Result<f32>>),
+    SetAttenuation(f32, Sender<Result<f32>>),
     Shutdown,
 }
 
@@ -299,6 +300,17 @@ fn apply_source_command(
         }
         SourceCommand::SetGain(db, reply) => {
             let r = source.set_gain(db);
+            if let Ok(actual) = r {
+                frontend.lock().unwrap().rf_gain = actual;
+            }
+            let _ = reply.send(r);
+            false
+        }
+        SourceCommand::SetAttenuation(db, reply) => {
+            let r = source.set_attenuation(db);
+            if let Ok(actual) = r {
+                frontend.lock().unwrap().rf_atten = actual;
+            }
             let _ = reply.send(r);
             false
         }
@@ -354,6 +366,7 @@ pub fn spawn_channel(
     status_shared: Arc<Mutex<ChannelStatus>>,
     status_addr: SocketAddr,
     iface: Option<String>,
+    source_cmd: Option<Sender<SourceCommand>>,
     running: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let ssrc = runtime.ssrc;
@@ -389,6 +402,23 @@ pub fn spawn_channel(
                                         restart = true;
                                         continue;
                                     }
+                                }
+                                // Front-end gain/attenuation is owned by the
+                                // reader thread, not the demodulator.
+                                match cmd {
+                                    ChannelCommand::SetRfGain(db) => {
+                                        send_source_command(&source_cmd, |reply| {
+                                            SourceCommand::SetGain(db, reply)
+                                        });
+                                        continue;
+                                    }
+                                    ChannelCommand::SetRfAttenuation(db) => {
+                                        send_source_command(&source_cmd, |reply| {
+                                            SourceCommand::SetAttenuation(db, reply)
+                                        });
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
                                 if runtime.apply(cmd, blocktime) {
                                     restart = true;
@@ -486,6 +516,18 @@ fn finish(ssrc: u32, event_tx: &Sender<ChannelEvent>) {
 
 fn fe_snapshot(frontend: &Arc<Mutex<FrontendStatus>>) -> FrontendStatus {
     frontend.lock().unwrap().clone()
+}
+
+fn send_source_command<F>(tx: &Option<Sender<SourceCommand>>, make: F)
+where
+    F: FnOnce(Sender<Result<f32>>) -> SourceCommand,
+{
+    if let Some(tx) = tx {
+        let (reply, rx) = bounded(1);
+        if tx.send(make(reply)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+        }
+    }
 }
 
 fn send_status(
