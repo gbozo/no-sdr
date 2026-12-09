@@ -30,6 +30,7 @@ pub struct LinearDemod {
     shift_phase: Phase,
     shift_increment: Phase,
     pll: Pll,
+    pll_bw: f32,
     lock_count: i64,
     lock_limit: i64,
     squelch_open_threshold: f32,
@@ -51,7 +52,9 @@ impl LinearDemod {
         } else {
             1.0 - (-2.0 * std::f32::consts::PI * cfg.dc_cut / fs as f32).exp()
         };
-        let shift_increment = phase_increment(cfg.shift, fs as f64);
+        // `mixdown()` conjugates the NCO, so negate to match C's positive
+        // `set_nco(chan->tune.shift * samptime)` mixer.
+        let shift_increment = phase_increment(-cfg.shift, fs as f64);
         let mut d = Self {
             fs,
             channels: cfg.channels.max(1),
@@ -73,6 +76,7 @@ impl LinearDemod {
             shift_phase: 0,
             shift_increment,
             pll: Pll::new(),
+            pll_bw: cfg.pll_bw.max(0.0),
             lock_count: 0,
             lock_limit: (0.5 * fs as f64) as i64,
             squelch_open_threshold: cfg.squelch_open,
@@ -117,7 +121,7 @@ impl LinearDemod {
         let mut signal_power = 0.0f32;
         let mut noise_power = 0.0f32;
         if self.pll_enabled {
-            let bw = (if self.pll_lock() { 0.1 } else { 1.0 }) * 50.0f32;
+            let bw = (if self.pll_lock() { 0.1 } else { 1.0 }) * self.pll_bw;
             // `bw` above is in Hz; convert to cycles/sample.
             self.pll
                 .set_params(bw * samptime, std::f32::consts::FRAC_1_SQRT_2);
@@ -169,7 +173,7 @@ impl LinearDemod {
 
         // AGC, operating on the block.
         let mut gain_change = 1.0f64;
-        if self.agc && self.envelope_or_ssb() {
+        if self.agc {
             let bn = (self.bw * n0.max(0.0)).sqrt();
             let ampl = self.stats.bb_power.max(0.0).sqrt();
             let mut peak_level = 0.0f32;
@@ -260,6 +264,7 @@ impl LinearDemod {
             output_power *= 2.0;
         }
         self.stats.output_power = output_power;
+        self.stats.gain = self.gain_state as f32;
         self.stats.output_samples = self.stats.output_samples.wrapping_add(n as u64);
 
         // Squelch state machine.
@@ -312,10 +317,6 @@ impl LinearDemod {
         }
     }
 
-    fn envelope_or_ssb(&self) -> bool {
-        self.channels > 1 || self.envelope || !self.pll_enabled
-    }
-
     fn pll_lock(&self) -> bool {
         self.stats.pll_lock
     }
@@ -338,7 +339,7 @@ impl LinearDemod {
 
     pub fn set_shift(&mut self, hz: f64) {
         self.shift = hz;
-        self.shift_increment = set_nco(hz / self.fs as f64);
+        self.shift_increment = set_nco(-hz / self.fs as f64);
     }
 
     /// Current AGC gain as a linear amplitude ratio.

@@ -322,6 +322,7 @@ impl ChannelConfig {
         section: &str,
         preset_table: Option<&Dictionary>,
         blocktime: f64,
+        overlap: usize,
         base: &ChannelConfig,
     ) -> Self {
         let mut cfg = base.clone();
@@ -339,7 +340,7 @@ impl ChannelConfig {
         }
         cfg.apply_section(dict, section, blocktime);
         if cfg.samprate > 0 {
-            cfg.samprate = round_samprate(cfg.samprate, blocktime, 5);
+            cfg.samprate = round_samprate(cfg.samprate, blocktime, overlap);
         }
         if cfg.low > cfg.high {
             std::mem::swap(&mut cfg.low, &mut cfg.high);
@@ -392,7 +393,7 @@ impl ChannelConfig {
             self.high = v as f32;
         }
         if let Some(v) = sec.get("kaiser-beta").and_then(parse_number) {
-            self.kaiser_beta = v as f32;
+            self.kaiser_beta = (v as f32).abs();
         }
         if let Some(v) = sec.get("filter2").and_then(|s| s.parse::<i32>().ok()) {
             self.filter2 = v.abs();
@@ -410,7 +411,7 @@ impl ChannelConfig {
             self.independent_sideband = parse_bool(v);
         }
         if let Some(v) = sec.get("pll-bw").and_then(parse_number) {
-            self.pll_bw = v as f32;
+            self.pll_bw = (v as f32).abs();
         }
         if let Some(v) = sec.get("agc") {
             self.agc = parse_bool(v);

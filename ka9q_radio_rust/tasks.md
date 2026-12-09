@@ -1,5 +1,61 @@
 # ka9q_radio_rust — task log
 
+## 2026-12-09 — parity audit fixes
+
+### Found and fixed
+
+- **N0 estimator was not the C algorithm.** It now selects at least 1000 bins
+  around the channel's FFT shift, takes the 10th percentile, averages bins up
+  to 1.5× that value, applies the exponential-distribution correction, uses the
+  real/complex master-bin count, and smooths with
+  `alpha = 1 - exp(-blocktime/0.2)`. Previously it averaged the whole
+  spectrum with no correction.
+- **Real front ends were 3 dB low.** `InputSpec.input_real` now applies C's
+  `sqrt(2)` correction when the device delivers real samples. `NativeSource`
+  also reports the configured `isreal` flag instead of always `false`.
+- **WFM audio scaling was wrong.** The discriminator was multiplied by the
+  sample rate and then headroom-scaled, causing hard clipping. It now stays in
+  half-cycles/sample like `wfm.c` and uses
+  `2 * headroom * composite_rate / |max_IF - min_IF|`; `foffset` and
+  `peak_deviation` use the C 0.5 scaling.
+- **WFM frequency offset was double-scaled / overwritten.** Removed the final
+  overwrite and kept the smoothed 0.5-scaled value.
+- **ISB was parsed but ignored.** `FilterOutput::isb` now implements C's LSB/USB
+  I/Q unpacking; `filter2` (used by the ISB preset) sets it.
+- **SSRC allocation differed from C.** Static channels now use
+  `round(freq / 1000)` kHz, incrementing on collision, instead of a name hash.
+- **`raster`, `freqN`, `except` and `toneN` were ignored.** Static sections now
+  expand `raster`/`rasterN`, `freq`/`freqN`, apply `except`/`exceptN`, and take
+  tones from `tone`/`pl`/`ctcss` suffixes like `process_section()`.
+- **Output-rate rounding hardcoded overlap=5.** `from_section`, `SetSamprate`
+  and `fft-gen` now use the configured overlap.
+- **Channel sample rate above the front end was accepted.** It is now ignored
+  and rounded down like `modes.c`.
+- **Bin selection wrapped instead of zeroing outside the master spectrum.**
+  Complex→complex selection now matches `filter.c` (zero out-of-range bins),
+  which matters when interpolating.
+- **RTP marker bit and continuous state.** Marker now marks the first packet
+  after a silent period; demod restarts preserve RTP seq/timestamp, tag,
+  packets, samples, lifetime and filter-drop counts.
+- **Status gain and filter drops.** Status now reports the actual AGC/FM/WFM
+  amplitude gain and the ring cursor's dropped-block count.
+- **Aux command/status fixes:** setting `GAIN` now disables AGC, `PLL_BW` is
+  absolute, `SHIFT` restarts the demod (the NCO lives there), `DELETE` works,
+  radio frequency is absolute, and CW shift direction matches C.
+- **FM SNR now uses the Rice-distribution amplitude-variance estimator** when
+  the squelch is open, instead of always using the simple power/N0 estimate.
+- **Linear PLL bandwidth** now honours `pll-bw` instead of a hardcoded 50 Hz.
+- **S16 export** clamps to ±32767 (not -32768) like `import.h`.
+
+### Remaining known differences
+
+- No CPU affinity / realtime priority (`affinity`, `prio`).
+- WFM still lacks the pilot-presence mono/stereo switch and power squelch
+  state machine.
+- No per-channel RTCP/SAP threads; queue/maxdelay pacing is not implemented.
+- Ring-lap drops skip to the newest block instead of emitting a zero block.
+- Front-end gain/attenuation commands are not decoded from TLV packets.
+
 ## 2026-12-09 — threading, pipeline and decimation parity
 
 ### Completed

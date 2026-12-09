@@ -10,7 +10,7 @@ use std::process::exit;
 use std::time::Instant;
 
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::dsp::fft::{next_fast_len, FftPlan};
+use ka9q_radio::dsp::fft::FftPlan;
 use ka9q_radio::modes::round_samprate;
 use num_complex::Complex32;
 
@@ -99,9 +99,15 @@ fn main() {
                         .and_then(ka9q_radio::config::parse_number)
                 })
                 .unwrap_or(2_400_000.0);
+            let overlap = d
+                .get("global", "overlap")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(5)
+                .clamp(2, 16);
             let l = ((fs * blocktime).round() as usize).max(64);
-            let target = l + (l / 4).max(8);
-            sizes.push(next_fast_len(target));
+            // Exact C geometry: M = L/(overlap-1)+1, N = L+M-1.
+            let target = l + (l / (overlap - 1)).max(8);
+            sizes.push(target);
             for sec in d.section_names() {
                 if sec.eq_ignore_ascii_case("global") {
                     continue;
@@ -109,12 +115,12 @@ fn main() {
                 let sr = d
                     .get(sec, "samprate")
                     .and_then(ka9q_radio::config::parse_number)
-                    .map(|x| round_samprate(x as u32, blocktime, 5))
+                    .map(|x| round_samprate(x as u32, blocktime, overlap))
                     .unwrap_or(12_000);
                 let out_len = (sr as f64 * blocktime).round() as usize;
-                let out_points = (out_len * sizes[0]) / l;
+                let out_points = (out_len * target) / l;
                 if out_points > 32 {
-                    sizes.push(next_fast_len(out_points));
+                    sizes.push(out_points);
                 }
             }
         }

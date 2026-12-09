@@ -142,7 +142,8 @@ pub fn format_socket(sa: &SocketAddr) -> String {
 /// Convert a finite `f32` to `i16` with saturation.
 #[inline]
 pub fn f32_to_i16_sat(x: f32) -> i16 {
-    let y = x.clamp(-32768.0, 32767.0);
+    // Match import.h: clamp to ±32767, then round (not truncate).
+    let y = x.clamp(-32767.0, 32767.0);
     y.round() as i16
 }
 

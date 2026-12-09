@@ -27,6 +27,7 @@ pub struct NativeSource {
     description: String,
     samples: u64,
     bits: u32,
+    is_real: bool,
     pending: Vec<u8>,
     pending_pos: usize,
 }
@@ -208,6 +209,7 @@ impl NativeSource {
             description,
             samples: 0,
             bits,
+            is_real: cfg.is_real,
             pending: Vec::new(),
             pending_pos: 0,
         })
@@ -251,7 +253,7 @@ impl Source for NativeSource {
         self.frequency
     }
     fn is_real(&self) -> bool {
-        false
+        self.is_real
     }
     fn bits_per_sample(&self) -> u32 {
         self.bits

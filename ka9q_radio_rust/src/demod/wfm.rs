@@ -60,7 +60,9 @@ impl WfmFilter {
 pub struct WfmDemod {
     fs_in: u32,
     audio_rate: u32,
-    headroom: f32,
+    bw: f32,
+    output_gain: f32,
+    foffset_alpha: f32,
     deemph_rate: f32,
     deemph_gain: f32,
     deemph_l: f32,
@@ -82,7 +84,10 @@ impl WfmDemod {
         let composite_len = ((fs_in as f64 * blocktime).round() as usize).max(8);
         let audio_len = ((audio_rate as f64 * blocktime).round() as usize).max(8);
         // 2:1 overlap, exactly like wfm.c (composite_M = composite_L + 1).
-        let composite = FilterInput::new(composite_len, fs_in as f64, 2);
+        let mut composite = FilterInput::new(composite_len, fs_in as f64, 2);
+        // wfm.c creates this intermediate filter bank with REAL input; the
+        // discriminator output is a real signal carried as I + j0 here.
+        composite.set_real_input(true);
         let spec = composite.spec();
         let fs = fs_in as f64;
         let audio = audio_rate as f64;
@@ -103,10 +108,17 @@ impl WfmDemod {
                 f.set_tuning(shift, fine);
             }
         }
+        let bw = (cfg.high - cfg.low).abs().max(1.0);
+        // C: output.gain = 2 * headroom * Composite_samprate / |max_IF-min_IF|.
+        // The discriminator output is in cycles/sample, so the audio filters
+        // and this gain stay in the same units as wfm.c.
+        let output_gain = 2.0 * cfg.headroom * fs_in as f32 / bw;
         Self {
             fs_in,
             audio_rate,
-            headroom: cfg.headroom,
+            bw,
+            output_gain,
+            foffset_alpha: 1.0 - (-(blocktime as f32) / 1.0).exp(),
             deemph_rate: cfg.deemph_rate(audio_rate),
             deemph_gain: cfg.deemph_gain,
             deemph_l: 0.0,
@@ -144,13 +156,26 @@ impl WfmDemod {
         // FM discriminator: phase difference in cycles, then scale to Hz.
         let mut mpx = Vec::with_capacity(n);
         let mut foffset_sum = 0.0f32;
+        let mut peak_pos = 0.0f32;
+        let mut peak_neg = 0.0f32;
         for &s in baseband {
             let z = s * self.previous.conj();
             let phase = cargpif(z);
             self.previous = s;
             foffset_sum += phase;
-            mpx.push(Complex32::new(phase * self.fs_in as f32, 0.0));
+            peak_pos = peak_pos.max(phase);
+            peak_neg = peak_neg.min(phase);
+            // Stay in half-cycles/sample like wfm.c; the output gain below
+            // converts to full-scale audio.
+            mpx.push(Complex32::new(phase, 0.0));
         }
+        // Average frequency offset: half-cycles/sample * fs / 2.
+        let foffset = foffset_sum / n as f32 * self.fs_in as f32 * 0.5;
+        self.stats.foffset += self.foffset_alpha * (foffset - self.stats.foffset);
+        let hz_per_unit = self.fs_in as f32 * 0.5;
+        let peak_pos = peak_pos * hz_per_unit - self.stats.foffset;
+        let peak_neg = peak_neg * hz_per_unit - self.stats.foffset;
+        self.stats.peak_deviation = peak_pos.max(-peak_neg);
         let frames = self.composite.push(&mpx);
 
         let mut out = Vec::with_capacity(frames.len() * self.audio_rate as usize / 50 * 2);
@@ -188,8 +213,8 @@ impl WfmDemod {
                     left = self.deemph_l;
                     right = self.deemph_r;
                 }
-                let l = (left * self.headroom).clamp(-1.0, 1.0);
-                let r = (right * self.headroom).clamp(-1.0, 1.0);
+                let l = (left * self.output_gain).clamp(-1.0, 1.0);
+                let r = (right * self.output_gain).clamp(-1.0, 1.0);
                 out.push(l);
                 out.push(r);
                 energy += l * l + r * r;
@@ -210,10 +235,11 @@ impl WfmDemod {
         } else {
             0.0
         };
+        self.stats.gain = self.output_gain;
         self.stats.output_samples = self.stats.output_samples.wrapping_add(out_frames as u64);
-        self.stats.foffset = foffset_sum / n as f32 * self.fs_in as f32;
+        // `stats.foffset` was updated with the 0.5 half-cycle scaling above.
         self.stats.fm_snr = if n0 > 0.0 {
-            (self.stats.bb_power / (n0 * 200_000.0) - 1.0).max(0.0)
+            (self.stats.bb_power / (n0 * self.bw) - 1.0).max(0.0)
         } else {
             f32::INFINITY
         };

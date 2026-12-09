@@ -25,6 +25,8 @@ pub struct DemodStats {
     pub peak_deviation: f32,
     pub pl_deviation: f32,
     pub output_power: f32,
+    /// Actual output gain (amplitude ratio) after AGC / mode scaling.
+    pub gain: f32,
     pub squelch_open: bool,
     pub output_samples: u64,
 }
@@ -43,6 +45,7 @@ impl Default for DemodStats {
             peak_deviation: 0.0,
             pl_deviation: 0.0,
             output_power: f32::NAN,
+            gain: f32::NAN,
             squelch_open: true,
             output_samples: 0,
         }

@@ -368,6 +368,7 @@ pub fn spawn_channel(
         .name(name)
         .spawn(move || {
             let mut update_counter = 0i32;
+            let mut last_dropped = 0u64;
             loop {
                 if !running.load(Ordering::Relaxed) {
                     break;
@@ -431,6 +432,10 @@ pub fn spawn_channel(
                     Some(f) => f,
                     None => continue,
                 };
+                if cursor.dropped != last_dropped {
+                    runtime.filter_drops = cursor.dropped.min(i32::MAX as u64) as i32;
+                    last_dropped = cursor.dropped;
+                }
                 let fe = frontend.lock().unwrap().clone();
                 let result = runtime.process(&frame, fe.frequency);
                 match result {

@@ -27,6 +27,10 @@ pub struct InputSpec {
     pub points: usize,
     /// Fast-convolution overlap factor (`5` means 20% overlap).
     pub overlap: usize,
+    /// True when the front end delivers real samples (stored as I with Q=0).
+    /// C's REAL path adds 3 dB because only one side of the Hermitian
+    /// spectrum is used.
+    pub input_real: bool,
 }
 
 impl InputSpec {
@@ -103,6 +107,7 @@ pub struct FilterInput {
     pub impulse_len: usize,
     pub points: usize,
     pub overlap: usize,
+    input_real: bool,
     /// Previous `N - L` samples, used for overlap-save.
     history: Vec<Complex32>,
     pending: Vec<Complex32>,
@@ -145,6 +150,7 @@ impl FilterInput {
             impulse_len,
             points,
             overlap,
+            input_real: false,
             history: vec![Complex32::new(0.0, 0.0); points],
             pending: Vec::with_capacity(points * 2),
             sample_index: 0,
@@ -159,7 +165,13 @@ impl FilterInput {
             impulse_len: self.impulse_len,
             points: self.points,
             overlap: self.overlap,
+            input_real: self.input_real,
         }
+    }
+
+    /// Tell the filter bank that the front end delivers real samples.
+    pub fn set_real_input(&mut self, real: bool) {
+        self.input_real = real;
     }
 
     /// The impulse length in seconds.
@@ -222,11 +234,14 @@ pub struct FilterOutput {
     pub input_points: usize,
     pub input_block_len: usize,
     pub overlap: usize,
+    input_real: bool,
     pub low: f32,
     pub high: f32,
     pub kaiser_beta: f32,
     pub shift: i32,
     pub fine_offset: f64,
+    /// Independent-sideband mode: unpack LSB/USB into I/Q before the IFFT.
+    pub isb: bool,
     response: Vec<Complex32>,
     plan: Arc<FftPlan>,
     /// Fine-tuning NCO phase (1/2^64 cycle units), just like `chan->fine_phase`.
@@ -272,11 +287,13 @@ impl FilterOutput {
             input_points: spec.points,
             input_block_len: spec.block_len,
             overlap: spec.overlap.max(2),
+            input_real: spec.input_real,
             low: (-out_rate / 2.0 * 0.8) as f32,
             high: (out_rate / 2.0 * 0.8) as f32,
             kaiser_beta: 11.0,
             shift: 0,
             fine_offset: 0.0,
+            isb: false,
             response: vec![Complex32::new(0.0, 0.0); out_points],
             plan,
             fine_phase: 0,
@@ -334,7 +351,16 @@ impl FilterOutput {
         if window_gain.abs() < 1e-30 {
             window_gain = 1.0;
         }
-        let fft_scale = self.out_points as f32 / self.input_points as f32;
+        // C's REAL input path adds sqrt(2) because only one half of the
+        // Hermitian spectrum is selected.  Our real sources are represented as
+        // I + j0 and still use the positive half only, so the same correction
+        // applies.
+        let input_gain = if self.input_real {
+            std::f32::consts::SQRT_2
+        } else {
+            1.0
+        };
+        let fft_scale = self.out_points as f32 / self.input_points as f32 * input_gain;
         for v in time.iter_mut().take(m) {
             *v = *v / window_gain * fft_scale;
         }
@@ -369,12 +395,35 @@ impl FilterOutput {
 
     fn select_and_ifft(&mut self, frame: &InputFrame) {
         let n_out = self.out_points;
+        let n_in = frame.points as i64;
         let start = self.shift as i64 - (n_out as i64) / 2;
         let half = n_out / 2;
+        // Match filter.c's complex->complex case: bin indexes outside the
+        // master spectrum are zero, not wrapped (important when a channel
+        // interpolates to a rate higher than the front end).
+        let lo = -(n_in / 2);
+        let hi = lo + n_in;
         for i in 0..n_out {
-            let src = rem_euclid_i64(start + i as i64, frame.points as i64) as usize;
+            let q = start + i as i64;
             let dst = (i + half) % n_out;
-            self.work[dst] = frame.spectrum[src] * self.response[dst];
+            if q < lo || q >= hi {
+                self.work[dst] = Complex32::new(0.0, 0.0);
+            } else {
+                let src = if q < 0 { q + n_in } else { q };
+                self.work[dst] = frame.spectrum[src as usize] * self.response[dst];
+            }
+        }
+        // Independent sideband: unpack LSB and USB into I and Q.  This is the
+        // same operation as the `slave->isb` block in filter.c.
+        if self.isb {
+            for p in 1..n_out / 2 {
+                let dn = n_out - p;
+                let pos = self.work[p];
+                let neg = self.work[dn];
+                self.work[p] = pos + neg.conj();
+                self.work[dn] = neg - pos.conj();
+            }
+            self.work[0] = Complex32::new(0.0, 0.0);
         }
         // Enforce a real DC and Nyquist bin; the complex output is always
         // otherwise well-defined.
@@ -440,16 +489,6 @@ impl FilterOutput {
 
     pub fn response(&self) -> &[Complex32] {
         &self.response
-    }
-}
-
-#[inline]
-fn rem_euclid_i64(x: i64, m: i64) -> i64 {
-    let r = x % m;
-    if r < 0 {
-        r + m
-    } else {
-        r
     }
 }
 
@@ -542,6 +581,43 @@ mod tests {
         assert_eq!(spec.output_points(480), Some(600)); // 24 kHz
         assert_eq!(spec.output_points(960), Some(1200)); // 48 kHz
         assert_eq!(spec.output_points(5120), Some(6400)); // 256 kHz
+    }
+
+    #[test]
+    fn real_input_gets_the_three_db_correction() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let n = l * 10;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * 3000.0 * i as f32 / fs as f32;
+                Complex32::new(a.cos(), 0.0) // real tone, Q = 0
+            })
+            .collect();
+        let measure = |real: bool| {
+            let mut input = FilterInput::new(l, fs, 5);
+            input.set_real_input(real);
+            let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+            out.set_filter(-5000.0, 5000.0, 11.0);
+            out.set_tuning(0, 0.0);
+            let frames = input.push(&samples);
+            let mut power = 0.0f32;
+            let mut count = 0usize;
+            for f in frames.iter().skip(3) {
+                let mut o = Vec::new();
+                out.process_into(f, &mut o);
+                power += o.iter().map(|z| z.norm_sqr()).sum::<f32>();
+                count += o.len();
+            }
+            (power / count.max(1) as f32).sqrt()
+        };
+        let complex = measure(false);
+        let real = measure(true);
+        assert!(
+            (real / complex - std::f32::consts::SQRT_2).abs() < 0.01,
+            "ratio={}",
+            real / complex
+        );
     }
 
     #[test]

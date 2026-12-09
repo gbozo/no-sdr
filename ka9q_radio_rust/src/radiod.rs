@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 
 use crate::channel::{dynamic_config, ChannelCommand, ChannelRuntime, CommandPacket};
 use crate::config::{parse_number, Dictionary};
@@ -137,7 +137,8 @@ impl Radiod {
         let mut l = (source.sample_rate() * blocktime).round() as usize;
         l = ((l + 7) / 8) * 8;
         l = l.max(64);
-        let input = FilterInput::new(l, source.sample_rate(), overlap);
+        let mut input = FilterInput::new(l, source.sample_rate(), overlap);
+        input.set_real_input(source.is_real());
         let spec = input.spec();
 
         let mut frontend = FrontendStatus {
@@ -288,20 +289,21 @@ impl Radiod {
                 &section,
                 Some(presets.as_ref()),
                 self.cfg.blocktime,
+                self.cfg.overlap,
                 &self.template,
             );
             if cfg.disable {
                 continue;
             }
             let fe_freq = self.frontend.lock().unwrap().frequency;
-            let freqs: Vec<f64> = sec
-                .get("freq")
-                .map(crate::config::parse_freq_list)
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| vec![cfg.freq.max(fe_freq)]);
-            for (i, freq) in freqs.into_iter().enumerate() {
+            let mut freqs = section_frequencies(sec);
+            if freqs.is_empty() {
+                freqs.push((cfg.freq.max(fe_freq), 0.0));
+            }
+            for (i, (freq, tone)) in freqs.into_iter().enumerate() {
                 let mut c = cfg.clone();
                 c.freq = freq;
+                c.tone_freq = tone;
                 c.name = if i == 0 {
                     section.clone()
                 } else {
@@ -320,7 +322,7 @@ impl Radiod {
                     }
                 }
                 c.resolve_dest(crate::DEFAULT_RTP_PORT);
-                let ssrc = self.alloc_ssrc(&c.name, c.freq);
+                let ssrc = self.alloc_ssrc(c.freq);
                 self.add_channel(c, ssrc)?;
                 count += 1;
             }
@@ -335,26 +337,25 @@ impl Radiod {
             c.samprate = 12_000;
             c.data = Some("default.local".into());
             c.resolve_dest(crate::DEFAULT_RTP_PORT);
-            let ssrc = self.alloc_ssrc(&c.name, c.freq);
+            let ssrc = self.alloc_ssrc(c.freq);
             self.add_channel(c, ssrc)?;
         }
         Ok(())
     }
 
-    fn alloc_ssrc(&mut self, name: &str, freq: f64) -> u32 {
-        let mut h = 0x811c_9dc5u32;
-        for b in name.bytes().chain((freq.round() as i64).to_le_bytes()) {
-            h ^= b as u32;
-            h = h.wrapping_mul(0x0100_0193);
+    fn alloc_ssrc(&mut self, freq: f64) -> u32 {
+        // radio.c: default static-channel SSRC is the frequency in kHz,
+        // incrementing on collision.
+        let mut ssrc = (freq / 1000.0).round() as i64;
+        if ssrc <= 0 {
+            ssrc = self.next_ssrc as i64;
         }
-        if h == 0 || h == u32::MAX {
-            h = self.next_ssrc;
+        let mut ssrc = ssrc as u32;
+        while ssrc == 0 || ssrc == u32::MAX || self.channels.iter().any(|c| c.ssrc == ssrc) {
+            ssrc = ssrc.wrapping_add(1);
         }
-        while self.channels.iter().any(|c| c.ssrc == h) {
-            h = h.wrapping_add(1);
-        }
-        self.next_ssrc = h.wrapping_add(1);
-        h
+        self.next_ssrc = ssrc.wrapping_add(1);
+        ssrc
     }
 
     fn add_channel(&mut self, cfg: ChannelConfig, ssrc: u32) -> Result<()> {
@@ -496,12 +497,10 @@ impl Radiod {
             for cmd in pkt.commands {
                 if let ChannelCommand::SetFirstLo(f) = cmd {
                     let tx = self.reader_cmd_tx()?;
-                    let actual = tune_source(&tx, f)?;
+                    let actual = tune_source(&tx, f.abs())?;
                     self.frontend.lock().unwrap().frequency = actual;
-                    let half = self.source_rate / 2.0;
-                    for ch in &mut self.channels {
-                        ch.cfg.freq = ch.cfg.freq.max(actual - half);
-                    }
+                    // Channels keep their requested tune frequency; their
+                    // bin shift is recomputed from the new LO each block.
                 }
             }
             return Ok(());
@@ -652,7 +651,10 @@ impl Radiod {
             (None, None)
         };
         let (fft_tx, fft_rx) = if self.fft_threads > 0 {
-            let (t, r) = unbounded();
+            // Bound the number of in-flight jobs so a fast worker can never
+            // lap a slow one and overwrite a ring slot still in use.
+            let capacity = self.bus.nd().saturating_sub(self.fft_threads).max(1);
+            let (t, r) = bounded(capacity);
             (Some(t), Some(r))
         } else {
             (None, None)
@@ -764,6 +766,85 @@ impl Radiod {
     }
 }
 
+/// Expand a section's `raster`, `freq` and `except` directives exactly like
+/// `process_section()` in radio.c.  The returned tones come from
+/// `tone`/`toneN`, `pl`/`plN` or `ctcss`/`ctcssN`.
+fn section_frequencies(sec: &crate::config::Section) -> Vec<(f64, f32)> {
+    let mut freqs: Vec<(f64, f32)> = Vec::new();
+    let tone = |i: i32| -> f32 {
+        let suffix = if i < 0 { String::new() } else { i.to_string() };
+        for base in ["tone", "pl", "ctcss"] {
+            if let Some(v) = sec.get(&format!("{base}{suffix}")) {
+                if let Some(x) = parse_number(v) {
+                    return x.abs() as f32;
+                }
+            }
+        }
+        0.0
+    };
+    // raster/raster0..9 = "start stop step"
+    for i in -1..10 {
+        let key = if i < 0 {
+            "raster".to_string()
+        } else {
+            format!("raster{i}")
+        };
+        let Some(value) = sec.get(&key) else {
+            continue;
+        };
+        let tokens: Vec<f64> = value.split_whitespace().filter_map(parse_number).collect();
+        if tokens.len() < 3 || tokens[0] <= 0.0 || tokens[1] <= 0.0 || tokens[2] <= 0.0 {
+            continue;
+        }
+        let (mut start, mut stop, step) = (tokens[0], tokens[1], tokens[2]);
+        if start > stop {
+            std::mem::swap(&mut start, &mut stop);
+        }
+        let t = tone(i);
+        let mut f = start;
+        while f < stop {
+            freqs.push((f, t));
+            f += step;
+        }
+    }
+    // freq/freq0..9 = whitespace separated frequency list
+    for i in -1..10 {
+        let key = if i < 0 {
+            "freq".to_string()
+        } else {
+            format!("freq{i}")
+        };
+        let Some(value) = sec.get(&key) else {
+            continue;
+        };
+        let t = tone(i);
+        for token in value.split_whitespace() {
+            if let Some(f) = parse_number(token) {
+                if f >= 0.0 {
+                    freqs.push((f, t));
+                }
+            }
+        }
+    }
+    // except/except0..9 removes exact frequency matches
+    let mut excluded: Vec<f64> = Vec::new();
+    for i in -1..10 {
+        let key = if i < 0 {
+            "except".to_string()
+        } else {
+            format!("except{i}")
+        };
+        if let Some(value) = sec.get(&key) {
+            excluded.extend(value.split_whitespace().filter_map(parse_number));
+        }
+    }
+    if !excluded.is_empty() {
+        freqs.retain(|(f, _)| !excluded.iter().any(|e| (e - f).abs() < 1e-6));
+    }
+    freqs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    freqs
+}
+
 /// Print the compiled configuration (for `radiod -n`/diagnostics).
 pub fn dump_config(dict: &Dictionary) {
     print!("{dict}");
@@ -819,6 +900,19 @@ mod tests {
     #[test]
     fn default_template_is_linear() {
         assert_eq!(default_template().demod, DemodType::Linear);
+    }
+
+    #[test]
+    fn raster_freq_and_except_expand_like_c() {
+        let d = Dictionary::parse(
+            "[S]\nraster1 = 100.0m 100.1m 50k\ntone1 = 88.5\nfreq = 99.0m\nexcept = 100.05m\n",
+        )
+        .unwrap();
+        let freqs = section_frequencies(d.section("S").unwrap());
+        let hz: Vec<f64> = freqs.iter().map(|(f, _)| *f).collect();
+        assert_eq!(hz, vec![99_000_000.0, 100_000_000.0]);
+        // raster tone1 applies to the raster frequencies
+        assert!((freqs[1].1 - 88.5).abs() < 1e-6);
     }
 }
 

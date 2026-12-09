@@ -11,7 +11,7 @@ use crate::config::Dictionary;
 use crate::decoders::{channel_audio, Decode, NativeDecoder};
 use crate::demod::{Demod, DemodStats};
 use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
-use crate::dsp::noise::estimate_noise_density;
+use crate::dsp::noise::estimate_noise_density_shifted;
 use crate::modes::{ChannelConfig, WFM_COMPOSITE_SAMPRATE, WFM_OUTPUT_SAMPRATE};
 use crate::multicast::UdpSender;
 use crate::rtp::{Encoding, RtpSender};
@@ -349,6 +349,7 @@ impl SecondaryFilter {
         high: f32,
         kaiser: f32,
         blocktime: f64,
+        isb: bool,
     ) -> Option<Self> {
         let blocking = blocking.abs().max(1);
         let blocksize = ((blocking as f64 * out_rate * blocktime).round() as usize).max(8);
@@ -362,6 +363,7 @@ impl SecondaryFilter {
         let out_points = spec.output_points(blocksize)?;
         let mut output = FilterOutput::with_len(spec, blocksize, out_points, out_rate);
         output.set_filter(low, high, kaiser);
+        output.isb = isb;
         Some(Self {
             input,
             output,
@@ -408,16 +410,19 @@ pub struct ChannelRuntime {
     pub packets: u64,
     pub packets_in: u64,
     pub errors: u64,
+    pub filter_drops: i32,
     pub clocktime: i64,
     pub tag: u64,
     pub update: i32,
     pub filter_rate: f64,
     pub input_rate: f64,
+    pub blocktime: f64,
     pub last_shift: i32,
     pub last_fine: f64,
     pub last_n0: f32,
     pub output_power: f32,
     pub silence: bool,
+    was_silent: bool,
     pub started: bool,
     pub lifetime: i64,
     pub deleted: bool,
@@ -431,13 +436,22 @@ pub struct ChannelRuntime {
 
 impl ChannelRuntime {
     pub fn new(
-        cfg: ChannelConfig,
+        mut cfg: ChannelConfig,
         ssrc: u32,
         spec: &InputSpec,
         blocktime: f64,
         frontend: &FrontendStatus,
         iface: Option<&str>,
     ) -> Result<Self> {
+        // modes.c ignores a channel sample rate above the front-end rate.
+        if cfg.demod != DemodType::Wfm && cfg.samprate as f64 > frontend.samprate {
+            cfg.samprate = crate::modes::round_samprate(
+                frontend.samprate.max(1000.0) as u32,
+                blocktime,
+                spec.overlap,
+            )
+            .max(1000);
+        }
         // WFM always runs its downconverter at the composite rate (256 kHz)
         // and does its own filter-bank decimation to 48 kHz audio.
         let filter_rate = match cfg.demod {
@@ -464,6 +478,7 @@ impl ChannelRuntime {
                 upper,
                 cfg.kaiser_beta,
                 blocktime,
+                cfg.independent_sideband,
             );
             if sec.is_some() {
                 // Widen the main filter so its skirts don't cut into the
@@ -498,7 +513,7 @@ impl ChannelRuntime {
         filter2: Option<SecondaryFilter>,
         demod: Demod,
         audio_rate: u32,
-        _blocktime: f64,
+        blocktime: f64,
         frontend: &FrontendStatus,
         iface: Option<&str>,
     ) -> Result<Self> {
@@ -545,6 +560,7 @@ impl ChannelRuntime {
             spec,
             filter_rate,
             input_rate: frontend.samprate,
+            blocktime,
             filter,
             filter2,
             demod,
@@ -562,6 +578,7 @@ impl ChannelRuntime {
             packets: 0,
             packets_in: 0,
             errors: 0,
+            filter_drops: 0,
             clocktime: 0,
             tag: 0,
             update: cfg.update,
@@ -570,6 +587,7 @@ impl ChannelRuntime {
             last_n0: f32::NAN,
             output_power: f32::NAN,
             silence: true,
+            was_silent: false,
             started: false,
             lifetime,
             deleted: false,
@@ -644,12 +662,18 @@ impl ChannelRuntime {
         } else {
             baseband
         };
+        let n0 = estimate_noise_density_shifted(
+            &frame.spectrum,
+            self.filter.shift,
+            self.filter.out_points,
+            self.spec.input_real,
+            self.input_rate,
+        );
         if !self.last_n0.is_finite() || self.last_n0 <= 0.0 {
-            self.last_n0 = estimate_noise_density(&frame.spectrum, self.input_rate, 1.0);
+            self.last_n0 = n0;
         } else {
-            let n = estimate_noise_density(&frame.spectrum, self.filter_rate, 1.0);
-            let alpha = 1.0 - (-(0.02f32) / 0.2).exp();
-            self.last_n0 += alpha * (n - self.last_n0);
+            let alpha = 1.0 - (-(self.blocktime as f32) / 0.2).exp();
+            self.last_n0 += alpha * (n0 - self.last_n0);
         }
         let block = self.demod.process(&baseband, self.last_n0);
         if let Some(decoder) = &mut self.decoder {
@@ -721,12 +745,11 @@ impl ChannelRuntime {
         } else {
             encode_pcm(samples, self.cfg.encoding, &mut payload);
         }
-        self.rtp.packet(
-            &payload,
-            timestamp_samples,
-            silent && self.packets == 0,
-            &mut self.data_packet,
-        );
+        // RTP marker marks the first packet after a muted/silent period.
+        let marker = self.was_silent && !silent;
+        self.was_silent = silent;
+        self.rtp
+            .packet(&payload, timestamp_samples, marker, &mut self.data_packet);
         if let Err(e) = out.send(&self.data_packet) {
             self.errors += 1;
             return Err(Error::Io(e));
@@ -801,7 +824,11 @@ impl ChannelRuntime {
             hangtime: self.cfg.hangtime,
             threshold: self.cfg.threshold,
             recovery_rate: self.cfg.recovery_rate,
-            gain: self.cfg.gain,
+            gain: if stats.gain.is_finite() {
+                stats.gain
+            } else {
+                self.cfg.gain
+            },
             headroom: self.cfg.headroom,
             independent_sideband: self.cfg.independent_sideband,
             filter2: self.cfg.filter2,
@@ -835,7 +862,7 @@ impl ChannelRuntime {
             rtp_timesnap: self.rtp.timestamp,
             data_packets: self.packets,
             metadata_packets: self.packets_in,
-            filter_drops: 0,
+            filter_drops: self.filter_drops,
             status_interval: self.update,
             opus_bitrate: self.cfg.opus_bitrate,
             opus_bandwidth: self.cfg.opus_bandwidth,
@@ -851,15 +878,18 @@ impl ChannelRuntime {
     /// Apply a command; returns true when the channel should be restarted.
     pub fn apply(&mut self, cmd: ChannelCommand, blocktime: f64) -> bool {
         match cmd {
-            ChannelCommand::SetFrequency(f) => self.cfg.freq = f,
+            ChannelCommand::SetFrequency(f) => self.cfg.freq = f.abs(),
             ChannelCommand::SetShift(f) => {
                 self.cfg.shift = f;
+                // The post-demod shift NCO lives in the demodulator.
+                return true;
             }
             ChannelCommand::SetFirstLo(f) => {
-                self.cfg.freq = f;
+                self.cfg.freq = f.abs();
             }
             ChannelCommand::SetSamprate(s) => {
-                self.cfg.samprate = crate::modes::round_samprate(s, blocktime, 5).max(1000);
+                self.cfg.samprate =
+                    crate::modes::round_samprate(s, blocktime, self.spec.overlap).max(1000);
                 self.filter_rate = self.cfg.samprate as f64;
                 self.audio_rate = if self.cfg.demod == DemodType::Wfm {
                     WFM_OUTPUT_SAMPRATE
@@ -921,6 +951,8 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetGainDb(x) => {
                 self.cfg.gain = crate::util::dB2voltage(x);
+                // Matches decode_status.c: changing gain turns AGC off.
+                self.cfg.agc = false;
                 return true;
             }
             ChannelCommand::SetHeadroomDb(x) => {
@@ -952,7 +984,7 @@ impl ChannelRuntime {
                 return true;
             }
             ChannelCommand::SetPllBw(v) => {
-                self.cfg.pll_bw = v;
+                self.cfg.pll_bw = v.abs();
                 return true;
             }
             ChannelCommand::SetEnvelope(v) => {
@@ -1035,7 +1067,15 @@ impl ChannelRuntime {
         frontend: &FrontendStatus,
         iface: Option<&str>,
     ) -> Result<()> {
-        let fresh = ChannelRuntime::new(
+        let tag = self.tag;
+        let packets_in = self.packets_in;
+        let clocktime = self.clocktime;
+        let lifetime = self.lifetime;
+        let was_silent = self.was_silent;
+        let samples = self.samples;
+        let packets = self.packets;
+        let errors = self.errors;
+        let mut fresh = ChannelRuntime::new(
             self.cfg.clone(),
             self.ssrc,
             spec,
@@ -1043,6 +1083,12 @@ impl ChannelRuntime {
             frontend,
             iface,
         )?;
+        // Keep RTP sequence/timestamp continuous across a demod restart.
+        fresh.rtp.seq = self.rtp.seq;
+        fresh.rtp.timestamp = self.rtp.timestamp;
+        fresh.rtp.init = self.rtp.init;
+        fresh.rtp.packets = self.rtp.packets;
+        fresh.rtp.bytes = self.rtp.bytes;
         self.filter = fresh.filter;
         self.filter2 = fresh.filter2;
         self.spec = fresh.spec;
@@ -1062,6 +1108,14 @@ impl ChannelRuntime {
         self.last_shift = i32::MIN;
         self.last_fine = f64::NAN;
         self.spectrum = SpectrumStatus::default();
+        self.tag = tag;
+        self.packets_in = packets_in;
+        self.clocktime = clocktime;
+        self.lifetime = lifetime;
+        self.was_silent = was_silent;
+        self.samples = samples;
+        self.packets = packets;
+        self.errors = errors;
         Ok(())
     }
 }
@@ -1077,7 +1131,7 @@ mod secondary_tests {
 
     #[test]
     fn filter2_outputs_at_the_main_rate() {
-        let mut sec = SecondaryFilter::new(12_000.0, 4, -200.0, 200.0, 11.0, 0.02).unwrap();
+        let mut sec = SecondaryFilter::new(12_000.0, 4, -200.0, 200.0, 11.0, 0.02, false).unwrap();
         assert_eq!(sec.input.block_len, 960);
         let block = vec![Complex32::new(0.0, 0.0); 240];
         let mut outputs = 0;

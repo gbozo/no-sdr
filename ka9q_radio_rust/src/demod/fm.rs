@@ -115,13 +115,23 @@ impl FmDemod {
         } else {
             f32::INFINITY
         };
+        // C uses the cheap power/N0 estimate while the channel is closed, and
+        // the Rice-distribution amplitude-variance estimator otherwise.
+        let snr = if self.snr_squelch
+            || (self.squelch_state <= 0 && snr_simple < self.squelch_close_threshold)
+        {
+            snr_simple
+        } else {
+            fm_amplitude_snr(baseband)
+        };
+        self.stats.fm_snr = snr.max(0.0);
 
         // Squelch hysteresis.
         let max_state = self.squelch_tail + 5;
-        if snr_simple >= self.squelch_open_threshold {
+        if snr >= self.squelch_open_threshold {
             self.squelch_state = max_state;
         } else if self.squelch_state > 0
-            && (snr_simple < self.squelch_close_threshold || self.squelch_state < max_state)
+            && (snr < self.squelch_close_threshold || self.squelch_state < max_state)
         {
             self.squelch_state -= 1;
         }
@@ -267,6 +277,7 @@ impl FmDemod {
 
         let gain = 2.0 * self.headroom * self.fs as f32 / self.bw.max(1.0);
         self.output_gain = gain;
+        self.stats.gain = gain;
         let mut energy = 0.0f32;
         for x in out.iter_mut() {
             let s = gain * *x;
@@ -276,7 +287,6 @@ impl FmDemod {
         self.stats.output_power = energy / n as f32;
         self.stats.output_samples = self.stats.output_samples.wrapping_add(n as u64);
         self.stats.squelch_open = self.squelch_state == max_state;
-        self.stats.fm_snr = snr_simple;
         DemodBlock {
             samples: out,
             channels: 1,
@@ -290,6 +300,109 @@ impl FmDemod {
 
     pub fn set_devmax(&mut self, hz: f32) {
         self.devmax = hz;
+    }
+}
+
+/// Amplitude-variance SNR estimator (C `fm_snr()` + `xi()`).
+fn fm_amplitude_snr(baseband: &[Complex32]) -> f32 {
+    let n = baseband.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut amplitudes = Vec::with_capacity(n);
+    let mut avg = 0.0f32;
+    for z in baseband {
+        let a = z.norm_sqr().sqrt();
+        amplitudes.push(a);
+        avg += a;
+    }
+    avg /= n as f32;
+    let mut variance = 0.0f32;
+    for a in &amplitudes {
+        let d = a - avg;
+        variance += d * d;
+    }
+    if variance <= 0.0 {
+        return f32::INFINITY;
+    }
+    let r = avg * avg * (n as f32 - 1.0) / variance;
+    fm_snr_from_rice(r)
+}
+
+fn fm_snr_from_rice(r: f32) -> f32 {
+    if r <= std::f32::consts::PI / (4.0 - std::f32::consts::PI) {
+        return 0.0;
+    }
+    if r > 100.0 {
+        return r;
+    }
+    let mut thetasq = r;
+    for _ in 0..10 {
+        let old = thetasq;
+        thetasq = xi(thetasq) * (1.0 + r) - 2.0;
+        if (thetasq - old).abs() <= 0.01 {
+            break;
+        }
+    }
+    thetasq
+}
+
+fn xi(thetasq: f32) -> f32 {
+    let a = 0.25 * thetasq;
+    let t = (2.0 + thetasq) * bessel_i0(a) + thetasq * bessel_i1(a);
+    let t = t * t;
+    2.0 + thetasq - (0.125 * std::f32::consts::PI) * (-0.5 * thetasq).exp() * t
+}
+
+/// Modified Bessel I0, Abramowitz & Stegun 9.8.1/9.8.2.
+fn bessel_i0(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 3.75 {
+        let t = (x / 3.75) * (x / 3.75);
+        1.0 + t
+            * (3.515_622_9
+                + t * (3.089_942_4
+                    + t * (1.206_749_2 + t * (0.265_973_2 + t * (0.036_076_8 + t * 0.004_581_3)))))
+    } else {
+        let y = 3.75 / ax;
+        (ax.exp() / ax.sqrt())
+            * (0.398_942_28
+                + y * (0.013_285_92
+                    + y * (0.002_253_19
+                        + y * (-0.001_575_65
+                            + y * (0.009_162_81
+                                + y * (-0.020_577_06
+                                    + y * (0.026_355_37
+                                        + y * (-0.016_476_33 + y * 0.003_923_77))))))))
+    }
+}
+
+/// Modified Bessel I1, Abramowitz & Stegun 9.8.3/9.8.4.
+fn bessel_i1(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 3.75 {
+        let t = (x / 3.75) * (x / 3.75);
+        x * (0.5
+            + t * (0.878_905_94
+                + t * (0.514_988_69
+                    + t * (0.150_849_34
+                        + t * (0.026_587_33 + t * (0.003_015_32 + t * 0.000_324_11))))))
+    } else {
+        let y = 3.75 / ax;
+        let v = (ax.exp() / ax.sqrt())
+            * (0.398_942_28
+                + y * (-0.039_880_24
+                    + y * (-0.003_620_18
+                        + y * (0.001_638_01
+                            + y * (-0.010_315_55
+                                + y * (0.022_829_67
+                                    + y * (-0.028_953_12
+                                        + y * (0.017_876_33 + y * (-0.004_200_59)))))))));
+        if x < 0.0 {
+            -v
+        } else {
+            v
+        }
     }
 }
 

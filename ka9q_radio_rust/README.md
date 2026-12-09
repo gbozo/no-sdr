@@ -163,9 +163,11 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
   `fft-gen` tool measures the same sizes and writes `fft.log`.
 * Audio playback is delegated to a player (`monitor --exec 'aplay ...'`) or a
   WAV file instead of linking PortAudio.
-* APRS/AX.25, JT65/JT9, WSPR and the other specialised external decoders from
-  the C `aux/` tree are not part of this port yet.  The core decoder and
-  multicast plumbing they need are in place.
+* WFM does not yet implement the pilot-presence mono/stereo switch or the
+  power-squelch state machine.
+* RTCP/SAP background threads and the output queue/`maxdelay` pacing are not
+  implemented.
+* Front-end gain/attenuation TLV commands are not decoded yet.
 
 See [PORTING.md](PORTING.md) for a file-by-file map from the C sources.
 
