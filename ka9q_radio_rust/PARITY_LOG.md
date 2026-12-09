@@ -50,6 +50,8 @@ Working rules for this pass:
 - `02d72d4` powers spectrum CSV, RTP gap padding, packetd SSRC/rate.
 - `294fe04` Soapy/native front-end parity, IF-power scaling.
 - `ad45594` direct sampling/offset tuning at startup.
+- `046523a` linear AGC, FM PLL, spectrum window/scale parity.
+- `d81c92b` zero-frequency mute + pcmcat byte order.
 
 ## Open items
 
@@ -61,8 +63,8 @@ Working rules for this pass:
 3. Tools: `powers` now has the rtl_power CSV mode; remaining gaps are SSM
    source joins, exact ring averaging and legacy multicast filtering.
    `pcmrecord` is still 16-bit WAV only (no Ogg Opus/segmentation/raw modes),
-   `metadump`/`control` remain simplified CLIs, and `pcmcat` still writes
-   S16LE and ignores `-b` byte swapping.
+   and `metadump`/`control` remain simplified CLIs.  `pcmcat -b` now selects
+   byte order.
 4. Front-end backends: Soapy sample-rate range snapping, per-element gain,
    and scale_AD gaincal are incomplete; several index/step-gain drivers need
    driver-specific tables.  `if_power_max` is tracked but not on the wire.
@@ -70,4 +72,6 @@ Working rules for this pass:
    rate changes are not handled.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
    full reorder/resequence queues are not.
-7. Tests: expand parity-focused coverage for config expansion and tools.
+7. Spectrum wideband still lacks negative-shift spectrum inversion and a true
+   raw-A/D ring; `avg_limit` uses available history rather than clamping.
+8. Tests: expand parity-focused coverage for config expansion and tools.
