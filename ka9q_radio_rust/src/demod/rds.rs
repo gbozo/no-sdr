@@ -107,6 +107,8 @@ pub struct RdsData {
     pub ptyn: String,
     /// Enhanced Other Networks entries from group 14A.
     pub eon: Vec<EonEntry>,
+    /// Open Data Application registrations from group 3A.
+    pub oda: Vec<OdaEntry>,
     pub synced: bool,
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
@@ -122,28 +124,55 @@ impl RdsData {
     pub fn af_frequencies_mhz(&self) -> Vec<f32> {
         decode_af_frequencies(&self.af)
     }
+
+    /// ODA application id assigned to a group type code, if any.
+    pub fn oda_app_for(&self, group: u8) -> Option<u16> {
+        self.oda
+            .iter()
+            .find(|entry| entry.group == group)
+            .map(|entry| entry.app_id)
+    }
 }
 
 fn decode_af_frequencies(codes: &[u8]) -> Vec<f32> {
+    // AF code 1 is 87.6 MHz; code 204 is 107.9 MHz.
     codes
         .iter()
-        .map(|&code| ((87.6 + code as f32 * 0.1) * 10.0).round() / 10.0)
+        .map(|&code| ((87.5 + code as f32 * 0.1) * 10.0).round() / 10.0)
         .collect()
 }
 
 /// One Enhanced Other Networks entry (group 14A).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EonEntry {
     pub pi: u16,
     pub tp: bool,
     pub ps: String,
     /// Mapped AF channel codes (1..=204); see [`EonEntry::af_frequencies_mhz`].
     pub af: Vec<u8>,
+    /// Mapped FM frequencies from variants 5-9 (channel codes 1..=204).
+    pub mapped_frequencies: Vec<u8>,
+    pub has_linkage: bool,
+    pub linkage_set: Option<u16>,
+    pub pty: Option<u8>,
+    pub ta: bool,
+    pub pin: Option<RdsProgrammeItem>,
+    pub broadcaster_data: Option<u16>,
 }
 
 impl EonEntry {
     pub fn af_frequencies_mhz(&self) -> Vec<f32> {
         decode_af_frequencies(&self.af)
+    }
+
+    pub fn mapped_frequencies_mhz(&self) -> Vec<f32> {
+        decode_af_frequencies(&self.mapped_frequencies)
+    }
+
+    pub fn pty_name(&self) -> &'static str {
+        self.pty
+            .and_then(|pty| PTY_NAMES.get(pty as usize).copied())
+            .unwrap_or("None")
     }
 }
 
@@ -153,6 +182,26 @@ pub struct RdsProgrammeItem {
     pub day: u8,
     pub hour: u8,
     pub minute: u8,
+}
+
+/// One Open Data Application registration from group 3A and the most recent
+/// payload seen in the assigned group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OdaEntry {
+    /// Group type code: `(group_number << 1) | version_b`.
+    pub group: u8,
+    /// Application identifier from block D.
+    pub app_id: u16,
+    /// Application-specific message bits from block C.
+    pub message: u16,
+    pub last_data: Option<OdaPayload>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OdaPayload {
+    pub block_b: u16,
+    pub block_c: Option<u16>,
+    pub block_d: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -379,6 +428,13 @@ struct EonState {
     ps_buf: [u8; 8],
     ps: String,
     af: Vec<u8>,
+    mapped_frequencies: Vec<u8>,
+    has_linkage: bool,
+    linkage_set: Option<u16>,
+    pty: Option<u8>,
+    ta: bool,
+    pin: Option<RdsProgrammeItem>,
+    broadcaster_data: Option<u16>,
 }
 
 struct Pipeline {
@@ -483,6 +539,7 @@ impl Pipeline {
         self.data.pin = None;
         self.data.ptyn.clear();
         self.data.eon.clear();
+        self.data.oda.clear();
         self.data.clock = None;
         self.missing_pi = 0;
     }
@@ -521,12 +578,15 @@ impl Pipeline {
 
         self.data.tp = tp;
         self.data.pty = pty;
-        self.data.last_group = Some((group_type << 1) | version);
+        let group_code = (group_type << 1) | version;
+        self.data.last_group = Some(group_code);
+        self.capture_oda_data(group_code, b, c, d);
 
         match (group_type, version) {
             (0, _) => self.parse_group0(b, c, d),
             (1, _) => self.parse_group1(version, c, d),
             (2, _) => self.parse_group2(b, version, c, d),
+            (3, 0) => self.parse_group3a(b, c, d),
             (4, 0) => self.parse_group4a(b, c, d),
             (10, 0) => self.parse_group10a(b, c, d),
             (14, 0) => self.parse_group14a(b, c, d),
@@ -603,6 +663,36 @@ impl Pipeline {
         }
     }
 
+    fn parse_group3a(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
+        let (c, d) = match (c, d) {
+            (Some(c), Some(d)) => (c, d),
+            _ => return,
+        };
+        let group = (b & 0x1f) as u8;
+        if let Some(entry) = self.data.oda.iter_mut().find(|entry| entry.group == group) {
+            entry.app_id = d;
+            entry.message = c;
+        } else {
+            self.data.oda.push(OdaEntry {
+                group,
+                app_id: d,
+                message: c,
+                last_data: None,
+            });
+            self.data.oda.sort_by_key(|entry| entry.group);
+        }
+    }
+
+    fn capture_oda_data(&mut self, group: u8, b: u16, c: Option<u16>, d: Option<u16>) {
+        if let Some(entry) = self.data.oda.iter_mut().find(|entry| entry.group == group) {
+            entry.last_data = Some(OdaPayload {
+                block_b: b,
+                block_c: c,
+                block_d: d,
+            });
+        }
+    }
+
     fn parse_group1(&mut self, version: u8, c: Option<u16>, d: Option<u16>) {
         if version == 0 {
             if let Some(c) = c {
@@ -618,16 +708,11 @@ impl Pipeline {
         }
 
         if let Some(d) = d {
-            if d == 0 {
-                self.data.pin = None;
+            self.data.pin = if d == 0 {
+                None
             } else {
-                let day = ((d >> 11) & 0x1f) as u8;
-                let hour = ((d >> 6) & 0x1f) as u8;
-                let minute = (d & 0x3f) as u8;
-                if (1..=31).contains(&day) && hour <= 24 && minute <= 59 {
-                    self.data.pin = Some(RdsProgrammeItem { day, hour, minute });
-                }
-            }
+                decode_programme_item(d).or(self.data.pin)
+            };
         }
     }
 
@@ -657,6 +742,34 @@ impl Pipeline {
                         }
                     }
                 }
+                5..=9 => {
+                    // One mapped FM frequency per variant, low byte.
+                    let code = c as u8;
+                    if (1..=204).contains(&code) && !entry.mapped_frequencies.contains(&code) {
+                        entry.mapped_frequencies.push(code);
+                    }
+                }
+                12 => {
+                    entry.has_linkage = (c & 0x8000) != 0;
+                    let lsn = c & 0x0fff;
+                    entry.linkage_set = if entry.has_linkage && lsn != 0 {
+                        Some(lsn)
+                    } else {
+                        None
+                    };
+                }
+                13 => {
+                    entry.pty = Some(((c >> 11) & 0x1f) as u8);
+                    entry.ta = (c & 1) != 0;
+                }
+                14 => {
+                    entry.pin = if c == 0 {
+                        None
+                    } else {
+                        decode_programme_item(c).or(entry.pin)
+                    };
+                }
+                15 => entry.broadcaster_data = Some(c),
                 _ => {}
             }
         }
@@ -669,6 +782,13 @@ impl Pipeline {
                 tp: e.tp,
                 ps: e.ps.clone(),
                 af: e.af.clone(),
+                mapped_frequencies: e.mapped_frequencies.clone(),
+                has_linkage: e.has_linkage,
+                linkage_set: e.linkage_set,
+                pty: e.pty,
+                ta: e.ta,
+                pin: e.pin,
+                broadcaster_data: e.broadcaster_data,
             })
             .collect();
         list.sort_by_key(|e| e.pi);
@@ -782,6 +902,22 @@ const RDS_HIGH: [char; 128] = [
     'ŀ', 'Ã', 'Å', 'Æ', 'Œ', 'ŷ', 'Ý', 'Õ', 'Ø', 'Þ', 'Ŋ', 'Ŕ', 'Ć', 'Ś', 'Ź', 'Ŧ', 'ð', 'ã', 'å',
     'æ', 'œ', 'ŵ', 'ý', 'õ', 'ø', 'þ', 'ŋ', 'ŕ', 'ć', 'ś', 'ź', 'ŧ', ' ',
 ];
+
+/// Decode the 16-bit programme item number: day (5 bits), hour (5 bits),
+/// minute (6 bits).  Zero means "no PIN".
+fn decode_programme_item(pin: u16) -> Option<RdsProgrammeItem> {
+    if pin == 0 {
+        return None;
+    }
+    let day = ((pin >> 11) & 0x1f) as u8;
+    let hour = ((pin >> 6) & 0x1f) as u8;
+    let minute = (pin & 0x3f) as u8;
+    if (1..=31).contains(&day) && hour <= 24 && minute <= 59 {
+        Some(RdsProgrammeItem { day, hour, minute })
+    } else {
+        None
+    }
+}
 
 /// Translate one RDS character-set byte to Unicode.
 fn rds_char(b: u8) -> char {
@@ -1132,7 +1268,7 @@ mod tests {
         assert_eq!(pipeline.data.ps, "TESTFM");
         assert_eq!(pipeline.data.di, 0b0010); // d1 from segment 2
         assert_eq!(pipeline.data.af, vec![95, 100]);
-        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![97.1, 97.6]);
+        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![97.0, 97.5]);
         assert!(pipeline.data.tp);
         assert_eq!(pipeline.data.pty, 10);
         assert_eq!(pipeline.data.last_group, Some(0));
@@ -1170,7 +1306,7 @@ mod tests {
         ];
         feed_group(&mut pipeline, &group);
         assert_eq!(pipeline.data.af, vec![1, 2]);
-        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![87.7, 87.8]);
+        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![87.6, 87.7]);
     }
 
     #[test]
@@ -1431,11 +1567,102 @@ mod tests {
         assert!(eon.tp);
         assert_eq!(eon.ps, "OTHER");
         assert_eq!(eon.af, vec![95, 100]);
-        assert_eq!(eon.af_frequencies_mhz(), vec![97.1, 97.6]);
+        assert_eq!(eon.af_frequencies_mhz(), vec![97.0, 97.5]);
 
         // A new station clears accumulated EON state.
         feed_group(&mut pipeline, &group0(0x9999, 0, b"AB", None, false));
         assert!(pipeline.data.eon.is_empty());
+    }
+
+    #[test]
+    fn eon_14a_decodes_remaining_variants() {
+        let mut pipeline = Pipeline::new(0.0);
+        let feed_variant = |pipeline: &mut Pipeline, variant: u16, c: u16| {
+            let group = vec![
+                (0x1234, Offset::A),
+                (block_b(14, 0, false, 0, (1 << 4) | variant), Offset::B),
+                (c, Offset::C),
+                (0x4321, Offset::D),
+            ];
+            feed_group(pipeline, &group);
+        };
+
+        feed_variant(&mut pipeline, 5, 95);
+        feed_variant(&mut pipeline, 6, 100);
+        feed_variant(&mut pipeline, 12, 0x8123);
+        feed_variant(&mut pipeline, 13, (5u16 << 11) | 1);
+        let pin = (12u16 << 11) | (13u16 << 6) | 45;
+        feed_variant(&mut pipeline, 14, pin);
+        feed_variant(&mut pipeline, 15, 0xbeef);
+
+        assert_eq!(pipeline.data.eon.len(), 1);
+        let eon = &pipeline.data.eon[0];
+        assert_eq!(eon.mapped_frequencies, vec![95, 100]);
+        assert_eq!(eon.mapped_frequencies_mhz(), vec![97.0, 97.5]);
+        assert!(eon.has_linkage);
+        assert_eq!(eon.linkage_set, Some(0x123));
+        assert_eq!(eon.pty, Some(5));
+        assert_eq!(eon.pty_name(), "Education");
+        assert!(eon.ta);
+        assert_eq!(
+            eon.pin,
+            Some(RdsProgrammeItem {
+                day: 12,
+                hour: 13,
+                minute: 45,
+            })
+        );
+        assert_eq!(eon.broadcaster_data, Some(0xbeef));
+    }
+
+    #[test]
+    fn oda_3a_registers_group_and_captures_data() {
+        let mut pipeline = Pipeline::new(0.0);
+        // 3A: assign group 11A (type code 22) to application 0x4BD7.
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(3, 0, false, 0, 22), Offset::B),
+            (0x1234, Offset::C),
+            (0x4bd7, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+
+        assert_eq!(pipeline.data.oda.len(), 1);
+        let oda = &pipeline.data.oda[0];
+        assert_eq!(oda.group, 22);
+        assert_eq!(oda.app_id, 0x4bd7);
+        assert_eq!(oda.message, 0x1234);
+        assert!(oda.last_data.is_none());
+        assert_eq!(pipeline.data.oda_app_for(22), Some(0x4bd7));
+
+        // A later 11A group records its raw ODA payload.
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(11, 0, false, 0, 0x1f), Offset::B),
+            (0xabcd, Offset::C),
+            (0xef01, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        let data = pipeline.data.oda[0].last_data.as_ref().unwrap();
+        assert_eq!(data.block_b, block_b(11, 0, false, 0, 0x1f));
+        assert_eq!(data.block_c, Some(0xabcd));
+        assert_eq!(data.block_d, Some(0xef01));
+
+        // Re-registering the same group updates the assignment and keeps data.
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(3, 0, false, 0, 22), Offset::B),
+            (0x5678, Offset::C),
+            (0x1234, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert_eq!(pipeline.data.oda[0].app_id, 0x1234);
+        assert_eq!(pipeline.data.oda[0].message, 0x5678);
+        assert!(pipeline.data.oda[0].last_data.is_some());
+
+        // New PI clears the ODA registry.
+        feed_group(&mut pipeline, &group0(0x9999, 0, b"AB", None, false));
+        assert!(pipeline.data.oda.is_empty());
     }
 
     #[test]
