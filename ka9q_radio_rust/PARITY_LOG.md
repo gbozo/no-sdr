@@ -47,6 +47,9 @@ Working rules for this pass:
 - `8206b3a` AFSK NRZI, GPS+18 s, channel/front-end commands.
 - `7c76bfa` status fields, presets, maxdelay/filter2, RDS/WFM details.
 - `30c3682` RDS EON/language/character tables.
+- `02d72d4` powers spectrum CSV, RTP gap padding, packetd SSRC/rate.
+- `294fe04` Soapy/native front-end parity, IF-power scaling.
+- `ad45594` direct sampling/offset tuning at startup.
 
 ## Open items
 
