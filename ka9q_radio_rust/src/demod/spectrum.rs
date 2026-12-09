@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{DemodBlock, DemodStats};
 use crate::dsp::fft::{next_fast_len, plan, FftPlan};
-use crate::dsp::filter::InputFrame;
+use crate::dsp::filter::{InputFrame, InputSpec};
 use crate::dsp::window::{make_window, noise_bandwidth, WindowType};
 use crate::modes::ChannelConfig;
 
@@ -17,6 +17,8 @@ pub struct SpectrumDemod {
     wideband: bool,
     plan: Arc<FftPlan>,
     input: Vec<Complex32>,
+    /// Recent time-domain input for wideband window averaging.
+    history: Vec<Complex32>,
     avg: Vec<f32>,
     avg_count: i32,
     avg_target: i32,
@@ -35,26 +37,76 @@ pub struct SpectrumDemod {
     blocktime: f64,
 }
 
+fn goodchoice(n: usize) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let mut k = n;
+    for p in [2usize, 3, 5, 7] {
+        while k % p == 0 {
+            k /= p;
+        }
+    }
+    let mut e11 = 0;
+    let mut e13 = 0;
+    while k % 11 == 0 {
+        k /= 11;
+        e11 += 1;
+    }
+    while k % 13 == 0 {
+        k /= 13;
+        e13 += 1;
+    }
+    k == 1 && e11 + e13 <= 1
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+fn lcm(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        (a / gcd(a, b)) * b
+    }
+}
+
 /// Compute the narrowband output FFT size/rate like spectrum.c
 /// `setup_narrowband()`.  Returns `None` for wideband mode.
 pub fn narrowband_setup(
     cfg: &ChannelConfig,
     blocktime: f64,
-    overlap: usize,
+    spec: &InputSpec,
 ) -> Option<(usize, u32)> {
     if cfg.spectrum_rbw <= 0.0
         || cfg.spectrum_rbw > cfg.spectrum_crossover
         || cfg.spectrum_bin_count <= 0
+        || blocktime <= 0.0
+        || spec.points == 0
     {
         return None;
     }
     let rbw = cfg.spectrum_rbw as f64;
     let margin = 400.0;
-    let mut fft_n = ((cfg.spectrum_bin_count as f64 + margin / rbw).ceil() as usize).max(64);
-    fft_n = next_fast_len(fft_n);
-    let rate =
-        crate::modes::round_samprate((fft_n as f64 * rbw).round() as u32, blocktime, overlap)
-            .max(1000);
+    let blockrate = (1.0 / blocktime).round() as u64;
+    let ratio = (spec.block_len as f64 * blockrate as f64 / spec.points as f64).round() as u64;
+    let samprate_base = lcm(blockrate, ratio);
+    if samprate_base == 0 {
+        return None;
+    }
+    let mut fft_n = (cfg.spectrum_bin_count as f64 + margin / rbw).round() as usize;
+    while fft_n < 65536
+        && (!goodchoice(fft_n) || ((fft_n as f64 * rbw).round() as u64) % samprate_base != 0)
+    {
+        fft_n += 1;
+    }
+    let rate = ((fft_n as f64 * rbw).round() as u32).max(1000);
     Some((fft_n, rate))
 }
 
@@ -82,6 +134,7 @@ impl SpectrumDemod {
             wideband: !narrowband,
             plan,
             input: Vec::with_capacity(fft_n),
+            history: Vec::new(),
             avg: vec![0.0; fft_n],
             avg_count: 0,
             avg_target: cfg.spectrum_avg.max(1),
@@ -111,6 +164,7 @@ impl SpectrumDemod {
 
     pub fn reset(&mut self) {
         self.input.clear();
+        self.history.clear();
         self.avg.fill(0.0);
         self.avg_count = 0;
         self.bins.clear();
@@ -153,7 +207,7 @@ impl SpectrumDemod {
                 let powers: Vec<f32> = self.avg.iter().map(|v| *v * inv).collect();
                 self.avg.fill(0.0);
                 self.avg_count = 0;
-                self.publish_powers(powers);
+                self.publish_block(powers);
                 self.rbw_actual = (self.fs / self.fft_n as f64) as f32;
             }
             self.input.drain(..hop);
@@ -168,7 +222,13 @@ impl SpectrumDemod {
     /// Analyze the shared front-end FFT.  This is the wideband path used by
     /// `SPECT_DEMOD`/`SPECT2_DEMOD`, so a spectrum channel sees the full
     /// front-end span instead of only its channel filter.
-    pub fn process_input(&mut self, frame: &InputFrame, shift: i32, input_rate: f64) {
+    pub fn process_input(
+        &mut self,
+        frame: &InputFrame,
+        shift: i32,
+        input_rate: f64,
+        input_real: bool,
+    ) {
         let n = frame.spectrum.len();
         if n < 8 {
             return;
@@ -182,7 +242,15 @@ impl SpectrumDemod {
             let fft_n = ((input_rate / self.rbw_override as f64).round() as usize)
                 .clamp(64, frame.block_len.max(64));
             if fft_n >= 32 {
-                self.wideband_powers(frame, shift, input_rate, fft_n);
+                let time = frame.time_domain();
+                self.history.extend_from_slice(&time);
+                let stride = (fft_n as f32 * (1.0 - self.overlap)) as usize;
+                let keep = fft_n + (self.avg_target.max(1) as usize - 1) * stride + fft_n;
+                if self.history.len() > keep + fft_n {
+                    let excess = self.history.len() - (keep + fft_n);
+                    self.history.drain(..excess);
+                }
+                self.wideband_powers(shift, input_rate, fft_n, input_real, frame.points);
                 return;
             }
         }
@@ -209,39 +277,76 @@ impl SpectrumDemod {
         self.rbw_actual = input_rate as f32 / group as f32;
     }
 
-    fn wideband_powers(&mut self, frame: &InputFrame, shift: i32, input_rate: f64, fft_n: usize) {
+    fn wideband_powers(
+        &mut self,
+        shift: i32,
+        input_rate: f64,
+        fft_n: usize,
+        input_real: bool,
+        points: usize,
+    ) {
         let want = self.bin_count.min(fft_n).max(8);
         let window = make_window(self.window_type, fft_n, self.shape);
-        let time = frame.time_domain();
+        let time = &self.history;
         if time.len() < fft_n {
             return;
         }
         let mut buf = vec![Complex32::new(0.0, 0.0); fft_n];
-        let start = time.len() - fft_n;
-        for i in 0..fft_n {
-            buf[i] = time[start + i] * window[i];
-        }
-        plan(fft_n).forward(&mut buf);
-        let gain = 1.0 / (fft_n as f32 * fft_n as f32);
-        let shift_fft = shift as i64 * fft_n as i64 / frame.points as i64;
+        let plan = plan(fft_n);
+        let gain = if input_real {
+            2.0 / (fft_n as f32 * fft_n as f32)
+        } else {
+            1.0 / (fft_n as f32 * fft_n as f32)
+        };
+        let shift_fft = shift as i64 * fft_n as i64 / points as i64;
         let mut powers = vec![0.0f32; want];
-        let half = fft_n as i64 / 2;
-        for (i, p) in powers.iter_mut().enumerate() {
-            let offset = if i < want / 2 {
-                i as i64
-            } else {
-                i as i64 - want as i64
-            };
-            let b = shift_fft + offset;
-            if b < -half || b >= (fft_n as i64 + 1) / 2 {
-                continue;
+        let hop = ((fft_n as f32 * (1.0 - self.overlap)) as usize).max(1);
+        let mut count = 0usize;
+        for iter in 0..self.avg_target.max(1) as usize {
+            let back = iter * hop;
+            if time.len() < fft_n + back {
+                break;
             }
-            let bin = if b < 0 { b + fft_n as i64 } else { b };
-            *p = buf[bin as usize].norm_sqr() * gain;
+            let start = time.len() - fft_n - back;
+            for i in 0..fft_n {
+                buf[i] = time[start + i] * window[i];
+            }
+            plan.forward(&mut buf);
+            let half = fft_n as i64 / 2;
+            for (i, p) in powers.iter_mut().enumerate() {
+                let offset = if i < want / 2 {
+                    i as i64
+                } else {
+                    i as i64 - want as i64
+                };
+                let b = shift_fft + offset;
+                if b < -half || b >= (fft_n as i64 + 1) / 2 {
+                    continue;
+                }
+                let bin = if b < 0 { b + fft_n as i64 } else { b };
+                *p += buf[bin as usize].norm_sqr() * gain;
+            }
+            count += 1;
         }
-        self.publish_powers(powers);
+        if count == 0 {
+            return;
+        }
+        if count > 1 {
+            let inv = 1.0 / count as f32;
+            for p in &mut powers {
+                *p *= inv;
+            }
+        }
+        self.publish_block(powers);
         self.fft_n = fft_n;
         self.rbw_actual = (input_rate / fft_n as f64) as f32;
+    }
+
+    fn publish_block(&mut self, powers: Vec<f32>) {
+        self.bins = powers;
+        self.bin_count = self.bins.len();
+        self.noise_bw = 1.0;
+        self.build_bytes();
     }
 
     fn publish_powers(&mut self, powers: Vec<f32>) {
@@ -350,7 +455,14 @@ mod tests {
             spectrum_avg: 1,
             ..Default::default()
         };
-        let (fft_n, rate) = narrowband_setup(&cfg, 0.02, 5).unwrap();
+        let spec = InputSpec {
+            block_len: 480,
+            impulse_len: 121,
+            points: 600,
+            overlap: 5,
+            input_real: false,
+        };
+        let (fft_n, rate) = narrowband_setup(&cfg, 0.02, &spec).unwrap();
         assert!(fft_n >= 256);
         assert!(rate > 0);
         let mut d = SpectrumDemod::new(&cfg, 0.02, rate);

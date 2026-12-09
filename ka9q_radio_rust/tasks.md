@@ -81,6 +81,11 @@
 - **Narrowband spectrum mode**: `resolution-bw <= crossover` now builds a
   downconverter at `~bin_count*rbw`, runs the channel filter, and produces
   windowed/averaged bins in C order with byte-spectrum rotation.
+- **Spectrum setup/FFT parity**: narrowband FFT size uses C's `goodchoice`
+  (2/3/5/7 plus at most one 11/13) and the block-rate/lcm output-rate
+  constraint.  Wideband keeps a time-domain history ring, averages
+  `spectrum-avg` overlapping windows from it, and uses the +3 dB real-input
+  gain.
 - **Status completeness**: channel packets now always include
   `OUTPUT_METADATA_PACKETS`, `OUTPUT_DATA_SOURCE_SOCKET` is populated from the
   actual RTP socket, and front-end IQ imbalance/phase are encoded when set.
@@ -99,9 +104,9 @@
 
 ### Remaining known differences
 
-- Spectrum analysis matches the C control surface and both wideband/narrowband
-  paths; exact `goodchoice`/lcm FFT-size search and raw-input ring averaging
-  remain approximations.
+- Spectrum analysis matches the C control surface, `goodchoice`/lcm setup,
+  bin ordering, and wideband/narrowband averaging; raw history is reconstructed
+  from contiguous blocks rather than the front-end A/D ring.
 - Ring-lap drops skip to the newest block instead of emitting a zero block.
 - `RF_GAIN`/`RF_ATTEN` are decoded and routed, but attenuation depends on the
   backend source supporting it.

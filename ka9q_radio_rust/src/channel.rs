@@ -512,7 +512,7 @@ impl ChannelRuntime {
         // and does its own filter-bank decimation to 48 kHz audio.  Narrowband
         // spectrum mode chooses its output rate from bin_count * rbw.
         let spectrum_nb = if cfg.demod == DemodType::Spectrum {
-            crate::demod::spectrum::narrowband_setup(&cfg, blocktime, spec.overlap)
+            crate::demod::spectrum::narrowband_setup(&cfg, blocktime, spec)
         } else {
             None
         };
@@ -719,7 +719,7 @@ impl ChannelRuntime {
                 s.process(&baseband, self.last_n0);
             } else {
                 let shift = self.filter.shift;
-                s.process_input(frame, shift, self.input_rate);
+                s.process_input(frame, shift, self.input_rate, self.spec.input_real);
             }
             self.spectrum.window = self.cfg.spectrum_window;
             self.spectrum.rbw = s.rbw();
