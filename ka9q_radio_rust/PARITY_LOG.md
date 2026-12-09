@@ -46,6 +46,7 @@ Working rules for this pass:
 - `8a6516b` tool status/payload handling.
 - `8206b3a` AFSK NRZI, GPS+18 s, channel/front-end commands.
 - `7c76bfa` status fields, presets, maxdelay/filter2, RDS/WFM details.
+- `30c3682` RDS EON/language/character tables.
 
 ## Open items
 
