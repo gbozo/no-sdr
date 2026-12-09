@@ -6,8 +6,17 @@ use std::sync::Arc;
 use super::{DemodBlock, DemodStats};
 use crate::dsp::fft::{next_fast_len, plan, FftPlan};
 use crate::dsp::filter::{InputFrame, InputSpec};
-use crate::dsp::window::{make_window, noise_bandwidth, WindowType};
+use crate::dsp::window::{make_window_periodic, noise_bandwidth, normalize_coherent, WindowType};
 use crate::modes::ChannelConfig;
+
+/// Build the analysis window the way `generate_window()` in spectrum.c does:
+/// periodic (length `n + 1` evaluated at `n` points) and normalized to unity
+/// coherent gain, so `sum(window) == n`.
+fn analysis_window(kind: WindowType, n: usize, shape: f32) -> Vec<f32> {
+    let mut w = make_window_periodic(kind, n, shape);
+    normalize_coherent(&mut w);
+    w
+}
 
 pub struct SpectrumDemod {
     fs: f64,
@@ -124,8 +133,9 @@ impl SpectrumDemod {
             let target_n = ((fs * blocktime * 8.0) as usize).clamp(256, 16384);
             next_fast_len(target_n)
         };
-        let window = make_window(cfg.spectrum_window, fft_n, cfg.spectrum_shape);
+        let window = analysis_window(cfg.spectrum_window, fft_n, cfg.spectrum_shape);
         let plan = plan(fft_n);
+        let noise_bw = noise_bandwidth(&window) * (fs as f32 / fft_n as f32);
         Self {
             fs,
             fft_n,
@@ -152,7 +162,7 @@ impl SpectrumDemod {
             shape: cfg.spectrum_shape,
             base: -150.0,
             step: 0.5,
-            noise_bw: 1.0,
+            noise_bw,
             stats: DemodStats::default(),
             blocktime,
         }
@@ -254,8 +264,16 @@ impl SpectrumDemod {
                 return;
             }
         }
-        let want = self.bin_count.min(n);
+        let want = self.bin_count.min(n).max(1);
         let group = (n / want).max(1);
+        // Bin powers use the same convention as spectrum.c: a full-scale
+        // complex tone reads 0 dB, i.e. the unnormalized DFT output is scaled
+        // by 1/N^2, doubled for a real front end to account for the implicit
+        // negative-frequency half that the display does not resolve.  Each
+        // reported bin is the *sum* of its group of FFT bins, so it carries the
+        // whole power of that sub-band.
+        let real_gain = if input_real { 2.0 } else { 1.0 };
+        let scale = real_gain / (n as f32 * n as f32);
         let mut powers = Vec::with_capacity(want);
         // Natural FFT order: DC, positive frequencies, then negative.
         for k in 0..want {
@@ -265,13 +283,13 @@ impl SpectrumDemod {
             for bin in &frame.spectrum[start..end] {
                 sum += bin.norm_sqr();
             }
-            powers.push(sum / (end - start).max(1) as f32);
+            powers.push(sum * scale);
         }
-        // A non-zero shift rotates the bins so the tuned carrier is at the
-        // centre of the reported span (useful for channel-scoped displays).
+        // A non-zero shift rotates the bins so output bin 0 is the tuned
+        // channel centre (the convention `wideband_poll()` uses in C).
         if shift != 0 {
-            let rot = (shift / group as i32).rem_euclid(want as i32) as usize;
-            powers.rotate_left(rot);
+            let rot = ((shift as f64 / group as f64).round() as i32).rem_euclid(want as i32);
+            powers.rotate_left(rot as usize);
         }
         self.publish_powers(powers);
         self.rbw_actual = input_rate as f32 / group as f32;
@@ -286,7 +304,7 @@ impl SpectrumDemod {
         points: usize,
     ) {
         let want = self.bin_count.min(fft_n).max(8);
-        let window = make_window(self.window_type, fft_n, self.shape);
+        let window = analysis_window(self.window_type, fft_n, self.shape);
         let time = &self.history;
         if time.len() < fft_n {
             return;
@@ -337,16 +355,24 @@ impl SpectrumDemod {
                 *p *= inv;
             }
         }
-        self.publish_block(powers);
         self.fft_n = fft_n;
+        self.window = window;
         self.rbw_actual = (input_rate / fft_n as f64) as f32;
+        self.publish_block(powers);
     }
 
     fn publish_block(&mut self, powers: Vec<f32>) {
         self.bins = powers;
         self.bin_count = self.bins.len();
-        self.noise_bw = 1.0;
+        self.update_noise_bw();
         self.build_bytes();
+    }
+
+    /// Per-bin noise bandwidth in Hz, as `generate_window()` computes it:
+    /// `sum(w^2) * rbw / fft_n` with a unity-coherent-gain window.
+    fn update_noise_bw(&mut self) {
+        let rbw = self.fs as f32 / self.fft_n.max(1) as f32;
+        self.noise_bw = noise_bandwidth(&self.window) * rbw;
     }
 
     fn publish_powers(&mut self, powers: Vec<f32>) {
@@ -370,21 +396,28 @@ impl SpectrumDemod {
         self.avg_count += 1;
         self.bins.copy_from_slice(&self.avg);
         self.bin_count = powers.len();
-        self.noise_bw = 1.0;
+        self.update_noise_bw();
         self.build_bytes();
     }
 
     fn build_bytes(&mut self) {
-        let mut max_db = -200.0f32;
-        let mut min_db = 200.0f32;
+        let mut max_power = 0.0f32;
+        let mut min_power = f32::INFINITY;
         for &p in &self.bins {
-            let db = crate::util::power2dB(p);
-            max_db = max_db.max(db);
-            min_db = min_db.min(db);
+            if p < min_power {
+                min_power = p;
+            }
+            if p > max_power {
+                max_power = p;
+            }
         }
-        self.base = if min_db.is_finite() { min_db } else { -200.0 };
-        // spectrum.c uses a 1/256 dB step.
-        self.step = ((max_db - self.base) / 256.0).max(0.01);
+        // spectrum.c only updates base/step when both extremes are positive,
+        // so a single exactly-zero bin doesn't collapse the byte range.
+        if max_power > 0.0 && min_power > 0.0 && min_power.is_finite() {
+            self.base = crate::util::power2dB(min_power);
+            // spectrum.c uses a 1/256 dB step across the observed range.
+            self.step = ((crate::util::power2dB(max_power) - self.base) / 256.0).max(0.01);
+        }
         self.byte_bins.clear();
         // encode_byte_data() starts at the most-negative bin (bin_count/2)
         // and wraps through DC to positive frequencies.
@@ -394,7 +427,6 @@ impl SpectrumDemod {
             let x = (crate::util::power2dB(p) - self.base) / self.step;
             x.round().clamp(0.0, 255.0) as u8
         }));
-        self.noise_bw = noise_bandwidth(&self.window);
     }
 
     pub fn stats(&self) -> DemodStats {
@@ -427,7 +459,7 @@ impl SpectrumDemod {
         if self.rbw_actual > 0.0 {
             self.rbw_actual
         } else {
-            (self.fs / self.fft_n as f64 * self.noise_bw as f64) as f32
+            (self.fs / self.fft_n.max(1) as f64) as f32
         }
     }
 
@@ -502,5 +534,129 @@ mod tests {
             }
         }
         assert!(!d.bins().is_empty());
+    }
+
+    fn narrowband_cfg() -> ChannelConfig {
+        ChannelConfig {
+            demod: DemodType::Spectrum,
+            samprate: 64000,
+            spectrum_rbw: 100.0,
+            spectrum_bin_count: 256,
+            spectrum_crossover: 200.0,
+            spectrum_avg: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Bin values use spectrum.c's scale: with the unity-coherent-gain window
+    /// and `1/(fft_n^2 * avg)` the unnormalized DFT, a full-scale complex tone
+    /// sitting on a bin reads 0 dB (power 1.0) and the reported noise
+    /// bandwidth is `ENBW_bins * rbw` Hz.
+    #[test]
+    fn narrowband_bin_scale_is_db_fs() {
+        let cfg = narrowband_cfg();
+        let fs = 64000.0f32;
+        let mut d = SpectrumDemod::new(&cfg, 0.02, 64000);
+        assert_eq!(d.fft_n(), 640);
+        assert!(d.is_narrowband());
+        let bin = 8usize;
+        let f = bin as f32 * 100.0;
+        let block: Vec<Complex32> = (0..640)
+            .map(|i| {
+                let a = std::f32::consts::TAU * f * i as f32 / fs;
+                Complex32::new(a.cos(), a.sin())
+            })
+            .collect();
+        d.process(&block, 0.0);
+        let bins = d.bins();
+        assert_eq!(bins.len(), 256);
+        assert!(
+            (bins[bin] - 1.0).abs() < 0.02,
+            "bin={} expected 1.0 (-0 dBFS)",
+            bins[bin]
+        );
+        // Periodic Hann: ENBW = 1.5 bins => 150 Hz at 100 Hz RBW.
+        assert!(
+            (d.noise_bw() - 150.0).abs() < 2.0,
+            "noise_bw={}",
+            d.noise_bw()
+        );
+        // encode_byte_data(): bytes run from the most negative bin (index
+        // bin_count/2), through DC, to the most positive.
+        let bytes = d.byte_bins();
+        assert_eq!(bytes.len(), 256);
+        let enc = |i: usize| -> u8 {
+            let x = (crate::util::power2dB(bins[i]) - d.base()) / d.step();
+            x.round().clamp(0.0, 255.0) as u8
+        };
+        for k in 0..256 {
+            assert_eq!(bytes[k], enc((128 + k) % 256), "byte {k}");
+        }
+        assert_eq!(bytes[128 + bin], 255, "loudest bin maps to 255");
+        assert_eq!(bytes[128], enc(0), "DC sits at byte 128");
+    }
+
+    fn tone_frame(points: usize, block_len: usize, bin: usize, amp: f32) -> InputFrame {
+        let mut spectrum = vec![Complex32::new(0.0, 0.0); points];
+        spectrum[bin] = Complex32::new(amp * points as f32, 0.0);
+        InputFrame {
+            jobnum: 0,
+            sample_index: 0,
+            block_len,
+            points,
+            spectrum,
+        }
+    }
+
+    /// The shared-FFT ("wideband, no explicit RBW") path reports the same dB
+    /// scale: group bins are summed and scaled by 1/N^2, so a full-scale tone
+    /// reads 1.0 and the reported bins add up to the total input power.
+    #[test]
+    fn shared_fft_bin_scale_is_db_fs() {
+        let cfg = ChannelConfig {
+            demod: DemodType::Spectrum,
+            samprate: 96000,
+            spectrum_bin_count: 256,
+            spectrum_avg: 1,
+            ..Default::default()
+        };
+        let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
+        assert!(!d.is_narrowband());
+        let points = 1024usize;
+        let frame = tone_frame(points, 512, 16, 1.0);
+        d.process_input(&frame, 0, 96000.0, false);
+        let bins = d.bins();
+        assert_eq!(bins.len(), 256);
+        let group = points / 256; // 4
+        let idx = 16 / group;
+        assert!(
+            (bins[idx] - 1.0).abs() < 0.01,
+            "bins[{idx}]={} expected 1.0",
+            bins[idx]
+        );
+        let total: f32 = bins.iter().sum();
+        assert!((total - 1.0).abs() < 0.01, "total power={total}");
+
+        // Real front end: a full-scale sine (peak amplitude 1) reads its mean
+        // square power, A^2/2, in the bin at +/-f (`gain = 2/N^2` in C).
+        let mut spectrum = vec![Complex32::new(0.0, 0.0); points];
+        spectrum[16] = Complex32::new(0.5 * points as f32, 0.0);
+        spectrum[points - 16] = Complex32::new(0.5 * points as f32, 0.0);
+        let frame = InputFrame {
+            jobnum: 0,
+            sample_index: 0,
+            block_len: 512,
+            points,
+            spectrum,
+        };
+        let mut d = SpectrumDemod::new(&cfg, 0.02, 96000);
+        d.process_input(&frame, 0, 96000.0, true);
+        let bins = d.bins();
+        assert!(
+            (bins[idx] - 0.5).abs() < 0.01,
+            "real bin {}={} expected 0.5",
+            idx,
+            bins[idx]
+        );
     }
 }

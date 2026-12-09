@@ -138,10 +138,12 @@ impl LinearDemod {
             }
             self.stats.pll_phase = self.pll.phase_radians() as f32;
             self.stats.pll_rotations = self.pll.rotations();
+            // C leaves this NaN when there is no quadrature component at all
+            // (`noise == 0`), which makes both lock comparisons false.
             self.stats.pll_snr = if noise_power > 0.0 {
                 (signal_power / noise_power - 1.0).max(0.0)
             } else {
-                f32::INFINITY
+                f32::NAN
             };
             if self.stats.pll_snr < self.squelch_close_threshold {
                 self.lock_count -= n as i64;
@@ -155,8 +157,9 @@ impl LinearDemod {
                     self.lock_count = self.lock_limit;
                     if !self.pll_lock() {
                         self.set_pll_lock(true);
+                        // C resets only the reported rotation count, not the
+                        // PLL's internal wrap counter.
                         self.stats.pll_rotations = 0;
-                        self.pll.wraps = 0;
                     }
                 }
             }
@@ -171,38 +174,12 @@ impl LinearDemod {
             self.shift_phase = mixdown(&mut buf, self.shift_phase, self.shift_increment);
         }
 
-        // AGC, operating on the block.
+        // AGC, operating on the block (`linear.c` lines 125-176).
         let mut gain_change = 1.0f64;
         if self.agc {
-            let bn = (self.bw * n0.max(0.0)).sqrt();
+            let bn = (self.bw * n0.max(0.0)).sqrt(); // noise amplitude
             let ampl = self.stats.bb_power.max(0.0).sqrt();
-            let mut peak_level = 0.0f32;
-            let slice = ((n as f64 * 0.002 / self.blocktime.max(1e-6)) as usize).max(1);
-            let mut i = 0;
-            while i + slice < n {
-                let e = super::linear::energy_slice(&buf[i..i + slice]);
-                if e > peak_level {
-                    peak_level = e;
-                }
-                i += slice;
-            }
-            peak_level = (peak_level / slice as f32).sqrt();
-            if peak_level * self.gain_state as f32 > std::f32::consts::SQRT_2 * self.headroom {
-                let newgain = std::f32::consts::SQRT_2 * self.headroom / peak_level.max(1e-30);
-                self.gain_state = newgain as f64;
-                self.hangcount = (0.08 * self.fs as f64) as i64;
-            } else if ampl * self.gain_state as f32 > self.headroom {
-                let newgain = self.headroom / ampl.max(1e-30);
-                gain_change = (newgain as f64 / self.gain_state).powf(1.0 / n as f64);
-                self.hangcount = (self.hangtime * self.fs as f32) as i64;
-            } else if bn * self.gain_state as f32 > self.threshold * self.headroom {
-                let newgain = self.threshold * self.headroom / bn.max(1e-30);
-                gain_change = (newgain as f64 / self.gain_state).powf(1.0 / n as f64);
-            } else if self.hangcount > 0 {
-                self.hangcount -= n as i64;
-            } else {
-                gain_change = (self.recovery as f64).powf(samptime as f64);
-            }
+            self.agc_update(&buf, n, bn, ampl, &mut gain_change);
         }
 
         // Final pass: detect and apply gain ramp.
@@ -233,9 +210,11 @@ impl LinearDemod {
                 self.gain_state = gain;
             }
         } else if self.envelope {
+            // C: `s = gain * M_SQRT1_2 * (I + j*envelope)` for stereo
+            // "I on left, envelope on right" mode.
             let mut gain = self.gain_state;
             for z in &buf {
-                let mut i = (gain as f32) * z.re;
+                let i = (gain as f32) * std::f32::consts::FRAC_1_SQRT_2 * z.re;
                 let mut q = (gain as f32) * std::f32::consts::FRAC_1_SQRT_2 * z.norm();
                 gain *= gain_change;
                 output_power += i * i + q * q;
@@ -245,7 +224,6 @@ impl LinearDemod {
                 }
                 output.push(i);
                 output.push(q);
-                let _ = &mut i;
             }
             self.gain_state = gain;
         } else {
@@ -314,6 +292,60 @@ impl LinearDemod {
             samples: output,
             channels: self.channels,
             silent: false,
+        }
+    }
+
+    /// Block AGC, structured like `linear.c` lines 125-176.
+    ///
+    /// The target gain is `headroom/ampl`, limited by the noise gain
+    /// (`threshold*headroom/bn`) and by the recovery rate
+    /// (`gain * recovery^(N/fs)`), then applied as a per-sample exponential
+    /// ramp.  A 2 ms sub-block peak more than 3 dB above headroom bypasses the
+    /// ramp and clamps the gain immediately.
+    fn agc_update(
+        &mut self,
+        buf: &[Complex32],
+        n: usize,
+        bn: f32,
+        ampl: f32,
+        gain_change: &mut f64,
+    ) {
+        let mut peak_level = 0.0f32;
+        let slice = ((n as f64 * 0.002 / self.blocktime.max(1e-6)) as usize).max(1);
+        let mut i = 0;
+        while i + slice < n {
+            let e = energy_slice(&buf[i..i + slice]);
+            if e > peak_level {
+                peak_level = e;
+            }
+            i += slice;
+        }
+        peak_level = (peak_level / slice as f32).sqrt();
+        let mut newgain = 0.0f32;
+        let sqrt2_headroom = std::f32::consts::SQRT_2 * self.headroom;
+        if peak_level * self.gain_state as f32 > sqrt2_headroom {
+            // Peak is more than 3 dB above headroom: clamp immediately, and
+            // hold the gain for 80 ms.
+            self.gain_state = (sqrt2_headroom / peak_level.max(1e-30)) as f64;
+            *gain_change = 1.0;
+            self.hangcount = (0.08 * self.fs as f64).round() as i64;
+        } else {
+            newgain = self.headroom / ampl.max(1e-30);
+        }
+        let noise_gain_limit = self.threshold * self.headroom / bn.max(1e-30);
+        if newgain > noise_gain_limit {
+            newgain = noise_gain_limit; // keep the noise floor under threshold
+        } else if (newgain as f64) < self.gain_state {
+            // Restart the hang timer on a gain reduction caused by signal (not noise).
+            self.hangcount = (self.hangtime * self.fs as f32).round() as i64;
+        }
+        let gain_rate_limit =
+            self.gain_state * (self.recovery as f64).powf(n as f64 / self.fs as f64);
+        if newgain as f64 > gain_rate_limit {
+            newgain = gain_rate_limit as f32;
+        }
+        if newgain > 0.0 {
+            *gain_change = (newgain as f64 / self.gain_state).powf(1.0 / n as f64);
         }
     }
 
@@ -403,5 +435,157 @@ mod tests {
             .collect();
         let out = d.process(&block, 0.0);
         assert!(out.samples.iter().map(|x| x.abs()).fold(0.0, f32::max) > 0.1);
+    }
+
+    fn tone_block(n: usize, fs: f32, amp: f32, freq: f32, phase: f32) -> Vec<Complex32> {
+        (0..n)
+            .map(|i| {
+                let a = phase + std::f32::consts::TAU * freq * i as f32 / fs;
+                Complex32::new(a.cos(), a.sin()) * amp
+            })
+            .collect()
+    }
+
+    fn agc_cfg() -> ChannelConfig {
+        ChannelConfig {
+            demod: DemodType::Linear,
+            samprate: 12000,
+            channels: 1,
+            agc: true,
+            gain: 1.0,
+            headroom: crate::util::dB2voltage(-15.0),
+            threshold: crate::util::dB2voltage(-15.0),
+            recovery_rate: crate::util::dB2voltage(20.0),
+            hangtime: 1.1,
+            low: -5000.0,
+            high: 5000.0,
+            envelope: false,
+            pll: false,
+            ..Default::default()
+        }
+    }
+
+    /// C's AGC target is `headroom/ampl`, limited only by the noise gain and
+    /// the recovery rate.  A weak, constant tone must therefore settle at
+    /// -15 dBFS (headroom), not run away to full scale.
+    #[test]
+    fn agc_settles_at_headroom() {
+        let c = agc_cfg();
+        let mut d = LinearDemod::new(&c, 0.02);
+        let block = tone_block(240, 12000.0, 1e-3, 1000.0, 0.0);
+        for _ in 0..400 {
+            d.process(&block, 0.0);
+        }
+        let st = d.stats();
+        // Mono output power is doubled (0 dBFS = unit peak), so the amplitude
+        // that saturates the DAC is headroom.
+        let amp = st.output_power.sqrt();
+        assert!(
+            (amp / c.headroom - 1.0).abs() < 0.2,
+            "amp={amp} headroom={}",
+            c.headroom
+        );
+        assert!(d.gain() > 100.0, "gain={}", d.gain());
+    }
+
+    /// The gain may rise by at most `recovery_rate^(N/fs)` per block
+    /// (20 dB/s by default, i.e. 0.4 dB per 20 ms block).
+    #[test]
+    fn agc_recovery_is_rate_limited() {
+        let mut c = agc_cfg();
+        c.recovery_rate = crate::util::dB2voltage(20.0); // 10x = 20 dB/s
+        let mut d = LinearDemod::new(&c, 0.02);
+        let block = tone_block(240, 12000.0, 1e-6, 1000.0, 0.0);
+        d.process(&block, 0.0);
+        let gain = d.gain();
+        let expected = (10.0f32).powf(240.0 / 12000.0);
+        assert!(gain <= expected * 1.01, "gain={gain} expected<={expected}");
+        assert!(gain > 1.0, "gain={gain}");
+    }
+
+    /// The hang timer is informational only in `linear.c`: recovery resumes on
+    /// the very next block after a gain reduction, it does not wait hangtime.
+    #[test]
+    fn agc_recovers_immediately_after_loud_block() {
+        let c = agc_cfg();
+        let mut d = LinearDemod::new(&c, 0.02);
+        let loud = tone_block(240, 12000.0, 1.0, 1000.0, 0.0);
+        let quiet = tone_block(240, 12000.0, 1e-3, 1000.0, 0.0);
+        for _ in 0..3 {
+            d.process(&loud, 0.0);
+        }
+        let g0 = d.gain();
+        assert!(g0 < 1.0, "loud block should cut the gain, gain={g0}");
+        d.process(&quiet, 0.0);
+        let g1 = d.gain();
+        // 240 samples at 20 dB/s is 4.7%, not a 1.1 s hang.
+        assert!(g1 > g0 * 1.02, "g0={g0} g1={g1}");
+    }
+
+    /// Weak signal plus strong noise: the gain is capped at
+    /// `threshold*headroom/bn` so the noise floor never fills the output.
+    #[test]
+    fn agc_noise_gain_limit() {
+        let c = agc_cfg();
+        let mut d = LinearDemod::new(&c, 0.02);
+        let n0 = 1e-4f32; // bn = sqrt(10000 * 1e-4) = 1.0
+        let block = tone_block(240, 12000.0, 1e-3, 1000.0, 0.0);
+        for _ in 0..200 {
+            d.process(&block, n0);
+        }
+        let limit = c.threshold * c.headroom / 1.0;
+        assert!(
+            (d.gain() / limit - 1.0).abs() < 0.05,
+            "gain={} limit={limit}",
+            d.gain()
+        );
+        let amp = d.stats().output_power.sqrt();
+        assert!(amp < c.headroom, "amp={amp}");
+    }
+
+    /// Stereo envelope mode scales *both* channels by 1/sqrt(2) (C:
+    /// `s = gain * M_SQRT1_2 * (I + j*envelope)`).
+    #[test]
+    fn stereo_envelope_channel_scaling() {
+        let mut c = cfg();
+        c.channels = 2;
+        c.envelope = true;
+        c.agc = false;
+        let mut d = LinearDemod::new(&c, 0.02);
+        let amp = 1.5f32;
+        // Constant phase so I == envelope.
+        let block: Vec<Complex32> = (0..64).map(|_| Complex32::new(amp, 0.0)).collect();
+        let out = d.process(&block, 0.0);
+        assert_eq!(out.channels, 2);
+        let expect = amp * std::f32::consts::FRAC_1_SQRT_2;
+        for pair in out.samples.chunks(2) {
+            assert!(
+                (pair[0] - expect).abs() < 1e-4,
+                "I={} expect {expect}",
+                pair[0]
+            );
+            assert!(
+                (pair[1] - expect).abs() < 1e-4,
+                "Q={} expect {expect}",
+                pair[1]
+            );
+        }
+    }
+
+    /// The PLL reports NaN SNR when there is no quadrature component (C sets
+    /// `chan->pll.snr = NAN`), and that must not lock the loop.
+    #[test]
+    fn pll_snr_is_nan_without_quadrature() {
+        let mut c = cfg();
+        c.pll = true;
+        c.pll_bw = 10.0;
+        c.squelch_open = 6.3;
+        c.squelch_close = 4.0;
+        let mut d = LinearDemod::new(&c, 0.02);
+        let block: Vec<Complex32> = (0..240).map(|_| Complex32::new(1.0, 0.0)).collect();
+        for _ in 0..10 {
+            d.process(&block, 0.0);
+        }
+        assert!(d.stats().pll_snr.is_nan());
     }
 }

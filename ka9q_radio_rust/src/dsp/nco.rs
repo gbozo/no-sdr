@@ -183,4 +183,50 @@ mod tests {
         phase = phase.wrapping_add(inc);
         let _ = phase;
     }
+
+    /// The mixer's 64-bit phase accumulator must carry across block
+    /// boundaries: a tone exactly on the mixdown frequency comes out as
+    /// constant DC with no phase jump at the joins.
+    #[test]
+    fn mixdown_phase_continuous_across_blocks() {
+        let n = 256;
+        let f = 0.031f64;
+        let inc = set_nco(f);
+        let mut phase = 0u64;
+        let mut out = Vec::new();
+        for block in 0..4 {
+            let mut buf: Vec<Complex32> = (0..n)
+                .map(|i| nco_cycles(((block * n + i) as f64 * f).fract()))
+                .collect();
+            phase = mixdown(&mut buf, phase, inc);
+            out.extend(buf);
+        }
+        for (i, z) in out.iter().enumerate() {
+            let err = (z - Complex32::new(1.0, 0.0)).norm();
+            assert!(err < 1e-3, "sample {i}: {z}");
+        }
+        assert_eq!(phase, inc.wrapping_mul(4 * n as u64));
+    }
+
+    /// `mixdown_chirp` advances the increment after each sample, exactly like
+    /// kernels.c (so a linear sweep integrates to the same phase).
+    #[test]
+    fn chirp_matches_manual_integration() {
+        let n = 64;
+        let mut buf = vec![Complex32::new(1.0, 0.0); n];
+        let inc = set_nco(0.01);
+        let chirp = set_nco(0.0005);
+        let (phase, increment) = mixdown_chirp(&mut buf, 0, inc, chirp);
+        // Manual: multiply by exp(-j2π * integrated frequency).
+        let mut acc = 0.0f64;
+        let mut step = 0.01f64;
+        for z in &buf {
+            let expect = nco_cycles(-acc.fract());
+            assert!((*z - expect).norm() < 1e-3, "{z} vs {expect}");
+            acc += step;
+            step += 0.0005;
+        }
+        let _ = (phase, increment);
+        assert_eq!(increment, inc.wrapping_add(chirp.wrapping_mul(n as u64)));
+    }
 }

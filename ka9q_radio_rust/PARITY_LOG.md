@@ -58,13 +58,16 @@ Working rules for this pass:
    TLV or standalone `rdsd` stream.
 2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
    parsed; `advertise`/`dns` parsed but not consumed.
-3. Tools: `powers` is still a status CSV logger, not C's rtl_power-compatible
-   spectrum poller.  `pcmrecord` has no Ogg Opus/segmentation/raw modes;
-   `metadump` and `control` are simplified CLIs.  `pcmcat` still writes S16LE
-   and ignores `-b` byte swapping.
-4. Front-end backends: Soapy channel/format/antenna/AGC/atten/gaincal and
-   `if-fraction` pass-through still incomplete; native per-driver
-   capabilities need audit.  IF power calibration is not scaled to ADC bits.
-5. Packetd: output SSRC is constant across inputs, no status-driven join.
-6. Receiver: RTP loss gaps are not padded in monitor/pcmrecord/pcmcat.
+3. Tools: `powers` now has the rtl_power CSV mode; remaining gaps are SSM
+   source joins, exact ring averaging and legacy multicast filtering.
+   `pcmrecord` is still 16-bit WAV only (no Ogg Opus/segmentation/raw modes),
+   `metadump`/`control` remain simplified CLIs, and `pcmcat` still writes
+   S16LE and ignores `-b` byte swapping.
+4. Front-end backends: Soapy sample-rate range snapping, per-element gain,
+   and scale_AD gaincal are incomplete; several index/step-gain drivers need
+   driver-specific tables.  `if_power_max` is tracked but not on the wire.
+5. Packetd now follows input SSRC and learns the first packet's rate; later
+   rate changes are not handled.
+6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
+   full reorder/resequence queues are not.
 7. Tests: expand parity-focused coverage for config expansion and tools.

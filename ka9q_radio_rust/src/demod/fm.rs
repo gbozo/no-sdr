@@ -18,6 +18,8 @@ pub struct FmDemod {
     threshold_extend: bool,
     pll_enabled: bool,
     pll: Pll,
+    /// `chan->pll.was_on`: the FM PLL is (re)initialised only on a 0->1 edge.
+    pll_was_on: bool,
     phase_memory: Complex32,
     deemph_rate: f32,
     deemph_gain: f32,
@@ -45,15 +47,16 @@ impl FmDemod {
         let fs = cfg.samprate.max(1000);
         let bw = (cfg.high - cfg.low).abs().max(1.0);
         let deemph_rate = cfg.deemph_rate(fs);
-        let open = if cfg.squelch_open.is_finite() && cfg.squelch_open > 0.0 {
+        // `fm.c` forces sane defaults for missing/invalid values.
+        let open = if !cfg.squelch_open.is_finite() || cfg.squelch_open < 0.0 {
+            6.3
+        } else {
             cfg.squelch_open
-        } else {
-            4.0
         };
-        let close = if cfg.squelch_close.is_finite() && cfg.squelch_close > 0.0 {
-            cfg.squelch_close
+        let close = if !cfg.squelch_close.is_finite() || cfg.squelch_close < 0.0 {
+            4.0
         } else {
-            2.5
+            cfg.squelch_close
         };
         let tone_integrate = (fs as f32 * 0.24) as usize;
         let mut d = Self {
@@ -65,6 +68,7 @@ impl FmDemod {
             threshold_extend: cfg.threshold_extend,
             pll_enabled: cfg.pll,
             pll: Pll::new(),
+            pll_was_on: false,
             phase_memory: Complex32::new(0.0, 0.0),
             deemph_rate,
             deemph_gain: cfg.deemph_gain,
@@ -92,6 +96,7 @@ impl FmDemod {
 
     pub fn reset(&mut self) {
         self.pll = Pll::new();
+        self.pll_was_on = false;
         self.phase_memory = Complex32::new(0.0, 0.0);
         self.deemph_state = 0.0;
         self.squelch_state = 0;
@@ -99,6 +104,7 @@ impl FmDemod {
         self.tone_detect.reset();
         self.tone_lpf.reset();
         self.tone_count = 0;
+        self.tone_lpf_energy = 0.0;
     }
 
     pub fn process(&mut self, baseband: &[Complex32], n0: f32) -> DemodBlock {
@@ -106,6 +112,9 @@ impl FmDemod {
         if n == 0 {
             return DemodBlock::silence(0, 1);
         }
+        // `fm.c` forces mono output (`chan->output.channels = 1`) regardless of
+        // the configured channel count.
+        self.stats.output_channels = 1;
         let inv_n = 1.0 / n as f32;
         self.stats.n0 = n0;
         self.stats.bb_power = baseband.iter().map(|z| z.norm_sqr()).sum::<f32>() * inv_n;
@@ -163,11 +172,16 @@ impl FmDemod {
         let mut peak_pos = 0.0f32;
         let mut peak_neg = 0.0f32;
         if self.pll_enabled {
-            if self.pll.bw == 0.0 {
-                let bw = 500.0 / self.fs as f32;
+            // `fm.c`: initialise the FM PLL only on a 0->1 transition of
+            // pll.enable.  (Testing `pll.bw == 0` never fires because
+            // `Pll::new()` installs a default bandwidth.)
+            if !self.pll_was_on {
+                self.pll_was_on = true;
+                self.pll = Pll::new();
+                let bw = 500.0 / self.fs as f32; // empirical
                 self.pll.set_params(bw, std::f32::consts::FRAC_1_SQRT_2);
                 let pdev = self.devmax / self.fs as f32;
-                self.pll.set_limits(-pdev, pdev);
+                self.pll.set_limits(-pdev, pdev); // clip to +/- deviation
             }
             for &s in baseband {
                 let z = s * self.pll.phasor().conj();
@@ -189,6 +203,7 @@ impl FmDemod {
             }
             self.stats.foffset = self.pll.freq() as f32 * self.fs as f32;
         } else {
+            self.pll_was_on = false;
             let mut p0 = self.phase_memory.norm_sqr();
             if p0 > 0.0 {
                 p0 /= p0 + beta * noise;
@@ -252,6 +267,13 @@ impl FmDemod {
                     let c = self.tone_detect.output();
                     let g = c.norm() / self.tone_count as f32;
                     self.stats.pl_deviation = self.fs as f32 * g;
+                    // NOTE: `fm.c` also mutes on a phase-jump test
+                    // (`fabsf(np) > .10f`) between integration periods.  Its
+                    // units don't line up (the tone-cycle advance is compared
+                    // against a half-cycle phase), so any PL tone whose
+                    // `tone_freq * 0.24` is not close to an integer is muted
+                    // even when perfectly on frequency.  Deliberately not
+                    // ported; the deviation test below is the usable part.
                     self.tone_mute = self.stats.pl_deviation < 250.0;
                     self.tone_detect.reset();
                     self.tone_lpf_energy = 0.0;
@@ -439,5 +461,112 @@ mod tests {
         d.squelch_state = 100;
         let out = d.process(&block, 0.0);
         assert!(out.samples.iter().any(|x| x.abs() > 1e-3));
+    }
+
+    fn fm_cfg() -> ChannelConfig {
+        ChannelConfig {
+            demod: DemodType::Fm,
+            samprate: 24000,
+            channels: 1,
+            low: -8000.0,
+            high: 8000.0,
+            deemph_tc_us: 0.0,
+            squelch_open: 2.0,
+            squelch_close: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn rotating_tone(n: usize, fs: f32, hz: f32, start: f32) -> Vec<Complex32> {
+        (0..n)
+            .map(|i| {
+                let a = start + std::f32::consts::TAU * hz * i as f32 / fs;
+                Complex32::new(a.cos(), a.sin())
+            })
+            .collect()
+    }
+
+    /// `fm.c` replaces a missing/negative squelch threshold with 6.3 (open)
+    /// and 4.0 (close); valid values are left alone.
+    #[test]
+    fn squelch_defaults_match_c() {
+        let mut c = fm_cfg();
+        c.squelch_open = f32::NAN;
+        c.squelch_close = -1.0;
+        let d = FmDemod::new(&c, 0.02);
+        assert!((d.squelch_open_threshold - 6.3).abs() < 1e-6);
+        assert!((d.squelch_close_threshold - 4.0).abs() < 1e-6);
+
+        let mut c = fm_cfg();
+        c.squelch_open = 2.0;
+        c.squelch_close = 1.0;
+        let d = FmDemod::new(&c, 0.02);
+        assert!((d.squelch_open_threshold - 2.0).abs() < 1e-6);
+        assert!((d.squelch_close_threshold - 1.0).abs() < 1e-6);
+    }
+
+    /// The FM PLL is limited to +/- devmax (5 kHz) like `fm.c`:
+    /// `set_pll_limits(&pll, -devmax/samprate, +devmax/samprate)`.  An
+    /// 8 kHz carrier offset must therefore rail at 5 kHz, not track (or run to
+    /// the old +/-fs/2 default limit).
+    #[test]
+    fn pll_frequency_limits_use_devmax() {
+        let mut c = fm_cfg();
+        c.pll = true;
+        c.deemph_tc_us = 0.0;
+        let mut d = FmDemod::new(&c, 0.02);
+        let fs = 24000.0f32;
+        let block = rotating_tone(480, fs, 8000.0, 0.0);
+        for _ in 0..40 {
+            d.process(&block, 0.0);
+        }
+        let f = d.stats().foffset;
+        assert!(f.abs() <= 5001.0, "foffset={f}");
+        assert!(f.abs() > 4000.0, "PLL never reached the clamp: {f}");
+    }
+
+    /// CTCSS/PL squelch opens on a tone with enough deviation and stays muted
+    /// when the tone deviation is under 250 Hz.
+    #[test]
+    fn pl_tone_squelch_uses_deviation() {
+        let fs = 24000.0f32;
+        let run = |dev: f32| {
+            let mut c = fm_cfg();
+            c.tone_freq = 100.0;
+            let mut d = FmDemod::new(&c, 0.02);
+            let f_pl = 100.0f32;
+            // PM with peak deviation `dev` at 100 Hz; the discriminator
+            // output is then a 100 Hz tone.
+            let block: Vec<Complex32> = (0..5760)
+                .map(|i| {
+                    let t = i as f32 / fs;
+                    let phi = -(dev / f_pl) * (std::f32::consts::TAU * f_pl * t).cos();
+                    Complex32::new(phi.cos(), phi.sin())
+                })
+                .collect();
+            d.process(&block, 0.0);
+            (d.tone_mute, d.stats().pl_deviation)
+        };
+        let (muted_loud, dev_loud) = run(300.0);
+        assert!(!muted_loud, "300 Hz PL deviation should open: {dev_loud}");
+        assert!(dev_loud > 250.0, "dev={dev_loud}");
+        let (muted_quiet, dev_quiet) = run(50.0);
+        assert!(
+            muted_quiet,
+            "50 Hz PL deviation should stay muted: {dev_quiet}"
+        );
+    }
+
+    /// NBFM is always mono (`fm.c` sets `output.channels = 1`), even if the
+    /// channel was configured for two.
+    #[test]
+    fn fm_forces_mono_output() {
+        let mut c = fm_cfg();
+        c.channels = 2;
+        let mut d = FmDemod::new(&c, 0.02);
+        let block = rotating_tone(480, 24000.0, 1000.0, 0.0);
+        let out = d.process(&block, 0.0);
+        assert_eq!(out.channels, 1);
+        assert_eq!(d.stats().output_channels, 1);
     }
 }

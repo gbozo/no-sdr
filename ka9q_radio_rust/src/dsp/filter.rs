@@ -430,10 +430,13 @@ impl FilterOutput {
             self.work[0] = Complex32::new(0.0, 0.0);
         }
         // Enforce a real DC and Nyquist bin; the complex output is always
-        // otherwise well-defined.
+        // otherwise well-defined.  C zeroes the imaginary part of bin 0 and
+        // the whole (points+1)/2 bin (`filter.c`), which is the Nyquist bin
+        // for even sizes.
         self.work[0].im = 0.0;
-        if n_out % 2 == 0 {
-            self.work[n_out / 2].im = 0.0;
+        let nyq = (n_out + 1) / 2;
+        if nyq < n_out {
+            self.work[nyq] = Complex32::new(0.0, 0.0);
         }
         self.plan.inverse(&mut self.work);
     }
@@ -667,5 +670,115 @@ mod tests {
         assert_eq!(shift, 2512);
         // 2512 bins * 40 Hz = 100480, remainder 20 Hz
         assert!((rem - 20.0).abs() < 1.0);
+    }
+
+    /// The channel filter has unity gain: a full-scale complex tone at the
+    /// tuned frequency comes out at unit amplitude (0 dBFS), as in `set_filter()`
+    /// where the window gain, the FFT sizes and the 1/N IFFT scaling cancel.
+    #[test]
+    fn channel_filter_has_unity_gain() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let amp = 1.0f32;
+        let freq = 30_000.0f32;
+        let mut input = FilterInput::new(l, fs, 5);
+        let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+        out.set_filter(-5000.0, 5000.0, 11.0);
+        let (shift, fine) = FilterOutput::compute_tuning(input.points, fs, freq as f64).unwrap();
+        out.set_tuning(shift, fine);
+        let n = l * 20;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * freq * i as f32 / fs as f32;
+                Complex32::new(a.cos(), a.sin()) * amp
+            })
+            .collect();
+        let frames = input.push(&samples);
+        let mut power = 0.0f32;
+        let mut count = 0usize;
+        for f in frames.iter().skip(5) {
+            let mut o = Vec::new();
+            out.process_into(f, &mut o);
+            power += o.iter().map(|z| z.norm_sqr()).sum::<f32>();
+            count += o.len();
+        }
+        let rms = (power / count.max(1) as f32).sqrt();
+        assert!(
+            (rms / amp - 1.0).abs() < 0.05,
+            "rms={rms} for a unit tone (expected 1.0)"
+        );
+    }
+
+    /// Fine tuning is applied by the output NCO, so a tone offset by a few Hz
+    /// inside the passband lands at that offset in the output, with no sign
+    /// inversion or 2x frequency error.    #[test]
+    fn fine_tuning_sign_and_frequency() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let mut input = FilterInput::new(l, fs, 5);
+        let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+        out.set_filter(-5000.0, 5000.0, 11.0);
+        // Tuned 20 Hz below the tone: the output must be a +20 Hz tone.
+        let freq = 30_000.0f32;
+        let (shift, fine) = FilterOutput::compute_tuning(input.points, fs, 29_980.0).unwrap();
+        out.set_tuning(shift, fine);
+        let n = l * 40;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * freq * i as f32 / fs as f32;
+                Complex32::new(a.cos(), a.sin())
+            })
+            .collect();
+        let frames = input.push(&samples);
+        // Phase advance per output sample, measured by correlating with a
+        // +20 Hz reference.
+        let mut acc = Complex32::new(0.0, 0.0);
+        let mut count = 0usize;
+        for f in frames.iter().skip(5) {
+            let mut o = Vec::new();
+            out.process_into(f, &mut o);
+            for (i, z) in o.iter().enumerate() {
+                let t = (count + i) as f32 / 48_000.0;
+                let a = -std::f32::consts::TAU * 20.0 * t;
+                acc += z * Complex32::new(a.cos(), a.sin());
+            }
+            count += o.len();
+        }
+        let mag = acc.norm() / count.max(1) as f32;
+        assert!(mag > 0.9, "tone did not land at +20 Hz (mag={mag})");
+    }
+
+    /// Kaiser-windowed channel filter stopband: a tone 15 kHz outside a
+    /// +/-5 kHz channel must be suppressed hard (C designs ~100 dB sidelobes).
+    #[test]
+    fn channel_filter_rejects_out_of_band_tone() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let mut input = FilterInput::new(l, fs, 5);
+        let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+        out.set_filter(-5000.0, 5000.0, 11.0);
+        let (shift, fine) = FilterOutput::compute_tuning(input.points, fs, 0.0).unwrap();
+        out.set_tuning(shift, fine);
+        let n = l * 20;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * 20_000.0 * i as f32 / fs as f32;
+                Complex32::new(a.cos(), a.sin())
+            })
+            .collect();
+        let frames = input.push(&samples);
+        let mut power = 0.0f32;
+        let mut peak = 0.0f32;
+        let mut count = 0usize;
+        for f in frames.iter().skip(5) {
+            let mut o = Vec::new();
+            out.process_into(f, &mut o);
+            power += o.iter().map(|z| z.norm_sqr()).sum::<f32>();
+            peak = o.iter().map(|z| z.norm()).fold(peak, f32::max);
+            count += o.len();
+        }
+        let rms = (power / count.max(1) as f32).sqrt();
+        let db = 20.0 * rms.max(1e-12).log10();
+        assert!(db < -60.0, "stopband leakage {db:.1} dB (peak {peak})");
     }
 }

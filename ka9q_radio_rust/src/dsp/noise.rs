@@ -41,7 +41,21 @@ pub fn estimate_noise_density(spectrum: &[Complex32], sample_rate: f64, fft_gain
     let mean_bin_power = (sum / count as f64) as f32;
     // The DFT is unnormalized: E|X[k]|^2 = N * sigma^2 for white noise.
     // PSD per Hz is therefore mean_bin / (N * sample_rate).
-    mean_bin_power / (spectrum.len() as f32 * sample_rate as f32) / fft_gain.max(1e-30)
+    let corrected = mean_bin_power as f64 * exponential_correction();
+    (corrected / (spectrum.len() as f64 * sample_rate) / fft_gain.max(1e-30) as f64) as f32
+}
+
+/// Bias correction for averaging only the bins below `N_cutoff` times the
+/// `N0_NQ` quantile of an exponential power distribution (`n0.c`):
+/// `z = 1.5*(-ln(1-0.1))`, `C = 1/(1 - z*exp(-z)/(1-exp(-z)))`.
+///
+/// Bin energies of complex Gaussian noise are exponentially distributed, so
+/// the mean of a truncated set of bins understates the true mean by ~11 dB.
+pub fn exponential_correction() -> f64 {
+    const N0_NQ: f64 = 0.10;
+    const N_CUTOFF: f64 = 1.5;
+    let z = N_CUTOFF * -(1.0 - N0_NQ).ln();
+    1.0 / (1.0 - z * (-z).exp() / (1.0 - (-z).exp()))
 }
 
 /// Estimate N0 the way `n0.c` does: select a window of at least
@@ -115,10 +129,8 @@ pub fn estimate_noise_density_shifted(
     if count == 0 {
         return 0.0;
     }
-    let z = 1.5 * -(1.0f64 - 0.10).ln();
-    let correction = 1.0 / (1.0 - z * (-z).exp() / (1.0 - (-z).exp()));
     let mean_bin = sum / count as f64;
-    let noise_bin_energy = mean_bin * correction;
+    let noise_bin_energy = mean_bin * exponential_correction();
     (noise_bin_energy / (master_bins.max(1) as f64 * input_rate)) as f32
 }
 
@@ -192,7 +204,33 @@ pub fn snr_db(signal_power: f32, n0: f32, bandwidth: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::fft::plan;
     use crate::dsp::nco::nco_cycles;
+
+    struct Rng(u64);
+
+    impl Rng {
+        /// Uniform in [-1, 1).
+        fn next(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 40) as f32 / (1u32 << 23) as f32) - 1.0
+        }
+    }
+
+    /// White complex noise with per-sample power `power`, transformed with the
+    /// same unnormalized FFT the front end uses.
+    fn noise_spectrum(n: usize, power: f32, seed: u64) -> Vec<num_complex::Complex32> {
+        let mut rng = Rng(seed);
+        // Uniform I/Q in [-1,1) has per-component power 1/3.
+        let a = (power * 3.0 / 2.0).sqrt();
+        let mut buf: Vec<num_complex::Complex32> = (0..n)
+            .map(|_| num_complex::Complex32::new(rng.next() * a, rng.next() * a))
+            .collect();
+        plan(n).forward(&mut buf);
+        buf
+    }
 
     #[test]
     fn estimates_flat_noise() {
@@ -213,5 +251,43 @@ mod tests {
         let n0 = estimate_noise_density(&spectrum, 2_400_000.0, 1.0);
         assert!(n0 > 0.0 && n0.is_finite(), "n0={n0}");
         let _ = nco_cycles(0.0);
+    }
+
+    /// A white-noise floor of `power` per sample has N0 = power/samprate in
+    /// power/Hz; the C estimator recovers it with the exponential-distribution
+    /// correction (without it the answer is ~11 dB low).
+    #[test]
+    fn correction_is_about_11_db() {
+        let c = exponential_correction();
+        assert!((c - 12.9).abs() < 0.5, "correction={c}");
+        assert!((crate::util::power2dB(c as f32) - 11.1).abs() < 0.5);
+    }
+
+    #[test]
+    fn shifted_estimator_recovers_white_noise() {
+        let n = 8192;
+        let fs = 2_400_000.0f64;
+        let power = 0.01f32;
+        let spectrum = noise_spectrum(n, power, 0xC0FF_EE12);
+        let n0 = estimate_noise_density_shifted(&spectrum, 0, n, false, fs);
+        let expect = power as f64 / fs;
+        assert!(
+            (n0 as f64 / expect - 1.0).abs() < 0.15,
+            "n0={n0} expect={expect}"
+        );
+    }
+
+    #[test]
+    fn plain_estimator_recovers_white_noise() {
+        let n = 8192;
+        let fs = 2_400_000.0f64;
+        let power = 0.01f32;
+        let spectrum = noise_spectrum(n, power, 0x1234_9876);
+        let n0 = estimate_noise_density(&spectrum, fs, 1.0);
+        let expect = power as f64 / fs;
+        assert!(
+            (n0 as f64 / expect - 1.0).abs() < 0.25,
+            "n0={n0} expect={expect}"
+        );
     }
 }

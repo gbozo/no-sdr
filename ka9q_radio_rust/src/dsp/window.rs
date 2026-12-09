@@ -128,6 +128,31 @@ pub fn make_window(kind: WindowType, n: usize, shape: f32) -> Vec<f32> {
     (0..n).map(|i| window_value(kind, i, n, shape)).collect()
 }
 
+/// Generate a periodic ("DFT-even") analysis window of `n` points.
+///
+/// `generate_window()` in spectrum.c evaluates every window as an
+/// `fft_n + 1` point function and then uses only the first `fft_n` values, so
+/// the window repeats without the double endpoint of a symmetric window and
+/// its leakage into adjacent bins matches the C output.
+pub fn make_window_periodic(kind: WindowType, n: usize, shape: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| window_value(kind, i, n + 1, shape))
+        .collect()
+}
+
+/// Scale a window so its coherent gain is unity (`normalize_windowf()` in
+/// window.c): the sum of the coefficients becomes `len`.
+pub fn normalize_coherent(w: &mut [f32]) {
+    let m = w.len();
+    let gain: f32 = w.iter().sum();
+    if gain != 0.0 && gain.is_finite() {
+        let scale = m as f32 / gain;
+        for v in w.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
+
 /// Modified Bessel function of the first kind, order 0 (series expansion).
 pub fn i0(x: f64) -> f64 {
     let mut sum = 1.0;
@@ -207,5 +232,48 @@ mod tests {
         let w = make_window(WindowType::Hann, 1024, 0.0);
         assert!(w[0].abs() < 1e-6);
         assert!((w[512] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn periodic_window_has_unity_coherent_gain() {
+        // `generate_window()` in spectrum.c uses a periodic window normalized
+        // so that sum(w) == fft_n; this scale is what sets the reported dB.
+        for kind in [
+            WindowType::Hann,
+            WindowType::Hamming,
+            WindowType::Blackman,
+            WindowType::BlackmanHarris,
+            WindowType::Gaussian,
+            WindowType::Kaiser,
+            WindowType::Rect,
+        ] {
+            let mut w = make_window_periodic(kind, 600, 7.0);
+            assert_eq!(w.len(), 600);
+            let raw: f32 = w.iter().sum();
+            assert!(raw > 0.0, "{kind:?}");
+            normalize_coherent(&mut w);
+            let sum: f32 = w.iter().sum();
+            assert!((sum - 600.0).abs() < 0.5, "{kind:?} sum={sum}");
+            // The periodic form repeats without duplicating the endpoint, so
+            // its last point is not (numerically) zero like the symmetric one.
+            if matches!(kind, WindowType::Hann | WindowType::Hamming) {
+                assert!(w[599].abs() > 1e-5, "{kind:?} w[599]={}", w[599]);
+            }
+        }
+    }
+
+    #[test]
+    fn default_spectrum_window_scale() {
+        // The Hann window (spectrum.c default) is scaled to unity coherent
+        // gain, so its peak is 2 and a full-scale on-bin tone reads 0 dB.
+        let mut w = make_window_periodic(WindowType::Hann, 512, 0.0);
+        normalize_coherent(&mut w);
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 512.0).abs() < 0.1, "sum={sum}");
+        assert!((w[256] - 2.0).abs() < 1e-3, "w[256]={}", w[256]);
+        // Symmetric windows are left alone (`make_window` is used for filter
+        // design, where the Kaiser peak stays at 1).
+        let sym = make_window(WindowType::Hann, 512, 0.0);
+        assert!((sym[256] - 1.0).abs() < 1e-5, "sym[256]={}", sym[256]);
     }
 }
