@@ -297,10 +297,16 @@ pub fn spawn_reader(
                         } else {
                             fe.if_power = p;
                         }
+                        if !fe.if_power_max.is_finite() || fe.if_power > fe.if_power_max {
+                            fe.if_power_max = fe.if_power;
+                        }
                     }
                     let overranges = source.overranges();
                     if overranges > last_overranges {
                         fe.overranges += overranges - last_overranges;
+                        fe.samp_since_over = 0;
+                    } else {
+                        fe.samp_since_over = fe.samp_since_over.saturating_add(n as u64);
                     }
                     last_overranges = overranges;
                 }
