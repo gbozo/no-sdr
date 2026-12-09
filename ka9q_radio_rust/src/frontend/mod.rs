@@ -47,6 +47,10 @@ pub trait Source: Send {
     fn set_agc(&mut self, _on: bool) -> Result<()> {
         Ok(())
     }
+    /// Whether hardware AGC is currently enabled, where the driver knows.
+    fn agc_enabled(&self) -> bool {
+        false
+    }
     /// Set gain in dB.  Returns the actual gain.
     fn set_gain(&mut self, _db: f32) -> Result<f32> {
         Ok(0.0)
@@ -78,23 +82,39 @@ pub struct FrontendConfig {
     pub hardware: String,
     pub device: String,
     pub description: String,
+    /// True when `description` came from the config file rather than the
+    /// default; sources that report a device name use this to decide whether
+    /// the operator's text wins.
+    pub description_explicit: bool,
     pub samprate: f64,
     pub frequency: f64,
     pub calibrate: f64,
+    /// Crystal correction in ppm, passed to drivers that expose it.
+    pub ppm: i32,
     pub iface: Option<String>,
     pub gain: Option<f32>,
     pub atten: Option<f32>,
+    /// Front-end level calibration added to `gaincal`/`rf_level_cal`.
+    pub gaincal: Option<f32>,
     pub agc: bool,
     pub bias: bool,
     pub is_real: bool,
     pub bits: u32,
     /// RTL-SDR direct sampling: 0 = tuner, 1 = I, 2 = Q.
     pub direct_sampling: i32,
+    /// RTL-SDR offset tuning (the R82xx rejects it, but keep the request).
+    pub offset_tuning: bool,
     pub if_fraction: f32,
     pub min_if: f32,
     pub max_if: f32,
     pub device_index: usize,
     pub serial: Option<String>,
+    /// SoapySDR RX channel number.
+    pub soapy_channel: usize,
+    /// SoapySDR stream format: CF32, CS16 or CS8.
+    pub soapy_format: Option<String>,
+    /// SoapySDR antenna name (`antenna =`).
+    pub antenna: Option<String>,
     pub file: Option<PathBuf>,
     pub loop_file: bool,
     pub rtl_tcp: Option<SocketAddr>,
@@ -108,22 +128,29 @@ impl Default for FrontendConfig {
             hardware: "sig_gen".into(),
             device: String::new(),
             description: "synthetic".into(),
+            description_explicit: false,
             samprate: 2_400_000.0,
             frequency: 100_000_000.0,
             calibrate: 0.0,
+            ppm: 0,
             iface: None,
             gain: None,
             atten: None,
+            gaincal: None,
             agc: false,
             bias: false,
             is_real: false,
             bits: 16,
             direct_sampling: 0,
+            offset_tuning: false,
             if_fraction: 0.5,
             min_if: -0.5,
             max_if: 0.5,
             device_index: 0,
             serial: None,
+            soapy_channel: 0,
+            soapy_format: None,
+            antenna: None,
             file: None,
             loop_file: true,
             rtl_tcp: None,
@@ -146,14 +173,23 @@ impl FrontendConfig {
         };
         let mut cfg = Self::default();
         cfg.hardware = hardware.clone();
-        cfg.if_fraction = if matches!(hardware.as_str(), "rtlsdr" | "rtl-sdr" | "rtl" | "soapy") {
+        cfg.if_fraction = if matches!(
+            hardware.as_str(),
+            "rtlsdr" | "rtl-sdr" | "rtl" | "soapy" | "bladerf" | "funcube"
+        ) {
             0.47
         } else {
             0.5
         };
-        cfg.description = dict
-            .get_string("global", "description", "ka9q-radio")
-            .to_string();
+        if let Some(v) = dict.get("global", "description") {
+            cfg.description = v.to_string();
+            cfg.description_explicit = true;
+        } else {
+            // Keep the historical default text for callers that read
+            // `FrontendConfig::description` directly; status uses the source
+            // description when the operator did not set one.
+            cfg.description = "ka9q-radio".to_string();
+        }
         cfg.samprate = dict
             .get("global", "samprate")
             .and_then(parse_number)
@@ -171,6 +207,7 @@ impl FrontendConfig {
         }
         if let Some(v) = dict.get(&hardware, "description") {
             cfg.description = v.to_string();
+            cfg.description_explicit = true;
         }
         if let Some(v) = dict.get(&hardware, "samprate").and_then(parse_number) {
             cfg.samprate = v;
@@ -184,6 +221,14 @@ impl FrontendConfig {
             cfg.calibrate = v;
         }
         if let Some(v) = dict
+            .get(&hardware, "ppm")
+            .or_else(|| dict.get(&hardware, "ppm-correction"))
+            .or_else(|| dict.get(&hardware, "ppm_correction"))
+            .and_then(parse_number)
+        {
+            cfg.ppm = v.round() as i32;
+        }
+        if let Some(v) = dict
             .get(&hardware, "if-fraction")
             .or_else(|| dict.get(&hardware, "if_fraction"))
             .and_then(parse_number)
@@ -192,11 +237,24 @@ impl FrontendConfig {
                 cfg.if_fraction = v as f32;
             }
         }
-        if let Some(v) = dict.get(&hardware, "gain").and_then(parse_number) {
-            cfg.gain = Some(v as f32);
+        for key in ["gain", "rfgain", "rxgain", "fegain"] {
+            if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
+                cfg.gain = Some(v as f32);
+                break;
+            }
         }
-        if let Some(v) = dict.get(&hardware, "atten").and_then(parse_number) {
-            cfg.atten = Some(v as f32);
+        for key in ["atten", "att", "rfatten", "featten"] {
+            if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
+                cfg.atten = Some(v as f32);
+                break;
+            }
+        }
+        if let Some(v) = dict
+            .get(&hardware, "gaincal")
+            .or_else(|| dict.get(&hardware, "gain-cal"))
+            .and_then(parse_number)
+        {
+            cfg.gaincal = Some(v as f32);
         }
         if let Some(v) = dict.get(&hardware, "agc") {
             cfg.agc = crate::config::parse_bool(v);
@@ -218,11 +276,28 @@ impl FrontendConfig {
                 v.parse()
                     .unwrap_or_else(|_| if crate::config::parse_bool(v) { 1 } else { 0 });
         }
+        if let Some(v) = dict
+            .get(&hardware, "offset_tuning")
+            .or_else(|| dict.get(&hardware, "offset-tuning"))
+        {
+            cfg.offset_tuning = crate::config::parse_bool(v);
+        }
         if let Some(v) = dict.get(&hardware, "serial") {
             cfg.serial = Some(v.to_string());
         }
         if let Some(v) = dict.get(&hardware, "index") {
             cfg.device_index = v.parse().unwrap_or(0);
+        }
+        if let Some(v) = dict.get(&hardware, "channel") {
+            cfg.soapy_channel = v.parse().unwrap_or(0);
+        }
+        if let Some(v) = dict.get(&hardware, "format") {
+            cfg.soapy_format = Some(v.trim().to_ascii_uppercase());
+        }
+        if let Some(v) = dict.get(&hardware, "antenna") {
+            if !v.is_empty() {
+                cfg.antenna = Some(v.to_string());
+            }
         }
         if let Some(v) = dict
             .get(&hardware, "file")
@@ -239,16 +314,33 @@ impl FrontendConfig {
         {
             cfg.rtl_tcp = parse_dest(v, 1234).ok();
         }
-        // Soapy `device = driver=...,serial=...` style arguments.
-        if cfg.hardware == "soapy" || cfg.device.starts_with("driver=") {
+        // Soapy arguments come from `device = driver=...,serial=...`, an
+        // explicit `driver =` key, and `args = ...`.  Only harvest them for
+        // backends that are actually opened through SoapySDR.
+        if matches!(cfg.hardware.as_str(), "soapy" | "bladerf" | "funcube")
+            || cfg.device.starts_with("driver=")
+        {
+            if let Some(driver) = dict.get(&hardware, "driver") {
+                let driver = driver
+                    .trim()
+                    .strip_prefix("driver=")
+                    .unwrap_or(driver.trim());
+                if !driver.is_empty() {
+                    cfg.soapy_args
+                        .push(("driver".to_string(), driver.to_string()));
+                }
+            }
             for part in cfg
                 .device
                 .split(',')
                 .chain(dict.get(&hardware, "args").unwrap_or("").split(','))
             {
                 if let Some((k, v)) = part.split_once('=') {
-                    cfg.soapy_args
-                        .push((k.trim().to_string(), v.trim().to_string()));
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty() && !v.is_empty() {
+                        cfg.soapy_args.push((k.to_string(), v.to_string()));
+                    }
                 }
             }
         }
@@ -257,11 +349,33 @@ impl FrontendConfig {
         Ok(cfg)
     }
 
+    /// Front-end passband edges reported in status.  C uses
+    /// `±if_fraction * samprate`, not a fraction of Nyquist.
+    pub fn fe_low_edge_hz(&self) -> f32 {
+        -self.if_fraction * self.samprate as f32
+    }
+    pub fn fe_high_edge_hz(&self) -> f32 {
+        self.if_fraction * self.samprate as f32
+    }
     pub fn min_if_hz(&self) -> f32 {
-        self.min_if as f32 * self.samprate as f32 / 2.0
+        self.fe_low_edge_hz()
     }
     pub fn max_if_hz(&self) -> f32 {
-        self.max_if as f32 * self.samprate as f32 / 2.0
+        self.fe_high_edge_hz()
+    }
+}
+
+/// Convert normalised mean sample power (full-scale ±1 per component) to the
+/// A/D-full-scale ratio carried by `IF_POWER`.
+///
+/// Sources already divide integer samples by `2^(bits-1)`, so the bit width
+/// cancels; C's `scale_ADpower2FS()` contributes the extra 3 dB for real
+/// inputs (a real sine carries half the power of the equivalent I/Q pair).
+pub fn if_power_full_scale(normalised_power: f32, is_real: bool) -> f32 {
+    if is_real {
+        normalised_power * 2.0
+    } else {
+        normalised_power
     }
 }
 
@@ -313,5 +427,90 @@ pub fn soapy_driver_name(hardware: &str) -> &str {
         "fobos" => "fobos",
         "rx888" => "rx888",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soapy_keys_are_parsed_from_the_hardware_section() {
+        let d = Dictionary::parse(
+            "[global]\n\
+             hardware = soapy\n\
+             samprate = 2400000\n\
+             [soapy]\n\
+             driver = rtlsdr\n\
+             args = serial=00000001,remote=tcp://127.0.0.1\n\
+             channel = 2\n\
+             format = cs16\n\
+             antenna = RX2\n\
+             gaincal = -91.4\n\
+             if-fraction = 0.45\n\
+             ppm = -3\n\
+             offset_tuning = yes\n\
+             description = SDR playground\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.hardware, "soapy");
+        assert!(cfg.description_explicit);
+        assert_eq!(cfg.description, "SDR playground");
+        assert_eq!(cfg.soapy_channel, 2);
+        assert_eq!(cfg.soapy_format.as_deref(), Some("CS16"));
+        assert_eq!(cfg.antenna.as_deref(), Some("RX2"));
+        assert_eq!(cfg.gaincal, Some(-91.4));
+        assert_eq!(cfg.ppm, -3);
+        assert!(cfg.offset_tuning);
+        assert!((cfg.if_fraction - 0.45).abs() < 1e-6);
+        assert!(cfg
+            .soapy_args
+            .iter()
+            .any(|(k, v)| k == "driver" && v == "rtlsdr"));
+        assert!(cfg
+            .soapy_args
+            .iter()
+            .any(|(k, v)| k == "serial" && v == "00000001"));
+    }
+
+    #[test]
+    fn soapy_description_is_not_marked_explicit_without_a_config_value() {
+        let d =
+            Dictionary::parse("[global]\nhardware = soapy\n[soapy]\ndriver = airspy\n").unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert!(!cfg.description_explicit);
+        assert_eq!(cfg.description, "ka9q-radio");
+    }
+
+    #[test]
+    fn gain_and_attenuation_accept_the_c_synonyms() {
+        let d = Dictionary::parse(
+            "[global]\nhardware = rx888\n[rx888]\nrfgain = 12.5\nrfatten = -3.25\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.gain, Some(12.5));
+        assert_eq!(cfg.atten, Some(-3.25));
+    }
+
+    #[test]
+    fn front_end_edges_use_if_fraction_of_the_sample_rate() {
+        let cfg = FrontendConfig {
+            samprate: 2_400_000.0,
+            if_fraction: 0.47,
+            ..FrontendConfig::default()
+        };
+        assert!((cfg.fe_low_edge_hz() + 1_128_000.0).abs() < 1.0);
+        assert!((cfg.fe_high_edge_hz() - 1_128_000.0).abs() < 1.0);
+        assert!((cfg.min_if_hz() + 1_128_000.0).abs() < 1.0);
+        assert!((cfg.max_if_hz() - 1_128_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn if_power_is_referenced_to_adc_full_scale() {
+        assert!((if_power_full_scale(0.25, false) - 0.25).abs() < 1e-6);
+        // Real inputs get the same 3 dB that C's scale_ADpower2FS() adds.
+        assert!((if_power_full_scale(0.25, true) - 0.5).abs() < 1e-6);
     }
 }

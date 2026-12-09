@@ -147,15 +147,26 @@ impl Radiod {
         input.set_real_input(source.is_real());
         let spec = input.spec();
 
+        let source_description = source.description();
         let mut frontend = FrontendStatus {
-            description: frontend_cfg.description.clone(),
+            description: if frontend_cfg.description_explicit
+                && !frontend_cfg.description.is_empty()
+            {
+                frontend_cfg.description.clone()
+            } else if source_description.is_empty() {
+                frontend_cfg.description.clone()
+            } else {
+                source_description
+            },
             samprate: source.sample_rate(),
             frequency: source.frequency(),
             calibrate: frontend_cfg.calibrate,
             isreal: source.is_real(),
             bitspersample: source.bits_per_sample() as i32,
-            min_if: -frontend_cfg.if_fraction * source.sample_rate() as f32,
-            max_if: frontend_cfg.if_fraction * source.sample_rate() as f32,
+            min_if: frontend_cfg.fe_low_edge_hz(),
+            max_if: frontend_cfg.fe_high_edge_hz(),
+            rf_level_cal: frontend_cfg.gaincal.unwrap_or(f32::NAN),
+            rf_agc: source.agc_enabled(),
             filter_blocksize: input.block_len as i32,
             filter_fir_length: input.impulse_len as i32,
             lock: dict.get(&frontend_cfg.hardware, "frequency").is_some(),
@@ -687,7 +698,6 @@ impl Radiod {
 
     /// Run until an error or a shutdown request.
     pub fn run(&mut self) -> Result<()> {
-        self.send_frontend_status(None);
         let mut source = self
             .source
             .take()
@@ -713,6 +723,8 @@ impl Radiod {
         if self.frontend_cfg.bias {
             let _ = source.set_bias_tee(true);
         }
+        self.frontend.lock().unwrap().rf_agc = source.agc_enabled();
+        self.send_frontend_status(None);
         let input = self
             .input
             .take()

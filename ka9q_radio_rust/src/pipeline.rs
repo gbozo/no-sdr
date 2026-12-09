@@ -29,7 +29,7 @@ use num_complex::Complex32;
 use crate::channel::{ChannelCommand, ChannelRuntime};
 use crate::config::Dictionary;
 use crate::dsp::filter::{FilterInput, InputFrame, InputSpec, TimeBlock};
-use crate::frontend::Source;
+use crate::frontend::{if_power_full_scale, Source};
 use crate::multicast::UdpSender;
 use crate::rtp::{gen_sdes, gen_sr, RtcpSenderReport, SdesType};
 use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
@@ -262,6 +262,7 @@ pub fn spawn_reader(
             let mut readbuf = vec![Complex32::new(0.0, 0.0); 16384];
             let pace_start = Instant::now();
             let mut paced_samples = 0u64;
+            let mut last_overranges = 0u64;
             let mut shutdown = false;
             while running.load(Ordering::Relaxed) && !shutdown {
                 // Apply pending source commands before blocking on the device.
@@ -289,12 +290,19 @@ pub fn spawn_reader(
                     fe.samples += n as u64;
                     if n > 0 {
                         let p = readbuf[..n].iter().map(|z| z.norm_sqr()).sum::<f32>() / n as f32;
+                        let p = if_power_full_scale(p, fe.isreal);
+                        let alpha = 1.0 - (-(n as f64 / (0.1 * sample_rate))).exp();
                         if fe.if_power.is_finite() {
-                            fe.if_power += 0.1 * (p - fe.if_power);
+                            fe.if_power += alpha as f32 * (p - fe.if_power);
                         } else {
                             fe.if_power = p;
                         }
                     }
+                    let overranges = source.overranges();
+                    if overranges > last_overranges {
+                        fe.overranges += overranges - last_overranges;
+                    }
+                    last_overranges = overranges;
                 }
                 if let Some(tx) = &raw_tx {
                     let mut raw_iq = Vec::with_capacity(n * 2);
@@ -352,7 +360,9 @@ fn apply_source_command(
         SourceCommand::SetGain(db, reply) => {
             let r = source.set_gain(db);
             if let Ok(actual) = r {
-                frontend.lock().unwrap().rf_gain = actual;
+                let mut fe = frontend.lock().unwrap();
+                fe.rf_gain = actual;
+                fe.rf_agc = source.agc_enabled();
             }
             let _ = reply.send(r);
             false
@@ -360,7 +370,9 @@ fn apply_source_command(
         SourceCommand::SetAttenuation(db, reply) => {
             let r = source.set_attenuation(db);
             if let Ok(actual) = r {
-                frontend.lock().unwrap().rf_atten = actual;
+                let mut fe = frontend.lock().unwrap();
+                fe.rf_atten = actual;
+                fe.rf_agc = source.agc_enabled();
             }
             let _ = reply.send(r);
             false

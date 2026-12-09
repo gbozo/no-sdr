@@ -22,12 +22,14 @@ pub struct NativeSource {
     cmd: Option<CommandHandle>,
     cancel: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
+    hardware: String,
     samprate: f64,
     frequency: f64,
     description: String,
     samples: u64,
     bits: u32,
     is_real: bool,
+    agc: bool,
     pending: Vec<u8>,
     pending_pos: usize,
     calibrate: f64,
@@ -172,6 +174,38 @@ impl NativeSource {
                 other => return Err(Error::frontend(format!("unknown native driver {other}"))),
             };
 
+        // Static hardware settings that are not exposed through the generic
+        // gain/attenuation commands.  They are queued before the reader
+        // thread starts, so the driver applies them before arming USB.
+        match cfg.hardware.as_str() {
+            "rtlsdr" | "rtl" | "rtl-sdr" => {
+                if cfg.frequency.is_finite() && cfg.frequency > 0.0 {
+                    let device_hz = (cfg.frequency / (1.0 + cfg.calibrate)).round() as u32;
+                    let _ = cmd.set_frequency(device_hz);
+                }
+                let _ = cmd.set_direct_sampling(cfg.direct_sampling.max(0) as u32);
+                let _ = cmd.set_offset_tuning(cfg.offset_tuning as u32);
+                if cfg.ppm != 0 {
+                    let _ = cmd.set_frequency_correction(cfg.ppm as u32);
+                }
+            }
+            "airspyhf" => {
+                // The HF+ calibration command carries parts-per-billion.
+                if cfg.ppm != 0 {
+                    let _ = cmd.command(0x35, (cfg.ppm.saturating_mul(1000)) as u32);
+                }
+            }
+            "hackrf" | "pluto" | "sdrplay" => {
+                // These command handlers take the ppm value as an unsigned
+                // number; skip negative corrections rather than programming a
+                // huge positive one.
+                if cfg.ppm > 0 {
+                    let _ = cmd.set_frequency_correction(cfg.ppm as u32);
+                }
+            }
+            _ => {}
+        }
+
         let (out_tx, out_rx) = sync_channel(8);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let sample_rate = samprate_hint(&source, rate);
@@ -205,12 +239,14 @@ impl NativeSource {
             cmd: Some(cmd),
             cancel: cancel_tx,
             thread: Some(thread),
+            hardware: cfg.hardware.clone(),
             samprate: sample_rate as f64,
             frequency: cfg.frequency,
             description,
             samples: 0,
             bits,
             is_real: cfg.is_real,
+            agc: false,
             pending: Vec::new(),
             pending_pos: 0,
             calibrate: cfg.calibrate,
@@ -232,12 +268,12 @@ fn dongle_config(cfg: &FrontendConfig, rate: u32) -> DongleConfig {
         },
         sample_rate: rate as i32,
         gain: cfg.gain.unwrap_or(0.0) as f64,
-        ppm: 0,
+        ppm: cfg.ppm,
         device_index: cfg.device_index as i32,
         direct_sampling: cfg.direct_sampling,
         bias_t: cfg.bias,
         digital_agc: false,
-        offset_tuning: false,
+        offset_tuning: cfg.offset_tuning,
         iq_correction: false,
         profiles: Vec::new(),
     }
@@ -245,6 +281,10 @@ fn dongle_config(cfg: &FrontendConfig, rate: u32) -> DongleConfig {
 
 fn samprate_hint(source: &Box<dyn NativeTrait>, requested: u32) -> u32 {
     source.sample_rate_hz().unwrap_or(requested)
+}
+
+fn cmd_ok<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
+    r.map_err(|e| Error::frontend(e.to_string()))
 }
 
 impl Source for NativeSource {
@@ -308,22 +348,112 @@ impl Source for NativeSource {
         Ok(())
     }
     fn set_agc(&mut self, on: bool) -> Result<()> {
-        if let Some(cmd) = &self.cmd {
-            let _ = cmd.set_gain_mode(if on { 0 } else { 1 });
-        }
+        let Some(cmd) = &self.cmd else {
+            self.agc = false;
+            return Ok(());
+        };
+        let applied = match self.hardware.as_str() {
+            // 0 = automatic tuner gain, 1 = manual.  The RTL digital AGC is a
+            // separate control and stays off, as in rtlsdr.c.
+            "rtlsdr" | "rtl" | "rtl-sdr" => {
+                cmd_ok(cmd.set_gain_mode(if on { 0 } else { 1 }))?;
+                true
+            }
+            "airspy" | "hydrasdr" => {
+                cmd_ok(cmd.command(0x32, on as u32))?; // LNA AGC
+                cmd_ok(cmd.command(0x33, on as u32))?; // mixer AGC
+                true
+            }
+            "airspyhf" => {
+                cmd_ok(cmd.command(0x30, on as u32))?; // RF AGC
+                true
+            }
+            "rx888" => {
+                cmd_ok(cmd.command(0x35, on as u32))?; // tuner AGC
+                true
+            }
+            "sdrplay" => {
+                cmd_ok(cmd.command(0x30, on as u32))?;
+                true
+            }
+            "pluto" => {
+                cmd_ok(cmd.command(0x31, if on { 1 } else { 0 }))?; // slow_attack / manual
+                true
+            }
+            _ => false,
+        };
+        self.agc = applied && on;
         Ok(())
     }
+    fn agc_enabled(&self) -> bool {
+        self.agc
+    }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
-        if let Some(cmd) = &self.cmd {
-            let _ = cmd.set_gain_mode(1);
-            let _ = cmd.set_gain((db * 10.0).max(0.0) as u32);
+        if !db.is_finite() {
+            return Ok(db);
+        }
+        let Some(cmd) = &self.cmd else {
+            return Ok(db);
+        };
+        let tenths = (db.max(0.0) * 10.0).round() as u32;
+        match self.hardware.as_str() {
+            "rtlsdr" | "rtl" | "rtl-sdr" => {
+                cmd_ok(cmd.set_gain_mode(1))?;
+                cmd_ok(cmd.set_gain(tenths))?;
+            }
+            // Drivers whose gain register is calibrated in dB.
+            "rx888" => {
+                cmd_ok(cmd.command(0x35, 0))?; // manual
+                cmd_ok(cmd.command(0x30, tenths))?; // AD8340 VGA, as in rx888.c
+            }
+            "pluto" => {
+                cmd_ok(cmd.command(0x31, 0))?; // manual
+                cmd_ok(cmd.command(0x30, tenths))?;
+            }
+            "lime" => cmd_ok(cmd.command(0x30, tenths))?,
+            // HackRF has separate LNA/VGA stages; map the single gain to VGA,
+            // which has the wider 0-62 dB range.
+            "hackrf" => cmd_ok(cmd.command(0x31, (db.clamp(0.0, 62.0) * 10.0) as u32))?,
+            // Airspy, HydraSDR, SDRplay and Fobos use index-based gain tables,
+            // not dB, so the generic dB gain cannot be applied safely.
+            _ => {}
+        }
+        if matches!(
+            self.hardware.as_str(),
+            "rtlsdr" | "rtl" | "rtl-sdr" | "rx888" | "pluto" | "hackrf"
+        ) {
+            self.agc = false;
+        }
+        Ok(db)
+    }
+    fn set_attenuation(&mut self, db: f32) -> Result<f32> {
+        if !db.is_finite() {
+            return Ok(0.0);
+        }
+        let db = db.abs();
+        let Some(cmd) = &self.cmd else {
+            return Ok(0.0);
+        };
+        let tenths = (db * 10.0).round() as u32;
+        match self.hardware.as_str() {
+            // Airspy HF+ and RX-888 carry the step magnitude in tenths, with
+            // the driver applying the sign.
+            "airspyhf" => cmd_ok(cmd.command(0x32, tenths))?,
+            "rx888" => cmd_ok(cmd.command(0x31, tenths))?,
+            // ELAD's attenuator is a switch, not a dB value.
+            "elad" => {
+                let on = db > 0.0;
+                cmd_ok(cmd.command(0x30, on as u32))?;
+                return Ok(if on { db } else { 0.0 });
+            }
+            // The RTL-SDR has no front-end attenuator.
+            _ => return Ok(0.0),
         }
         Ok(db)
     }
     fn set_bias_tee(&mut self, on: bool) -> Result<()> {
         if let Some(cmd) = &self.cmd {
-            cmd.set_bias_t(on as u32)
-                .map_err(|e| Error::frontend(e.to_string()))?;
+            cmd_ok(cmd.set_bias_t(on as u32))?;
         }
         Ok(())
     }

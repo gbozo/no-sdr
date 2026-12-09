@@ -20,6 +20,12 @@ type SetCenterFreqFn = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
 type SetGainModeFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type SetGainFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type SetFreqCorrectionFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SetDirectSamplingFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SetOffsetTuningFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SetAgcModeFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SetTunerBandwidthFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type GetCenterFreqFn = unsafe extern "C" fn(*mut c_void) -> u32;
+type GetTunerGainFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ResetBufferFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ReadSyncFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *mut c_int) -> c_int;
 type SetBiasTeeFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
@@ -37,6 +43,12 @@ struct Api {
     reset_buffer: ResetBufferFn,
     read_sync: ReadSyncFn,
     set_bias_tee: Option<SetBiasTeeFn>,
+    set_direct_sampling: Option<SetDirectSamplingFn>,
+    set_offset_tuning: Option<SetOffsetTuningFn>,
+    set_agc_mode: Option<SetAgcModeFn>,
+    set_tuner_bandwidth: Option<SetTunerBandwidthFn>,
+    get_center_freq: Option<GetCenterFreqFn>,
+    get_tuner_gain: Option<GetTunerGainFn>,
     get_name: Option<GetNameFn>,
 }
 
@@ -78,6 +90,12 @@ impl Api {
                 reset_buffer: *lib.get(b"rtlsdr_reset_buffer")?,
                 read_sync: *lib.get(b"rtlsdr_read_sync")?,
                 set_bias_tee: lib.get(b"rtlsdr_set_bias_tee").ok().map(|s| *s),
+                set_direct_sampling: lib.get(b"rtlsdr_set_direct_sampling").ok().map(|s| *s),
+                set_offset_tuning: lib.get(b"rtlsdr_set_offset_tuning").ok().map(|s| *s),
+                set_agc_mode: lib.get(b"rtlsdr_set_agc_mode").ok().map(|s| *s),
+                set_tuner_bandwidth: lib.get(b"rtlsdr_set_tuner_bandwidth").ok().map(|s| *s),
+                get_center_freq: lib.get(b"rtlsdr_get_center_freq").ok().map(|s| *s),
+                get_tuner_gain: lib.get(b"rtlsdr_get_tuner_gain").ok().map(|s| *s),
                 get_name: lib.get(b"rtlsdr_get_device_name").ok().map(|s| *s),
                 _lib: lib,
             })
@@ -122,7 +140,7 @@ impl RtlSdrSource {
                 }
             })
             .unwrap_or_else(|| "RTL-SDR".into());
-        let mut s = Self {
+        let s = Self {
             api,
             dev,
             samprate,
@@ -135,6 +153,20 @@ impl RtlSdrSource {
             calibrate: 0.0,
         };
         unsafe {
+            if let Some(f) = s.api.set_direct_sampling {
+                f(s.dev, 0);
+            }
+            if let Some(f) = s.api.set_offset_tuning {
+                f(s.dev, 0);
+            }
+            (s.api.set_freq_correction)(s.dev, 0);
+            if let Some(f) = s.api.set_tuner_bandwidth {
+                f(s.dev, 0);
+            }
+            if let Some(f) = s.api.set_agc_mode {
+                f(s.dev, 0);
+            }
+            (s.api.set_gain_mode)(s.dev, 1);
             (s.api.set_sample_rate)(s.dev, samprate as u32);
             (s.api.set_center_freq)(s.dev, frequency as u32);
             (s.api.reset_buffer)(s.dev);
@@ -146,6 +178,40 @@ impl RtlSdrSource {
         self.ppm = ppm;
         unsafe {
             (self.api.set_freq_correction)(self.dev, ppm);
+        }
+    }
+
+    /// Enable the RTL-SDR direct-sampling input (0 = tuner, 1 = I, 2 = Q).
+    pub fn set_direct_sampling(&mut self, mode: i32) -> Result<()> {
+        match self.api.set_direct_sampling {
+            Some(f) => {
+                let rc = unsafe { f(self.dev, mode) };
+                if rc < 0 {
+                    Err(Error::frontend(format!("rtlsdr_set_direct_sampling: {rc}")))
+                } else {
+                    Ok(())
+                }
+            }
+            None => Err(Error::Unavailable(
+                "rtlsdr_set_direct_sampling symbol not present".into(),
+            )),
+        }
+    }
+
+    /// Enable RTL-SDR offset tuning (mostly rejected by R82xx tuners).
+    pub fn set_offset_tuning(&mut self, on: bool) -> Result<()> {
+        match self.api.set_offset_tuning {
+            Some(f) => {
+                let rc = unsafe { f(self.dev, on as c_int) };
+                if rc < 0 {
+                    Err(Error::frontend(format!("rtlsdr_set_offset_tuning: {rc}")))
+                } else {
+                    Ok(())
+                }
+            }
+            None => Err(Error::Unavailable(
+                "rtlsdr_set_offset_tuning symbol not present".into(),
+            )),
         }
     }
 
@@ -187,7 +253,7 @@ impl Source for RtlSdrSource {
         8
     }
     fn description(&self) -> String {
-        format!("{} ({})", self.name, self.name)
+        format!("{} (librtlsdr)", self.name)
     }
     fn read(&mut self, out: &mut [Complex32]) -> Result<usize> {
         let need = out.len() * 2;
@@ -218,32 +284,50 @@ impl Source for RtlSdrSource {
         if rc < 0 {
             return Err(Error::frontend(format!("set_center_freq: {rc}")));
         }
-        self.frequency = hz;
+        let actual = self
+            .api
+            .get_center_freq
+            .map(|f| unsafe { f(self.dev) as f64 })
+            .unwrap_or(device_hz);
+        self.frequency = actual * (1.0 + self.calibrate);
         unsafe {
             (self.api.reset_buffer)(self.dev);
         }
-        Ok(hz)
+        Ok(self.frequency)
     }
     fn set_agc(&mut self, on: bool) -> Result<()> {
-        unsafe {
-            (self.api.set_gain_mode)(self.dev, if on { 0 } else { 1 });
+        let rc = unsafe { (self.api.set_gain_mode)(self.dev, if on { 0 } else { 1 }) };
+        if rc < 0 {
+            return Err(Error::frontend(format!("set_tuner_gain_mode: {rc}")));
         }
         Ok(())
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
         unsafe {
             (self.api.set_gain_mode)(self.dev, 1);
-            (self.api.set_gain)(self.dev, (db * 10.0) as c_int);
         }
-        Ok(db)
+        let tenths = (db.max(0.0) * 10.0).round() as c_int;
+        let rc = unsafe { (self.api.set_gain)(self.dev, tenths) };
+        if rc < 0 {
+            return Err(Error::frontend(format!("set_tuner_gain: {rc}")));
+        }
+        // Report the hardware step rather than the requested value.
+        let actual = self
+            .api
+            .get_tuner_gain
+            .map(|f| unsafe { f(self.dev) as f32 / 10.0 })
+            .unwrap_or(db);
+        Ok(actual)
     }
     fn set_bias_tee(&mut self, on: bool) -> Result<()> {
         match self.api.set_bias_tee {
             Some(f) => {
-                unsafe {
-                    f(self.dev, on as c_int);
+                let rc = unsafe { f(self.dev, on as c_int) };
+                if rc < 0 {
+                    Err(Error::frontend(format!("rtlsdr_set_bias_tee: {rc}")))
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
             None => Err(Error::Unavailable("bias tee symbol not present".into())),
         }
