@@ -52,6 +52,8 @@ Working rules for this pass:
 - `ad45594` direct sampling/offset tuning at startup.
 - `046523a` linear AGC, FM PLL, spectrum window/scale parity.
 - `d81c92b` zero-frequency mute + pcmcat byte order.
+- `5f603bc` spectrum negative-shift/averaging parity.
+- `75965f8` metadump polling, powers SSM, WAV auxi.
 
 ## Open items
 
@@ -60,11 +62,10 @@ Working rules for this pass:
    TLV or standalone `rdsd` stream.
 2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
    parsed; `advertise`/`dns` parsed but not consumed.
-3. Tools: `powers` now has the rtl_power CSV mode; remaining gaps are SSM
-   source joins, exact ring averaging and legacy multicast filtering.
-   `pcmrecord` is still 16-bit WAV only (no Ogg Opus/segmentation/raw modes),
-   and `metadump`/`control` remain simplified CLIs.  `pcmcat -b` now selects
-   byte order.
+3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls and
+   formats GPS time; pcmrecord writes SDR Console `auxi`.  Remaining:
+   pcmrecord is 16-bit WAV only (no Ogg Opus/segmentation/raw modes),
+   metadump compact formatting/GPS packet time, and the simplified control UI.
 4. Front-end backends: Soapy sample-rate range snapping, per-element gain,
    and scale_AD gaincal are incomplete; several index/step-gain drivers need
    driver-specific tables.  `if_power_max` is tracked but not on the wire.
@@ -74,5 +75,6 @@ Working rules for this pass:
    full reorder/resequence queues are not.
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
    averaging clamps and full-span groups; it still reconstructs history from
-   overlap-save blocks rather than a front-end raw-A/D ring.
+   overlap-save blocks rather than a front-end raw-A/D ring.  Remaining RDS
+   work is ODA/EON variants and RDS2; a standalone rdsd stream is not ported.
 8. Tests: expand parity-focused coverage for config expansion and tools.
