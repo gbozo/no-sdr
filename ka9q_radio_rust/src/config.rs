@@ -69,7 +69,9 @@ impl Section {
     }
 
     pub fn get_bool(&self, key: &str, default: bool) -> bool {
-        self.get(key).map(parse_bool).unwrap_or(default)
+        // iniparser returns the caller's default when a value is present but
+        // not recognisable, rather than silently treating it as false.
+        self.get(key).and_then(parse_bool_opt).unwrap_or(default)
     }
 
     pub fn get_string<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
@@ -126,8 +128,26 @@ impl Dictionary {
     /// mirroring radiod's `radiod@name.conf.d/` convention.
     pub fn load_with_dropins(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut d = Self::load(path)?;
+        if path.is_dir() {
+            let mut files: Vec<_> = fs::read_dir(path)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+                .collect();
+            files.sort();
+            let mut d = Self::default();
+            for f in files {
+                d.merge(Self::load(&f)?);
+            }
+            return Ok(d);
+        }
         let dropin = PathBuf::from(format!("{}.d", path.display()));
+        // C also accepts a configuration directory with no primary file.
+        let mut d = match Self::load(path) {
+            Ok(d) => d,
+            Err(_) if dropin.is_dir() => Self::default(),
+            Err(e) => return Err(e),
+        };
         if dropin.is_dir() {
             let mut files: Vec<_> = fs::read_dir(&dropin)?
                 .filter_map(|e| e.ok())
@@ -377,12 +397,32 @@ fn unquote(s: &str) -> String {
     s.to_string()
 }
 
-/// Parse a boolean the way iniparser does (`y/yes/true/on/1`, `n/no/false/off/0`).
+/// Parse a boolean the way iniparser does, returning `None` for an
+/// unrecognised value so the caller can keep its previous/default setting.
+///
+/// iniparser only inspects the first character (`y/Y/1/t/T` → true,
+/// `n/N/0/f/F` → false) and returns the supplied default otherwise.  The
+/// explicit words `on`/`off` and `enable*`/`disable*` are accepted as a
+/// compatible extension because they occur in hand-written configs.
+pub fn parse_bool_opt(s: &str) -> Option<bool> {
+    let s = s.trim();
+    let first = s.chars().next()?;
+    match first {
+        'y' | 'Y' | '1' | 't' | 'T' => Some(true),
+        'n' | 'N' | '0' | 'f' | 'F' => Some(false),
+        _ => match s.to_ascii_lowercase().as_str() {
+            "on" | "enable" | "enabled" => Some(true),
+            "off" | "disable" | "disabled" => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// Parse a boolean, treating an unrecognised value as false.
+///
+/// Prefer [`parse_bool_opt`] where an existing setting should be preserved.
 pub fn parse_bool(s: &str) -> bool {
-    matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes" | "true" | "t" | "on" | "1" | "enable" | "enabled"
-    )
+    parse_bool_opt(s).unwrap_or(false)
 }
 
 /// Parse an integer with optional `k`/`m`/`g` SI suffix.
@@ -402,6 +442,13 @@ pub fn parse_number(s: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
+    // parse_frequency() ignores ',' entirely (it only marks that a radix was
+    // seen), so thousands separators such as "14,074,000" are accepted.
+    let s = if s.contains(',') {
+        std::borrow::Cow::Owned(s.replace(',', ""))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    };
     let lower = s.to_ascii_lowercase();
     // SI / frequency multiplier, possibly used as an embedded decimal point
     // ("14m074000" = 14.074 MHz).
@@ -423,6 +470,28 @@ pub fn parse_number(s: &str) -> Option<f64> {
         return num.parse::<f64>().ok().map(|v| v * mult);
     }
     s.parse::<f64>().ok()
+}
+
+/// Parse a frequency like C `parse_frequency(s, heuristics)`.  A bare number
+/// below 500 is treated as MHz and below 100000 as kHz; a decimal point, comma
+/// or SI suffix disables the heuristic.
+pub fn parse_frequency(s: &str, heuristics: bool) -> Option<f64> {
+    let v = parse_number(s)?;
+    if !heuristics {
+        return Some(v);
+    }
+    let t = s.trim().to_ascii_lowercase();
+    let explicit =
+        t.contains('.') || t.contains(',') || t.contains('k') || t.contains('m') || t.contains('g');
+    if explicit {
+        Some(v)
+    } else if v < 500.0 {
+        Some(v * 1e6)
+    } else if v < 100_000.0 {
+        Some(v * 1e3)
+    } else {
+        Some(v)
+    }
 }
 
 fn nearest<'a>(input: &str, choices: &'a [&str]) -> Option<&'a str> {
@@ -512,5 +581,27 @@ mod tests {
     fn comments_and_quotes() {
         let d = Dictionary::parse("[a]\nkey = \"x;y\" # z\n").unwrap();
         assert_eq!(d.get_string("a", "key", ""), "x;y");
+    }
+
+    #[test]
+    fn unknown_boolean_keeps_default() {
+        // iniparser only looks at the first character and falls back to the
+        // caller's default for anything it does not recognise.
+        let d = Dictionary::parse("[s]\na = maybe\nb = yes\nc = 0\nd = on\n").unwrap();
+        assert!(d.get_bool("s", "a", true));
+        assert_eq!(d.get_bool("s", "a", false), false);
+        assert!(d.get_bool("s", "b", false));
+        assert!(!d.get_bool("s", "c", true));
+        assert!(d.get_bool("s", "d", false));
+        assert_eq!(parse_bool_opt("perhaps"), None);
+        assert_eq!(parse_bool_opt("TRUE"), Some(true));
+        assert_eq!(parse_bool_opt("off"), Some(false));
+    }
+
+    #[test]
+    fn frequency_thousands_separators() {
+        assert_eq!(parse_number("14,074,000"), Some(14_074_000.0));
+        // parse_frequency treats ',' as a radix marker, not a decimal point.
+        assert_eq!(parse_number("14,074"), Some(14_074.0));
     }
 }

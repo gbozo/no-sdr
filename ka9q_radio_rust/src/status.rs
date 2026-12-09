@@ -317,20 +317,13 @@ impl Encoder {
         self.int32(ty, x.to_bits())
     }
 
-    /// Encode a double only if no more than three leading bytes of its IEEE
-    /// representation are zero, matching the C decoder's float/double
-    /// disambiguation heuristic.
+    /// Encode a double.  Like the C encoder, leading zero bytes are
+    /// suppressed, so a zero double becomes a zero-length value.
     pub fn double(&mut self, ty: StatusType, x: f64) -> &mut Self {
         if x.is_nan() {
             return self;
         }
-        let bits = x.to_bits();
-        let zeros = (bits.leading_zeros() / 8).min(8);
-        if zeros > 3 {
-            // The C encoder always sends doubles with full width; it never
-            // applies the float ambiguity rule here.
-        }
-        self.int64(ty, bits)
+        self.int64(ty, x.to_bits())
     }
 
     pub fn raw(&mut self, ty: StatusType, data: &[u8]) -> &mut Self {
@@ -425,7 +418,13 @@ impl Tlv<'_> {
         self.as_u64() != 0
     }
     pub fn as_f32(&self) -> f32 {
-        f32::from_bits(self.as_u32())
+        // C's decode_float() treats a value wider than four bytes as a
+        // (possibly compressed) double and casts it.
+        if self.value.len() > 4 {
+            self.as_f64() as f32
+        } else {
+            f32::from_bits(self.as_u32())
+        }
     }
     pub fn as_f64(&self) -> f64 {
         f64::from_bits(self.as_u64())
@@ -547,6 +546,8 @@ pub fn is_poll(data: &[u8]) -> bool {
 pub struct FrontendStatus {
     pub description: String,
     pub metadata_dest: Option<SocketAddr>,
+    /// Hardware LO is locked by a configured `[hardware] frequency`.
+    pub lock: bool,
     pub samprate: f64,
     pub frequency: f64,
     pub calibrate: f64,
@@ -578,6 +579,7 @@ impl Default for FrontendStatus {
         Self {
             description: String::new(),
             metadata_dest: None,
+            lock: false,
             samprate: 0.0,
             frequency: 0.0,
             calibrate: 0.0,
@@ -673,11 +675,18 @@ pub struct ChannelStatus {
     pub metadata_packets: u64,
     pub filter_drops: i32,
     pub status_interval: i32,
+    pub maxdelay: i32,
+    pub lock: bool,
     pub opus_bitrate: i32,
     pub opus_bandwidth: i32,
     pub opus_application: i32,
     pub opus_fec: i32,
     pub opus_dtx: bool,
+    /// Miscellaneous option bits (`SETOPTS`/`CLEAROPTS`).
+    pub options: u64,
+    pub output_errors: u64,
+    pub tp1: f32,
+    pub tp2: f32,
     pub spectrum: SpectrumStatus,
     pub bin_bytes: Vec<u8>,
 }
@@ -765,11 +774,17 @@ impl Default for ChannelStatus {
             metadata_packets: 0,
             filter_drops: 0,
             status_interval: 0,
+            maxdelay: 0,
+            lock: false,
             opus_bitrate: 0,
             opus_bandwidth: 0,
             opus_application: 0,
             opus_fec: 0,
             opus_dtx: false,
+            options: 0,
+            output_errors: 0,
+            tp1: f32::NAN,
+            tp2: f32::NAN,
             spectrum: SpectrumStatus::default(),
             bin_bytes: Vec::new(),
         }
@@ -830,6 +845,13 @@ impl ChannelStatus {
                 StatusType::SWEEP_PERIOD => self.sweep_period = t.as_f64(),
                 StatusType::SWEEP_START => self.sweep_start = t.as_f64(),
                 StatusType::FILTER_DROPS => self.filter_drops = t.as_i32(),
+                StatusType::TP1 => self.tp1 = t.as_f32(),
+                StatusType::TP2 => self.tp2 = t.as_f32(),
+                StatusType::LOCK => self.lock = t.as_bool(),
+                StatusType::SETOPTS => self.options |= t.as_u64(),
+                StatusType::CLEAROPTS => self.options &= !t.as_u64(),
+                StatusType::OUTPUT_ERRORS => self.output_errors = t.as_u64(),
+                StatusType::MAXDELAY => self.maxdelay = t.as_i32(),
                 StatusType::NOISE_DENSITY => self.n0 = dB2power(t.as_f32()),
                 StatusType::DEMOD_TYPE => self.demod_type = DemodType::from_i32(t.as_i32()),
                 StatusType::PRESET => {
@@ -1181,26 +1203,32 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
         if ch.sweep_start != 0.0 {
             e.double(StatusType::SWEEP_START, ch.sweep_start);
         }
-        e.int(StatusType::MAXDELAY, 0);
-        if ch.output_ttl != 0 {
-            e.int32(StatusType::OUTPUT_TTL, ch.output_ttl as u32);
+        if let Some(sa) = ch.output_source {
+            e.socket(StatusType::OUTPUT_DATA_SOURCE_SOCKET, &sa);
         }
         if let Some(sa) = ch.output_dest {
             e.socket(StatusType::OUTPUT_DATA_DEST_SOCKET, &sa);
         }
-        if let Some(sa) = ch.output_source {
-            e.socket(StatusType::OUTPUT_DATA_SOURCE_SOCKET, &sa);
-        }
+        // modes.c always writes these, even when zero.
+        e.int32(StatusType::OUTPUT_TTL, ch.output_ttl as u32);
+        e.int32(StatusType::RTP_PT, ch.rtp_pt as u32);
         e.int32(StatusType::STATUS_INTERVAL, ch.status_interval as u32);
         e.int32(
             StatusType::OUTPUT_ENCODING,
             ch.output_encoding as i32 as u32,
         );
-        e.boolean(StatusType::LOCK, false);
-        e.int32(StatusType::RTP_PT, ch.rtp_pt as u32);
+        e.int32(StatusType::MAXDELAY, ch.maxdelay as u32);
     }
-    // C sends this after the mode-specific section, even for spectrum.
+    // C sends these after the mode-specific section, even for spectrum.
     e.int64(StatusType::OUTPUT_METADATA_PACKETS, ch.metadata_packets);
+    if ch.tp1.is_finite() {
+        e.float(StatusType::TP1, ch.tp1);
+    }
+    if ch.tp2.is_finite() {
+        e.float(StatusType::TP2, ch.tp2);
+    }
+    e.int64(StatusType::SETOPTS, ch.options);
+    e.int64(StatusType::OUTPUT_ERRORS, ch.output_errors);
     e.eol();
     e.finish()
 }
@@ -1289,5 +1317,73 @@ mod tests {
         assert_eq!(c2.demod_type, DemodType::Fm);
         assert!((c2.tune_freq - 100_100_000.0).abs() < 0.01);
         assert!((f2.frequency - 100_000_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn status_covers_tail_fields() {
+        let f = FrontendStatus::default();
+        let c = ChannelStatus {
+            ssrc: 1,
+            maxdelay: 3,
+            output_ttl: 0,
+            output_errors: 17,
+            options: 0x42,
+            tp1: 1.5,
+            tp2: -2.25,
+            ..Default::default()
+        };
+        let bytes = encode_channel_status(&f, &c);
+        let types: Vec<u8> = TlvIter::new(&bytes[1..]).map(|t| t.ty).collect();
+        // C always emits MAXDELAY and OUTPUT_TTL, even for a zero TTL.
+        assert!(types.contains(&(StatusType::MAXDELAY as u8)));
+        assert!(types.contains(&(StatusType::OUTPUT_TTL as u8)));
+        assert!(types.contains(&(StatusType::SETOPTS as u8)));
+        assert!(types.contains(&(StatusType::OUTPUT_ERRORS as u8)));
+        assert!(types.contains(&(StatusType::TP1 as u8)));
+        assert!(types.contains(&(StatusType::TP2 as u8)));
+
+        let mut c2 = ChannelStatus::default();
+        decode_status(&bytes, &mut FrontendStatus::default(), &mut c2).unwrap();
+        assert_eq!(c2.maxdelay, 3);
+        assert_eq!(c2.output_errors, 17);
+        assert_eq!(c2.options, 0x42);
+        assert_eq!(c2.tp1, 1.5);
+        assert_eq!(c2.tp2, -2.25);
+    }
+
+    #[test]
+    fn test_points_omitted_when_unset() {
+        let f = FrontendStatus::default();
+        let bytes = encode_channel_status(&f, &ChannelStatus::default());
+        let types: Vec<u8> = TlvIter::new(&bytes[1..]).map(|t| t.ty).collect();
+        assert!(!types.contains(&(StatusType::TP1 as u8)));
+        assert!(!types.contains(&(StatusType::TP2 as u8)));
+    }
+
+    #[test]
+    fn setopts_and_clearopts_decode() {
+        let mut e = Encoder::new();
+        e.buf.push(PacketType::Status as u8);
+        e.int64(StatusType::SETOPTS, 0b0101);
+        e.int64(StatusType::CLEAROPTS, 0b0001);
+        e.eol();
+        let mut c = ChannelStatus {
+            options: 0b1000,
+            ..Default::default()
+        };
+        decode_status(&e.finish(), &mut FrontendStatus::default(), &mut c).unwrap();
+        assert_eq!(c.options, 0b1100);
+    }
+
+    #[test]
+    fn float_decoder_accepts_wider_double_values() {
+        // radio_status.c's decode_float() casts a value longer than four
+        // bytes as a double rather than truncating its mantissa.
+        let value = 1234.5f64.to_bits().to_be_bytes();
+        let tlv = Tlv {
+            ty: StatusType::RESOLUTION_BW as u8,
+            value: &value,
+        };
+        assert!((tlv.as_f32() - 1234.5).abs() < 1e-3);
     }
 }

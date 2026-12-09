@@ -607,9 +607,9 @@ pub mod opus_consts {
     pub const APPLICATION_VOIP: i32 = 2048;
     pub const APPLICATION_AUDIO: i32 = 2049;
     pub const APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051;
-    pub const SIGNAL_AUTO: i32 = 1101;
-    pub const SIGNAL_VOICE: i32 = 1102;
-    pub const SIGNAL_MUSIC: i32 = 1103;
+    pub const SIGNAL_AUTO: i32 = -1000;
+    pub const SIGNAL_VOICE: i32 = 3001;
+    pub const SIGNAL_MUSIC: i32 = 3002;
 }
 
 /// Peak normalize a stereo/mono block to `target` peak amplitude.
