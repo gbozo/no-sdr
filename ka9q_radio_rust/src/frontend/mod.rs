@@ -79,6 +79,8 @@ pub struct FrontendConfig {
     pub bias: bool,
     pub is_real: bool,
     pub bits: u32,
+    /// RTL-SDR direct sampling: 0 = tuner, 1 = I, 2 = Q.
+    pub direct_sampling: i32,
     pub min_if: f32,
     pub max_if: f32,
     pub device_index: usize,
@@ -105,6 +107,7 @@ impl Default for FrontendConfig {
             bias: false,
             is_real: false,
             bits: 16,
+            direct_sampling: 0,
             min_if: -0.5,
             max_if: 0.5,
             device_index: 0,
@@ -177,6 +180,14 @@ impl FrontendConfig {
         }
         if let Some(v) = dict.get(&hardware, "bits") {
             cfg.bits = v.parse().unwrap_or(cfg.bits);
+        }
+        if let Some(v) = dict
+            .get(&hardware, "direct_sampling")
+            .or_else(|| dict.get(&hardware, "direct-sampling"))
+        {
+            cfg.direct_sampling =
+                v.parse()
+                    .unwrap_or_else(|_| if crate::config::parse_bool(v) { 1 } else { 0 });
         }
         if let Some(v) = dict.get(&hardware, "serial") {
             cfg.serial = Some(v.to_string());

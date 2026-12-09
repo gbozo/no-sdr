@@ -232,7 +232,7 @@ fn dongle_config(cfg: &FrontendConfig, rate: u32) -> DongleConfig {
         gain: cfg.gain.unwrap_or(0.0) as f64,
         ppm: 0,
         device_index: cfg.device_index as i32,
-        direct_sampling: 0,
+        direct_sampling: cfg.direct_sampling,
         bias_t: cfg.bias,
         digital_agc: false,
         offset_tuning: false,

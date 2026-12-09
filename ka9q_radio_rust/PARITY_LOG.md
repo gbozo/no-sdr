@@ -52,7 +52,8 @@ Working rules for this pass:
 4. Front-end backends: tuning range, gain/attenuation/AGC, direct sampling,
    bias-T, sample-rate handling per driver.  rtl_tcp/librtlsdr now retain
    partial packet samples; sig_gen gain/attenuation are absolute; configured
-   gain/atten/bias applied before reader start.  Native/Soapy per-driver
-   capabilities still need audit.
+   gain/atten/bias applied before reader start; `direct_sampling` config is
+   forwarded to native RTL-SDR.  Native/Soapy AGC and per-driver capability
+   handling still need audit.
 5. Decoder bridge: raw decoder lifecycle, rates, bandwidth, DB retention.
 6. Tests: add parity-focused unit/integration tests for each fixed item.
