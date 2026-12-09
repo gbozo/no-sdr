@@ -49,9 +49,9 @@ Working rules for this pass:
 
 ## Open items
 
-1. RDS: group 14A EON, programme-item/language, TA/M/S flags and accented
-   character translation remain unimplemented.  RDS is still in-process, not a
-   status TLV or standalone `rdsd` stream.
+1. RDS: EON variants 5-9/12-15, LF/MF AF mapping, Method B regional pairing,
+   ODA groups and RDS2/UCS-2 remain.  RDS is still in-process, not a status
+   TLV or standalone `rdsd` stream.
 2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
    parsed; `advertise`/`dns` parsed but not consumed.
 3. Tools: `powers` is still a status CSV logger, not C's rtl_power-compatible
