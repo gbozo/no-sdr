@@ -461,6 +461,7 @@ pub struct ChannelRuntime {
     pub output_samples: u64,
     pub packets: u64,
     pub packets_in: u64,
+    pub status_packets: u64,
     pub errors: u64,
     pub filter_drops: i32,
     pub clocktime: i64,
@@ -601,8 +602,11 @@ impl ChannelRuntime {
         let dest = cfg.dest;
         let mut out = None;
         let mut status_out = None;
+        let mut source_socket = None;
         if let Some(d) = dest {
-            out = Some(UdpSender::new(d, cfg.ttl, true, iface)?);
+            let sender = UdpSender::new(d, cfg.ttl, true, iface)?;
+            source_socket = sender.local_addr().ok();
+            out = Some(sender);
             let mut stat = d;
             stat.set_port(crate::DEFAULT_STAT_PORT);
             status_out = Some(UdpSender::new(stat, cfg.ttl, true, iface)?);
@@ -634,6 +638,7 @@ impl ChannelRuntime {
             output_samples: 0,
             packets: 0,
             packets_in: 0,
+            status_packets: 0,
             errors: 0,
             filter_drops: 0,
             clocktime: 0,
@@ -659,7 +664,7 @@ impl ChannelRuntime {
                 _ => None,
             },
             last_decodes: Vec::new(),
-            source_socket: None,
+            source_socket,
             frontend_description: frontend.description.clone(),
             cfg,
         })
@@ -1000,7 +1005,7 @@ impl ChannelRuntime {
             output_samples: self.output_samples,
             rtp_timesnap: self.rtp.timestamp,
             data_packets: self.packets,
-            metadata_packets: self.packets_in,
+            metadata_packets: self.status_packets,
             filter_drops: self.filter_drops,
             status_interval: self.update,
             opus_bitrate: self.cfg.opus_bitrate,
@@ -1243,6 +1248,7 @@ impl ChannelRuntime {
         let was_silent = self.was_silent;
         let samples = self.samples;
         let output_samples = self.output_samples;
+        let status_packets = self.status_packets;
         let packets = self.packets;
         let errors = self.errors;
         let mut fresh = ChannelRuntime::new(
@@ -1288,6 +1294,7 @@ impl ChannelRuntime {
         self.queue_age = 0;
         self.samples = samples;
         self.output_samples = output_samples;
+        self.status_packets = status_packets;
         self.packets = packets;
         self.errors = errors;
         Ok(())

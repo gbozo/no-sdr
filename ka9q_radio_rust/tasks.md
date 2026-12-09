@@ -75,6 +75,12 @@
 - **Spectrum BIN_DATA units**: float bins are now linear power like
   `spectrum.c`; the 1-byte format converts with `base = power2dB(min)` and a
   1/256 dB step.
+- **Status completeness**: channel packets now always include
+  `OUTPUT_METADATA_PACKETS`, `OUTPUT_DATA_SOURCE_SOCKET` is populated from the
+  actual RTP socket, and front-end IQ imbalance/phase are encoded when set.
+- **RTP receiver accounting**: `AudioStream.drops` no longer accumulates the
+  cumulative `RtpReceiver.drops` on every packet, and a new SSRC resets
+  sequence/loss state.
 - **RTP packet sizing and queueing**: PCM/float/mu-law/A-law output is split
   at `BYTES_PER_PKT = 1440`; Opus uses legal frame sizes up to 120 ms.
   `buffer`/maxdelay queueing now matches `send_output()`: audio is held until

@@ -119,7 +119,8 @@ impl AudioStream {
         self.packets += 1;
         self.bytes += payload.len() as u64;
         self.rtp.process(&h, payload.len());
-        self.drops += self.rtp.drops;
+        // `rtp.drops` is cumulative, not a per-packet delta.
+        self.drops = self.rtp.drops;
         self.ssrc = h.ssrc;
         let info = self.map.get(h.payload_type);
         let mut rate = if info.samprate > 0 {

@@ -455,16 +455,20 @@ impl RtpReceiver {
     /// skipped (for timestamp continuity) and sets `dropped`/`dupe`.
     pub fn process(&mut self, h: &RtpHeader, payload_len: usize) -> RtpEvent {
         let mut ev = RtpEvent::default();
-        if !self.init {
-            self.init = true;
-            self.ssrc = h.ssrc;
-            self.payload_type = h.payload_type;
-            self.seq = h.seq;
-            self.timestamp = h.timestamp;
-            self.last_seq = Some(h.seq);
-            self.last_timestamp = h.timestamp;
-            self.packets = 1;
-            self.bytes = payload_len as u64;
+        if !self.init || self.ssrc != h.ssrc {
+            // New stream/SSRC: restart sequence and loss accounting.
+            *self = Self {
+                init: true,
+                ssrc: h.ssrc,
+                payload_type: h.payload_type,
+                seq: h.seq,
+                timestamp: h.timestamp,
+                last_seq: Some(h.seq),
+                last_timestamp: h.timestamp,
+                packets: 1,
+                bytes: payload_len as u64,
+                ..Self::default()
+            };
             return ev;
         }
         self.bytes += payload_len as u64;

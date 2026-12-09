@@ -797,6 +797,7 @@ impl ChannelStatus {
                 StatusType::INPUT_SAMPRATE => frontend.samprate = t.as_u32() as f64,
                 StatusType::FE_ISREAL => frontend.isreal = t.as_bool(),
                 StatusType::CALIBRATE => frontend.calibrate = t.as_f64(),
+                StatusType::DIRECT_CONVERSION => frontend.direct_conversion = t.as_bool(),
                 StatusType::RF_GAIN => frontend.rf_gain = t.as_f32(),
                 StatusType::RF_ATTEN => frontend.rf_atten = t.as_f32(),
                 StatusType::RF_LEVEL_CAL => frontend.rf_level_cal = t.as_f32(),
@@ -957,6 +958,12 @@ pub fn encode_frontend_status(frontend: &FrontendStatus) -> Vec<u8> {
         e.float(StatusType::RF_LEVEL_CAL, frontend.rf_level_cal);
     }
     e.boolean(StatusType::RF_AGC, frontend.rf_agc);
+    if frontend.gain_error.is_finite() {
+        e.float(StatusType::IQ_IMBALANCE, power2dB(frontend.gain_error));
+    }
+    if frontend.phase_error.is_finite() {
+        e.float(StatusType::IQ_PHASE, frontend.phase_error);
+    }
     if frontend.lna_gain != 0 || frontend.mixer_gain != 0 || frontend.if_gain != 0 {
         e.int32(StatusType::LNA_GAIN, frontend.lna_gain as u32);
         e.int32(StatusType::MIXER_GAIN, frontend.mixer_gain as u32);
@@ -1013,6 +1020,12 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
         e.float(StatusType::RF_LEVEL_CAL, frontend.rf_level_cal);
     }
     e.boolean(StatusType::RF_AGC, frontend.rf_agc);
+    if frontend.gain_error.is_finite() {
+        e.float(StatusType::IQ_IMBALANCE, power2dB(frontend.gain_error));
+    }
+    if frontend.phase_error.is_finite() {
+        e.float(StatusType::IQ_PHASE, frontend.phase_error);
+    }
     if frontend.lna_gain != 0 || frontend.mixer_gain != 0 || frontend.if_gain != 0 {
         e.int32(StatusType::LNA_GAIN, frontend.lna_gain as u32);
         e.int32(StatusType::MIXER_GAIN, frontend.mixer_gain as u32);
@@ -1186,6 +1199,8 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
         e.boolean(StatusType::LOCK, false);
         e.int32(StatusType::RTP_PT, ch.rtp_pt as u32);
     }
+    // C sends this after the mode-specific section, even for spectrum.
+    e.int64(StatusType::OUTPUT_METADATA_PACKETS, ch.metadata_packets);
     e.eol();
     e.finish()
 }

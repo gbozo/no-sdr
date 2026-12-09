@@ -552,6 +552,7 @@ pub fn spawn_channel(
                                 &stat_addr,
                                 global_status.as_ref(),
                             );
+                            runtime.status_packets += 1;
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -599,6 +600,7 @@ pub fn spawn_channel(
                         &stat_addr,
                         global_status.as_ref(),
                     );
+                    runtime.status_packets += 1;
                 }
                 // 4. Lifetime.
                 if runtime.lifetime > 0 {
