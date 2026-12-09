@@ -54,12 +54,13 @@ Working rules for this pass:
 - `d81c92b` zero-frequency mute + pcmcat byte order.
 - `5f603bc` spectrum negative-shift/averaging parity.
 - `75965f8` metadump polling, powers SSM, WAV auxi.
+- `df8d2a6` RDS EON variants and ODA registry.
 
 ## Open items
 
-1. RDS: EON variants 5-9/12-15, LF/MF AF mapping, Method B regional pairing,
-   ODA groups and RDS2/UCS-2 remain.  RDS is still in-process, not a status
-   TLV or standalone `rdsd` stream.
+1. RDS: EON variants and 3A ODA registration/payload capture are in; full
+   Method B regional pairing, LF/MF AF conversion, application decoders
+   (RT+/TMC/etc.), RDS2/UCS-2 and wire/standalone `rdsd` integration remain.
 2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
    parsed; `advertise`/`dns` parsed but not consumed.
 3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls and
