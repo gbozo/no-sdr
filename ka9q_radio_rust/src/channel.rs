@@ -1015,7 +1015,11 @@ impl ChannelRuntime {
             sweep_period: self.cfg.sweep_period,
             sweep_start: self.cfg.sweep_start,
             demod_type: self.cfg.demod,
-            preset: self.cfg.name.clone(),
+            preset: if self.cfg.preset.is_empty() {
+                self.cfg.name.clone()
+            } else {
+                self.cfg.preset.clone()
+            },
             filter_low: self.cfg.low,
             filter_high: self.cfg.high,
             kaiser_beta: self.cfg.kaiser_beta,
@@ -1096,6 +1100,7 @@ impl ChannelRuntime {
             opus_fec: self.cfg.opus_fec,
             opus_dtx: self.cfg.opus_dtx,
             maxdelay: self.cfg.buffer.clamp(0, 4) as i32,
+            options: self.cfg.options,
             output_errors: self.errors,
             spectrum: self.spectrum.clone(),
             bin_bytes: self.bin_bytes.clone(),

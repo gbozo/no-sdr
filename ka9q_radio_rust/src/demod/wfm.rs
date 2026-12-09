@@ -22,7 +22,9 @@ const RDS_HZ: f64 = 57_000.0;
 const LOW_CUT: f32 = 50.0;
 const HIGH_CUT: f32 = 15_000.0;
 const PILOT_BW: f32 = 50.0;
-const RDS_BW: f32 = 2_400.0;
+// rdsd.c uses a 2 kHz-wide subcarrier filter (RDS occupies +/-2.4 kHz but
+// the C receiver's skirts are set at +/-1 kHz).
+const RDS_BW: f32 = 2_000.0;
 
 /// One output filter plus its fixed fine-tuning values.
 struct WfmFilter {

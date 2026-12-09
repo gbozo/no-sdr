@@ -180,6 +180,7 @@ impl Radiod {
             .or_else(|| dict.get("global", "preset"))
             .unwrap_or("am");
         if preset_table.section(mode).is_some() {
+            template.preset = mode.to_string();
             template.apply_section(&preset_table, mode, blocktime);
         }
         template.apply_section(&dict, "global", blocktime);

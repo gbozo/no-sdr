@@ -503,6 +503,7 @@ pub fn spawn_channel(
                             for cmd in req.commands {
                                 if let ChannelCommand::SetPreset(ref p) = cmd {
                                     if presets.section(p).is_some() {
+                                        runtime.cfg.preset = p.to_string();
                                         runtime.cfg.apply_section(&presets, p, blocktime);
                                         runtime.cfg.apply_demod_defaults();
                                         restart = true;

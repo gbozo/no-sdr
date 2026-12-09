@@ -185,6 +185,8 @@ pub const CHANNEL_KEYS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct ChannelConfig {
     pub name: String,
+    /// Preset section applied to this channel (status `PRESET`).
+    pub preset: String,
     pub demod: DemodType,
     pub samprate: u32,
     pub channels: u8,
@@ -265,6 +267,7 @@ impl Default for ChannelConfig {
     fn default() -> Self {
         Self {
             name: "new chan".into(),
+            preset: String::new(),
             demod: DemodType::Idle,
             samprate: DEFAULT_LINEAR_SAMPRATE,
             channels: 1,
@@ -399,6 +402,7 @@ impl ChannelConfig {
             .or_else(|| dict.get(section, "preset"));
         if let (Some(p), Some(table)) = (preset, preset_table) {
             if table.section(p).is_some() {
+                cfg.preset = p.to_string();
                 cfg.apply_section(table, p, blocktime);
             }
         }
