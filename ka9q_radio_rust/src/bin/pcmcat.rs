@@ -30,6 +30,7 @@ fn main() {
     let mut exec = None;
     let mut config = None;
     let mut ssrc_filter: Option<u32> = None;
+    let mut byte_order: Option<bool> = None; // true = big endian
     let mut quiet = false;
     let mut verbose = 0u8;
     let mut it = std::env::args().skip(1);
@@ -62,9 +63,9 @@ fn main() {
                 }
             }
             "-b" | "--byteswap" => {
-                // Accepted for C CLI compatibility.  The RTP payload type
-                // table already selects the correct byte order.
-                let _ = need();
+                // C's -b argument selects byte order explicitly; without it
+                // the RTP payload type decides.
+                byte_order = Some(need() != "0");
             }
             "-d" | "--data" => data = Some(need()),
             "--iface" => iface = Some(need()),
@@ -156,16 +157,18 @@ fn main() {
                         pkt.samples.len()
                     );
                 }
+                let be = byte_order
+                    .unwrap_or(matches!(stream.encoding, ka9q_radio::rtp::Encoding::S16Be));
                 if pkt.gap_samples > 0 {
                     let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
                     if verbose > 1 {
                         eprintln!("pcmcat: padding {} gap samples", silence.len());
                     }
-                    if !emit(&silence, &mut child) {
+                    if !emit(&silence, &mut child, be) {
                         return;
                     }
                 }
-                if !emit(&pkt.samples, &mut child) {
+                if !emit(&pkt.samples, &mut child, be) {
                     return;
                 }
             }
@@ -181,11 +184,17 @@ fn main() {
 
 /// Write interleaved f32 samples as S16LE to the child or stdout.  Returns
 /// false when stdout is closed.
-fn emit(samples: &[f32], child: &mut Option<std::process::Child>) -> bool {
+fn emit(samples: &[f32], child: &mut Option<std::process::Child>, big_endian: bool) -> bool {
     if let Some(c) = child {
         if let Some(stdin) = &mut c.stdin {
             for &s in samples {
-                let _ = stdin.write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
+                let v = f32_to_i16_sat(s * 32768.0);
+                let b = if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                };
+                let _ = stdin.write_all(&b);
             }
             let _ = stdin.flush();
         }
@@ -193,10 +202,13 @@ fn emit(samples: &[f32], child: &mut Option<std::process::Child>) -> bool {
     } else {
         let mut out = std::io::stdout().lock();
         for &s in samples {
-            if out
-                .write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())
-                .is_err()
-            {
+            let v = f32_to_i16_sat(s * 32768.0);
+            let b = if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            if out.write_all(&b).is_err() {
                 return false;
             }
         }

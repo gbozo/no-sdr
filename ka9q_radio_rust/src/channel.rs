@@ -742,6 +742,12 @@ impl ChannelRuntime {
 
     pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<Vec<f32>>> {
         self.input_samples = self.input_samples.wrapping_add(frame.block_len as u64);
+        // A zero RF frequency mutes the channel (modes.c/linear.c/fm.c).
+        if self.cfg.freq == 0.0 {
+            self.output_power = 0.0;
+            self.silence = true;
+            return Ok(None);
+        }
         let sweep = self.sweep_offset(frame.jobnum);
         self.filter.set_sweep_rate(self.cfg.sweep_rate);
         self.tune_to(frontend_freq, sweep);
