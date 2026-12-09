@@ -8,11 +8,12 @@
 //! updates its payload table whenever a beacon arrives.  This mirrors
 //! `process_status()`/`add_pt()` in the C `pcmrecord`/`monitor` tools.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::audio::{decode_pcm, OpusDecoder};
-use crate::multicast::UdpReceiver;
+use crate::multicast::{join_group, UdpReceiver};
 use crate::rtp::{Encoding, PayloadInfo, PayloadMap, RtpHeader, RtpReceiver, RTP_MIN_SIZE};
 use crate::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
 use crate::{Error, Result, DEFAULT_STAT_PORT, PKTSIZE};
@@ -35,6 +36,8 @@ pub struct AudioPacket {
 /// A receiver for one RTP audio stream.
 pub struct AudioStream {
     recv: UdpReceiver,
+    /// Channel status beacons: one socket on port 5006 joined to the data
+    /// group and, optionally, an explicitly configured status group.
     status: Option<UdpReceiver>,
     pub map: PayloadMap,
     pub rtp: RtpReceiver,
@@ -49,31 +52,44 @@ pub struct AudioStream {
     pub drops: u64,
     pub status_packets: u64,
     pub frontend: FrontendStatus,
+    /// Most recent status for the data SSRC, if one has been seen.
     pub channel: ChannelStatus,
+    /// Most recent status per channel SSRC (status beacons may cover other
+    /// channels on the same host/group).
+    pub status_channels: HashMap<u32, ChannelStatus>,
     pub last_error: Option<String>,
 }
 
 impl AudioStream {
     pub fn join(dest: SocketAddr, iface: Option<&str>, rate: u32, channels: u8) -> Result<Self> {
+        Self::join_with_status(dest, None, iface, rate, channels)
+    }
+
+    /// Like [`join`](Self::join), but also listen for status beacons on an
+    /// explicitly configured status group (for example `[global] status`).
+    /// The data group's own `:5006` status group is always included.
+    pub fn join_with_status(
+        dest: SocketAddr,
+        status_group: Option<SocketAddr>,
+        iface: Option<&str>,
+        rate: u32,
+        channels: u8,
+    ) -> Result<Self> {
         let recv = UdpReceiver::join(dest, iface)?;
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
-        Ok(Self::from_receiver(
-            recv,
-            status_socket(dest, iface),
-            rate,
-            channels,
-        ))
+        let status = if dest.port() != DEFAULT_STAT_PORT || status_group.is_some() {
+            open_status(dest, status_group, iface)
+        } else {
+            None
+        };
+        Ok(Self::from_receiver(recv, status, rate, channels))
     }
 
     pub fn bind(local: SocketAddr, iface: Option<&str>, rate: u32, channels: u8) -> Result<Self> {
         let recv = UdpReceiver::bind(local, None, iface)?;
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
-        Ok(Self::from_receiver(
-            recv,
-            status_socket(local, iface),
-            rate,
-            channels,
-        ))
+        let status = open_status(local, None, iface);
+        Ok(Self::from_receiver(recv, status, rate, channels))
     }
 
     fn from_receiver(
@@ -99,6 +115,7 @@ impl AudioStream {
             status_packets: 0,
             frontend: FrontendStatus::default(),
             channel: ChannelStatus::default(),
+            status_channels: HashMap::new(),
             last_error: None,
         }
     }
@@ -121,24 +138,34 @@ impl AudioStream {
 
     /// Decode one status beacon and apply the payload mapping it carries.
     pub fn apply_status(&mut self, packet: &[u8]) -> bool {
-        update_payload_map(&mut self.map, &mut self.frontend, &mut self.channel, packet)
+        self.ingest_status(packet)
+    }
+
+    fn ingest_status(&mut self, packet: &[u8]) -> bool {
+        let mut ch = ChannelStatus::default();
+        if !update_payload_map(&mut self.map, &mut self.frontend, &mut ch, packet) {
+            return false;
+        }
+        if ch.ssrc != 0 {
+            self.status_channels.insert(ch.ssrc, ch.clone());
+            if self.ssrc != 0 && ch.ssrc == self.ssrc {
+                self.channel = ch;
+            }
+        }
+        true
     }
 
     /// Drain pending status beacons without blocking the data path.
     fn poll_status(&mut self) {
         let mut buf = [0u8; PKTSIZE];
-        for _ in 0..16 {
-            let Some(sock) = self.status.as_ref() else {
-                return;
+        for _ in 0..32 {
+            let got = match self.status.as_ref() {
+                Some(sock) => sock.recv(&mut buf),
+                None => return,
             };
-            match sock.recv(&mut buf) {
+            match got {
                 Ok((n, _)) => {
-                    if update_payload_map(
-                        &mut self.map,
-                        &mut self.frontend,
-                        &mut self.channel,
-                        &buf[..n],
-                    ) {
+                    if self.ingest_status(&buf[..n]) {
                         self.status_packets += 1;
                     }
                 }
@@ -277,19 +304,31 @@ impl AudioStream {
 /// Open the per-channel status socket (`group:5006`) used to learn the RTP
 /// payload mapping.  Returns `None` when the port is already the data port or
 /// the socket cannot be bound; callers then fall back to the static table.
-fn status_socket(dest: SocketAddr, iface: Option<&str>) -> Option<UdpReceiver> {
-    if dest.port() == DEFAULT_STAT_PORT {
-        return None;
-    }
+fn open_status(
+    dest: SocketAddr,
+    status_group: Option<SocketAddr>,
+    iface: Option<&str>,
+) -> Option<UdpReceiver> {
     let local = match dest {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_STAT_PORT),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_STAT_PORT),
     };
-    let group = dest
-        .ip()
-        .is_multicast()
-        .then(|| SocketAddr::new(dest.ip(), DEFAULT_STAT_PORT));
-    let recv = UdpReceiver::bind(local, group, iface).ok()?;
+    let recv = UdpReceiver::bind(local, None, iface).ok()?;
+    // One socket can join both the channel's data group and the configured
+    // status group, avoiding SO_REUSEPORT delivery ambiguity on port 5006.
+    if dest.ip().is_multicast() {
+        let _ = join_group(
+            recv.socket(),
+            SocketAddr::new(dest.ip(), DEFAULT_STAT_PORT),
+            iface,
+        );
+    }
+    if let Some(group) = status_group {
+        let group = SocketAddr::new(group.ip(), DEFAULT_STAT_PORT);
+        if group.ip().is_multicast() {
+            let _ = join_group(recv.socket(), group, iface);
+        }
+    }
     // Never let status polling stall the audio path.
     let _ = recv.set_read_timeout(Some(Duration::from_millis(1)));
     let _ = recv.socket().set_nonblocking(true);

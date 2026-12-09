@@ -852,7 +852,11 @@ mod tests {
         // achieved bin width stays consistent.
         assert_eq!(d.rbw(), 100.0);
         assert!((d.rbw_achieved() - 100.0).abs() < 0.01);
-        assert!((d.noise_bw() - 150.0).abs() < 2.0, "noise_bw={}", d.noise_bw());
+        assert!(
+            (d.noise_bw() - 150.0).abs() < 2.0,
+            "noise_bw={}",
+            d.noise_bw()
+        );
     }
 
     /// Upright real front end (shift >= 0): C only reads bins
@@ -925,7 +929,12 @@ mod tests {
 
         // First frame: the ring is seeded with a single 400-sample window, so
         // only 1 + (400-100)/100 = 4 of the 5 requested frames exist.
-        d.process_input(&frame_from(spectrum.clone(), points, block, 0), 0, rate, false);
+        d.process_input(
+            &frame_from(spectrum.clone(), points, block, 0),
+            0,
+            rate,
+            false,
+        );
         assert_eq!(d.avg_count(), 4, "clamped to the available frames");
         assert!(
             (d.bins()[4] - 1.0).abs() < 0.05,

@@ -145,6 +145,36 @@ impl UdpReceiver {
         Self::bind(local, Some(group), iface)
     }
 
+    /// Bind and join a multicast group, optionally as source-specific
+    /// multicast (SSM).  If the kernel rejects the SSM join (or the source is
+    /// not an IPv4 address) this falls back to a normal group join; callers
+    /// should still filter incoming packets by source address.
+    pub fn bind_source(
+        local: SocketAddr,
+        group: Option<SocketAddr>,
+        source: Option<IpAddr>,
+        iface: Option<&str>,
+    ) -> Result<Self> {
+        let recv = Self::bind(local, None, iface)?;
+        if let Some(g) = group {
+            if g.ip().is_multicast() {
+                let ssm = match (g, source) {
+                    (SocketAddr::V4(a), Some(IpAddr::V4(s))) => {
+                        join_ssm(recv.socket(), *a.ip(), s, iface).is_ok()
+                    }
+                    _ => false,
+                };
+                if !ssm {
+                    join_group(recv.socket(), g, iface)?;
+                }
+            }
+        }
+        Ok(Self {
+            socket: recv.socket,
+            group,
+        })
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }

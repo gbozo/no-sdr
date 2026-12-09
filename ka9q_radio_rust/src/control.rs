@@ -35,6 +35,17 @@ impl ControlClient {
     /// Connect to the status group named by `status` (a literal multicast
     /// address or a site name hashed to a multicast group, as radiod does).
     pub fn connect(status: &str, iface: Option<&str>) -> Result<Self> {
+        Self::connect_filtered(status, iface, None)
+    }
+
+    /// Like [`connect`](Self::connect), but request source-specific
+    /// multicast when `source` names the sender.  The kernel join is
+    /// best-effort; callers can still filter returned events by source.
+    pub fn connect_filtered(
+        status: &str,
+        iface: Option<&str>,
+        source: Option<IpAddr>,
+    ) -> Result<Self> {
         let group = match parse_dest(status, DEFAULT_MCAST_PORT) {
             Ok(g) => g,
             Err(_) => {
@@ -56,7 +67,12 @@ impl ControlClient {
             },
             group.port(),
         );
-        let listen = UdpReceiver::bind(local, group.ip().is_multicast().then_some(group), iface)?;
+        let listen = UdpReceiver::bind_source(
+            local,
+            group.ip().is_multicast().then_some(group),
+            source,
+            iface,
+        )?;
         listen.set_read_timeout(Some(Duration::from_millis(250)))?;
         let _ = set_multicast_interface(&cmd, group, iface);
         // The C tools resolve the status group with DEFAULT_STAT_PORT (5006),
@@ -77,7 +93,7 @@ impl ControlClient {
                 .ip()
                 .is_multicast()
                 .then(|| SocketAddr::new(group.ip(), DEFAULT_STAT_PORT));
-            UdpReceiver::bind(status_local, status_group, iface)
+            UdpReceiver::bind_source(status_local, status_group, source, iface)
                 .ok()
                 .map(|r| {
                     let _ = r.set_read_timeout(Some(Duration::from_millis(250)));

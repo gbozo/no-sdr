@@ -87,7 +87,7 @@ fn usage() {
            -T, --timeout SEC      reply timeout (default 1)\n\
            -d, --details          bin index/frequency/dB lines\n\
            -s, --ssrc SSRC        channel SSRC (default random)\n\
-           -o, --source NAME      only accept status from this source\n\
+           -o, --source NAME      only accept status from this source (kernel SSM when possible)\n\
            --iface IFACE          multicast interface\n\
          Legacy status logger:\n\
            powers --status-csv [--status-group NAME] [--csv FILE]\n\
@@ -286,11 +286,12 @@ struct SpectrumReply {
 
 fn run_spectrum(args: SpectrumArgs) -> Result<(), String> {
     let mut client =
-        ControlClient::connect(&args.target, args.iface.as_deref()).map_err(|e| format!("{e}"))?;
+        ControlClient::connect_filtered(&args.target, args.iface.as_deref(), args.source_ip)
+            .map_err(|e| format!("{e}"))?;
     client.verbose = args.verbose;
     if let Some(ip) = args.source_ip {
         if args.verbose > 0 {
-            eprintln!("powers: source filter {ip}");
+            eprintln!("powers: source filter {ip} (kernel SSM when available)");
         }
     }
 
@@ -311,8 +312,10 @@ fn run_spectrum(args: SpectrumArgs) -> Result<(), String> {
     }
 
     let mut remaining = args.count;
+    let mut setup_done = false;
     loop {
-        let reply = acquire_spectrum(&mut client, &args)?;
+        let reply = acquire_spectrum(&mut client, &args, !setup_done)?;
+        setup_done = true;
         let mut bins = reply.bins;
         let scale = 1.0 / pieces as f32;
         if pieces > 1 {
@@ -337,15 +340,35 @@ fn run_spectrum(args: SpectrumArgs) -> Result<(), String> {
 fn acquire_spectrum(
     client: &mut ControlClient,
     args: &SpectrumArgs,
+    send_setup: bool,
 ) -> Result<SpectrumReply, String> {
     let target_avg = args.average.max(1);
+    // C limits wideband averaging to the A/D ring (about 80 ms) and splits
+    // the requested average into pieces.
+    let averaging_time = if args.rbw > 0.0 {
+        args.average as f32 / args.rbw
+    } else {
+        f32::INFINITY
+    };
+    let request_avg = if args.rbw > args.crossover && averaging_time > 0.08 {
+        ((0.08 * args.rbw).floor() as u32).clamp(1, target_avg)
+    } else {
+        target_avg
+    };
     let mut powers: Vec<f32> = Vec::new();
     let mut tot_avg = 0u32;
+    let mut attempt = 0u32;
     loop {
         let mut tag = rand::random::<u32>();
         if tag == 0 {
             tag = 1;
         }
+        // Rust radiod restarts a spectrum channel whenever BIN_COUNT,
+        // RESOLUTION_BW, CROSSOVER, SPECTRUM_AVG or SPECTRUM_OVERLAP are
+        // applied.  Send them only for the initial setup (and occasionally
+        // as a recovery attempt) so repeated polls don't reset the FFT
+        // averaging before it can produce BIN_DATA.
+        let do_setup = (attempt == 0 && send_setup) || attempt % 4 == 3;
         client
             .send_raw(args.ssrc, tag as u64, |e| {
                 e.int(StatusType::DEMOD_TYPE, DemodType::Spectrum as i64);
@@ -354,17 +377,20 @@ fn acquire_spectrum(
                 if let Some(f) = args.frequency {
                     e.double(StatusType::RADIO_FREQUENCY, f);
                 }
-                if args.bins > 0 {
-                    e.int(StatusType::BIN_COUNT, args.bins as i64);
+                if do_setup {
+                    if args.bins > 0 {
+                        e.int(StatusType::BIN_COUNT, args.bins as i64);
+                    }
+                    if args.rbw > 0.0 {
+                        e.float(StatusType::RESOLUTION_BW, args.rbw);
+                    }
+                    e.float(StatusType::CROSSOVER, args.crossover);
+                    e.int(StatusType::SPECTRUM_AVG, request_avg as i64);
+                    e.float(StatusType::SPECTRUM_OVERLAP, 0.0);
                 }
-                if args.rbw > 0.0 {
-                    e.float(StatusType::RESOLUTION_BW, args.rbw);
-                }
-                e.float(StatusType::CROSSOVER, args.crossover);
-                e.int(StatusType::SPECTRUM_AVG, target_avg as i64);
-                e.float(StatusType::SPECTRUM_OVERLAP, 0.0);
             })
             .map_err(|e| format!("{e}"))?;
+        attempt += 1;
 
         let deadline = Instant::now() + Duration::from_secs_f64(args.timeout);
         let mut got: Option<ChannelStatus> = None;

@@ -4,7 +4,9 @@
 //! Opus streams are decoded to PCM and stored as 16-bit WAV (not Ogg Opus);
 //! this keeps the tool dependency-light and matches the raw-PCM consumers.
 //! RTP timestamp gaps are filled with silence, and the WAV header is written
-//! from the first packet's actual rate/channel count.
+//! from the first packet's actual rate/channel count.  A SDR Console `auxi`
+//! chunk carries the center frequency (from status or `--center`) and
+//! recording start/stop times.
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -22,10 +24,11 @@ fn usage() {
          usage: pcmrecord [options] [config.conf]\n\
            -d, --data GROUP      audio multicast group\n\
            -c, --channel NAME    config section providing data=\n\
-           -s, --status NAME     status group (accepted for compatibility)\n\
+           -s, --status NAME     status group for channel metadata\n\
            --iface IFACE         network interface\n\
            --rate HZ             fallback sample rate (default 24000)\n\
            --channels N          fallback channels (default 1)\n\
+           --center HZ           override auxi center frequency (from status by default)\n\
            -o, --output FILE     WAV file (default pcm-<time>.wav)\n\
            --stdout, --catmode  raw S16LE to stdout\n\
            -e, --exec CMD        pipe raw S16LE to a command\n\
@@ -47,6 +50,8 @@ fn main() {
     let mut duration = None;
     let mut max_packets = None;
     let mut config = None;
+    let mut center_override: Option<i64> = None;
+    let mut status_group: Option<String> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -66,12 +71,17 @@ fn main() {
             }
             "-d" | "--data" => data = Some(need()),
             "-c" | "--channel" => section = Some(need()),
-            "-s" | "--status" => {
-                let _ = need();
-            }
+            "-s" | "--status" => status_group = Some(need()),
             "--iface" => iface = Some(need()),
             "--rate" => rate = need().parse().unwrap_or(rate),
             "--channels" => channels = need().parse().unwrap_or(channels),
+            "--center" => {
+                let v = need();
+                let hz = ka9q_radio::config::parse_number(&v)
+                    .or_else(|| v.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                center_override = Some(hz.round() as i64);
+            }
             "-o" | "--output" => output = Some(PathBuf::from(need())),
             "--stdout" | "--catmode" => to_stdout = true,
             "-e" | "--exec" => exec = Some(need()),
@@ -94,6 +104,9 @@ fn main() {
                     .map(str::to_string)
                     .or_else(|| d.get("global", "data").map(str::to_string));
             }
+            if status_group.is_none() {
+                status_group = Some(d.get_string("global", "status", "radiod.local").to_string());
+            }
         }
     }
     let Some(spec) = data else {
@@ -108,13 +121,24 @@ fn main() {
                 exit(1);
             }
         };
-    let mut stream = match AudioStream::join(dest, iface.as_deref(), rate, channels) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("pcmrecord: {e}");
-            exit(1);
-        }
-    };
+    let status_dest =
+        status_group.as_deref().and_then(|s| {
+            match ka9q_radio::multicast::parse_dest(s, ka9q_radio::DEFAULT_STAT_PORT) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    eprintln!("pcmrecord: status group {s}: {e}");
+                    None
+                }
+            }
+        });
+    let mut stream =
+        match AudioStream::join_with_status(dest, status_dest, iface.as_deref(), rate, channels) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("pcmrecord: {e}");
+                exit(1);
+            }
+        };
     // Defer opening the WAV file until the first packet so the header uses
     // the stream's real sample rate and channel count instead of the CLI
     // fallback values (the C tool also derives these from status beacons).
@@ -132,6 +156,7 @@ fn main() {
         }))
     };
     let mut wav: Option<WavWriter> = None;
+    let mut last_center = 0i64;
     let mut child = exec.as_ref().map(|cmd| {
         let mut parts = cmd.split_whitespace();
         let prog = parts.next().unwrap_or("aplay");
@@ -155,6 +180,23 @@ fn main() {
         match stream.recv() {
             Ok(Some(pkt)) => {
                 packets += 1;
+                // Center frequency for the auxi chunk: explicit override,
+                // else the latest status beacon for this data SSRC.
+                let center_hz = center_override.unwrap_or_else(|| {
+                    stream
+                        .status_channels
+                        .get(&pkt.ssrc)
+                        .map(|c| c.tune_freq.round() as i64)
+                        .unwrap_or(0)
+                });
+                // Status may arrive after the first audio packet; patch the
+                // auxi center frequency in the already-open WAV file.
+                if center_hz > 0 && center_hz != last_center {
+                    if let Some(w) = &mut wav {
+                        let _ = w.set_center_frequency(center_hz);
+                    }
+                    last_center = center_hz;
+                }
                 // The WAV/stream timeline follows RTP timestamps; fill short
                 // network gaps with silence before writing this packet.
                 if pkt.gap_samples > 0 {
@@ -163,6 +205,7 @@ fn main() {
                         &silence,
                         pkt.rate,
                         pkt.channels,
+                        center_hz,
                         &wav_path,
                         &mut wav,
                         to_stdout,
@@ -173,6 +216,7 @@ fn main() {
                     &pkt.samples,
                     pkt.rate,
                     pkt.channels,
+                    center_hz,
                     &wav_path,
                     &mut wav,
                     to_stdout,
@@ -208,6 +252,7 @@ fn write_samples(
     samples: &[f32],
     rate: u32,
     channels: u8,
+    center_hz: i64,
     wav_path: &Option<PathBuf>,
     wav: &mut Option<WavWriter>,
     to_stdout: bool,
@@ -217,7 +262,8 @@ fn write_samples(
         if wav.is_none() {
             // The caller only creates a WAV path when it has a first packet,
             // so rate/channels are meaningful here.
-            match WavWriter::create(path, channels.max(1) as u16, rate.max(1)) {
+            match WavWriter::create_with_auxi(path, channels.max(1) as u16, rate.max(1), center_hz)
+            {
                 Ok(w) => {
                     eprintln!("pcmrecord: writing {}", path.display());
                     *wav = Some(w);

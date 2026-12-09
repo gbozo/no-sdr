@@ -5,7 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::rtp::{alaw_to_float, float_to_alaw, float_to_mulaw, mulaw_to_float, Encoding};
-use crate::util::f32_to_i16_sat;
+use crate::util::{f32_to_i16_sat, unix_time_ns};
 use crate::{Error, Result};
 use byteorder_stub::{le_f32, le_i16};
 
@@ -322,14 +322,54 @@ pub fn write_wav_16(
 pub struct WavWriter {
     file: File,
     data_bytes: u64,
+    data_size_offset: u64,
+    auxi: Option<AuxiInfo>,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct AuxiInfo {
+    /// File offset of the `auxi` chunk ID.
+    offset: u64,
+    start_unix_ns: i64,
+    center_hz: i32,
+}
+
+/// Payload size of the SDR Console `auxi` chunk used by pcmrecord.c.
+const AUXI_SIZE: usize = 164;
 
 impl WavWriter {
     pub fn create(path: impl AsRef<Path>, channels: u16, sample_rate: u32) -> io::Result<Self> {
+        Self::create_inner(path, channels, sample_rate, None)
+    }
+
+    /// Create a WAV file with an SDR Console-compatible `auxi` chunk.
+    /// `center_hz` is the RF center frequency from the channel status
+    /// beacon; the start/stop times are filled from the wall clock.
+    pub fn create_with_auxi(
+        path: impl AsRef<Path>,
+        channels: u16,
+        sample_rate: u32,
+        center_hz: i64,
+    ) -> io::Result<Self> {
+        Self::create_inner(
+            path,
+            channels,
+            sample_rate,
+            Some((center_hz, unix_time_ns() as i64)),
+        )
+    }
+
+    fn create_inner(
+        path: impl AsRef<Path>,
+        channels: u16,
+        sample_rate: u32,
+        auxi: Option<(i64, i64)>,
+    ) -> io::Result<Self> {
         let mut f = File::create(path)?;
         f.write_all(b"RIFF")?;
         f.write_all(&0u32.to_le_bytes())?;
-        f.write_all(b"WAVEfmt ")?;
+        f.write_all(b"WAVE")?;
+        f.write_all(b"fmt ")?;
         f.write_all(&16u32.to_le_bytes())?;
         f.write_all(&1u16.to_le_bytes())?;
         f.write_all(&channels.to_le_bytes())?;
@@ -337,11 +377,28 @@ impl WavWriter {
         f.write_all(&(sample_rate * channels as u32 * 2).to_le_bytes())?;
         f.write_all(&(channels * 2).to_le_bytes())?;
         f.write_all(&16u16.to_le_bytes())?;
+        let auxi = if let Some((center_hz, start_unix_ns)) = auxi {
+            let offset = f.stream_position()?;
+            f.write_all(b"auxi")?;
+            f.write_all(&(AUXI_SIZE as u32).to_le_bytes())?;
+            let payload = auxi_payload(center_hz as i32, start_unix_ns, None);
+            f.write_all(&payload)?;
+            Some(AuxiInfo {
+                offset,
+                start_unix_ns,
+                center_hz: center_hz as i32,
+            })
+        } else {
+            None
+        };
+        let data_size_offset = f.stream_position()? + 4;
         f.write_all(b"data")?;
         f.write_all(&0u32.to_le_bytes())?;
         Ok(Self {
             file: f,
             data_bytes: 0,
+            data_size_offset,
+            auxi,
         })
     }
 
@@ -363,14 +420,77 @@ impl WavWriter {
         Ok(())
     }
 
+    /// Update the `auxi` center frequency in place (for example once the
+    /// channel status beacon known after the first audio packet arrives).
+    pub fn set_center_frequency(&mut self, center_hz: i64) -> io::Result<()> {
+        let Some(auxi) = self.auxi.as_mut() else {
+            return Ok(());
+        };
+        auxi.center_hz = center_hz as i32;
+        let offset = auxi.offset;
+        let center = auxi.center_hz;
+        let pos = self.file.stream_position()?;
+        self.file.seek(SeekFrom::Start(offset + 8 + 32))?;
+        self.file.write_all(&center.to_le_bytes())?;
+        self.file.seek(SeekFrom::Start(pos))?;
+        Ok(())
+    }
+
     pub fn finish(mut self) -> io::Result<()> {
-        let size = 36 + self.data_bytes as u32;
+        let file_len = self.file.metadata()?.len();
+        let riff_size = (file_len.saturating_sub(8)) as u32;
         self.file.seek(SeekFrom::Start(4))?;
-        self.file.write_all(&size.to_le_bytes())?;
-        self.file.seek(SeekFrom::Start(40))?;
+        self.file.write_all(&riff_size.to_le_bytes())?;
+        self.file.seek(SeekFrom::Start(self.data_size_offset))?;
         self.file
             .write_all(&(self.data_bytes as u32).to_le_bytes())?;
+        if let Some(auxi) = self.auxi {
+            let payload = auxi_payload(
+                auxi.center_hz,
+                auxi.start_unix_ns,
+                Some(unix_time_ns() as i64),
+            );
+            self.file.seek(SeekFrom::Start(auxi.offset + 8))?;
+            self.file.write_all(&payload)?;
+        }
         self.file.flush()
+    }
+}
+
+/// Build the 164-byte SDR Console auxi payload: start time, stop time,
+/// center frequency and 128 reserved bytes.
+fn auxi_payload(center_hz: i32, start_unix_ns: i64, stop_unix_ns: Option<i64>) -> [u8; AUXI_SIZE] {
+    let mut payload = [0u8; AUXI_SIZE];
+    write_tm(&mut payload[0..16], start_unix_ns);
+    if let Some(stop) = stop_unix_ns {
+        write_tm(&mut payload[16..32], stop);
+    }
+    payload[32..36].copy_from_slice(&center_hz.to_le_bytes());
+    payload
+}
+
+/// Write eight little-endian int16 fields: year, month, weekday, day, hour,
+/// minute, second, millisecond.
+fn write_tm(dst: &mut [u8], unix_ns: i64) {
+    let secs = unix_ns.div_euclid(1_000_000_000);
+    let millis = (unix_ns.rem_euclid(1_000_000_000) / 1_000_000) as i32;
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::gmtime_r(&t as *const libc::time_t, &mut tm) }.is_null() {
+        return;
+    }
+    let fields = [
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_wday,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        millis,
+    ];
+    for (i, v) in fields.iter().enumerate() {
+        dst[i * 2..i * 2 + 2].copy_from_slice(&(*v as i16).to_le_bytes());
     }
 }
 
@@ -685,5 +805,92 @@ mod tests {
         let mut out = Vec::new();
         dec.decode(&packet, &mut out, false).unwrap();
         assert_eq!(out.len(), frames * 2, "stereo output must be interleaved");
+    }
+
+    #[test]
+    fn plain_wav_header_sizes_are_updated() {
+        let path = std::env::temp_dir().join(format!(
+            "ka9q-plain-{}-{}.wav",
+            std::process::id(),
+            unix_time_ns()
+        ));
+        {
+            let mut w = WavWriter::create(&path, 1, 24_000).unwrap();
+            w.write_i16(&[0i16; 100]).unwrap();
+            w.finish().unwrap();
+        }
+        let data = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len() - 8
+        );
+        assert_eq!(u32::from_le_bytes(data[40..44].try_into().unwrap()), 200);
+        assert_eq!(data.len(), 44 + 200);
+    }
+
+    #[test]
+    fn auxi_center_can_be_patched() {
+        let path = std::env::temp_dir().join(format!(
+            "ka9q-auxi-patch-{}-{}.wav",
+            std::process::id(),
+            unix_time_ns()
+        ));
+        {
+            let mut w = WavWriter::create_with_auxi(&path, 1, 24_000, 14_074_000).unwrap();
+            w.set_center_frequency(7_100_000).unwrap();
+            w.write_i16(&[0i16; 16]).unwrap();
+            w.finish().unwrap();
+        }
+        let data = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let pos = data.windows(4).position(|w| w == b"auxi").expect("auxi");
+        let center = i32::from_le_bytes(data[pos + 8 + 32..pos + 8 + 36].try_into().unwrap());
+        assert_eq!(center, 7_100_000);
+    }
+
+    #[test]
+    fn auxi_chunk_has_frequency_and_times() {
+        let path = std::env::temp_dir().join(format!(
+            "ka9q-auxi-{}-{}.wav",
+            std::process::id(),
+            unix_time_ns()
+        ));
+        {
+            let mut w = WavWriter::create_with_auxi(&path, 1, 24_000, 14_074_000).unwrap();
+            w.write_i16(&[0i16; 480]).unwrap();
+            w.finish().unwrap();
+        }
+        let data = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len() - 8
+        );
+        let pos = data.windows(4).position(|w| w == b"auxi").expect("auxi");
+        assert_eq!(
+            u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()),
+            AUXI_SIZE as u32
+        );
+        let payload = pos + 8;
+        let center = i32::from_le_bytes(data[payload + 32..payload + 36].try_into().unwrap());
+        assert_eq!(center, 14_074_000);
+        let start_year = i16::from_le_bytes(data[payload..payload + 2].try_into().unwrap());
+        let stop_year = i16::from_le_bytes(data[payload + 16..payload + 18].try_into().unwrap());
+        assert!(
+            (2020..3000).contains(&start_year),
+            "start year {start_year}"
+        );
+        assert!((2020..3000).contains(&stop_year), "stop year {stop_year}");
+        let dpos = data[payload + AUXI_SIZE..]
+            .windows(4)
+            .position(|w| w == b"data")
+            .expect("data")
+            + payload
+            + AUXI_SIZE;
+        assert_eq!(
+            u32::from_le_bytes(data[dpos + 4..dpos + 8].try_into().unwrap()),
+            960
+        );
     }
 }

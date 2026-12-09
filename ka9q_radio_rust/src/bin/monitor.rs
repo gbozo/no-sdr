@@ -166,7 +166,9 @@ fn main() {
             }
         }
     }
-    let _ = status;
+    let status_dest = status
+        .as_deref()
+        .and_then(|s| ka9q_radio::multicast::parse_dest(s, ka9q_radio::DEFAULT_STAT_PORT).ok());
     let Some(data_spec) = data else {
         eprintln!("monitor: no data group; use -d GROUP or -c SECTION with config");
         exit(2);
@@ -179,13 +181,14 @@ fn main() {
                 exit(1);
             }
         };
-    let mut stream = match AudioStream::join(dest, iface.as_deref(), rate, channels) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("monitor: {e}");
-            exit(1);
-        }
-    };
+    let mut stream =
+        match AudioStream::join_with_status(dest, status_dest, iface.as_deref(), rate, channels) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("monitor: {e}");
+                exit(1);
+            }
+        };
 
     let mut sink = match (&output, stdout, &exec) {
         (_, true, _) => Sink::RawStdout,
