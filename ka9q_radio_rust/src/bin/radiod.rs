@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use ka9q_radio::radiod::{validate_config, Radiod, RadiodConfig};
 

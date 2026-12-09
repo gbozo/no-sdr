@@ -26,6 +26,9 @@ pub const DEFAULT_TTL: i32 = 0;
 pub const DEFAULT_LINEAR_SAMPRATE: u32 = 12_000;
 pub const DEFAULT_NBFM_SAMPRATE: u32 = 24_000;
 pub const DEFAULT_WFM_SAMPRATE: u32 = 384_000;
+/// Composite (discriminator output) sample rate used by the WFM filter bank.
+/// Matches `Composite_samprate` in wfm.c.
+pub const WFM_COMPOSITE_SAMPRATE: u32 = 256_000;
 pub const WFM_OUTPUT_SAMPRATE: u32 = 48_000;
 pub const DEFAULT_NBFM_TC: f32 = 530.5e-6;
 pub const DEFAULT_NBFM_DEEMPH_GAIN_DB: f32 = 12.0;
@@ -589,7 +592,7 @@ impl ChannelConfig {
 pub fn round_samprate(x: u32, blocktime: f64, overlap: usize) -> u32 {
     let baserate = (2.0 / blocktime) * (overlap.saturating_sub(1)) as f64;
     let n = (x as f64 / baserate).round();
-    (baserate * n) as u32
+    (baserate * n).round() as u32
 }
 
 /// Stable multicast address from a name, matching `make_maddr()` in misc.c.

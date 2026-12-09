@@ -1,5 +1,47 @@
 # ka9q_radio_rust — task log
 
+## 2026-12-09 — threading, pipeline and decimation parity
+
+### Completed
+
+- **Threaded receive pipeline (`src/pipeline.rs`)**
+  - Front-end reader thread owns the blocking `Source`; tuning/gain/shutdown
+    are sent over a `SourceCommand` channel so the reader never contends with
+    demodulators.
+  - `fft-threads` forward-FFT workers (`run_fft` equivalent); `0` runs the FFT
+    inline in the reader.
+  - Shared completed-input ring with `ring` slots (default 4), per-slot job
+    numbers, condvar wakeups, out-of-order completion handling and drop
+    accounting (`completed_jobs`/`block_drops` equivalent).
+  - One worker thread per channel (`demod_thread` equivalent) with its own
+    command queue, status cadence, lifetime handling and restart/rebuild.
+  - Raw-IQ decoders now run on their own thread fed by a bounded-by-channel
+    queue instead of blocking the receive loop.
+  - Controller thread only handles front-end commands, dynamic channel
+    create/delete and periodic front-end status.
+- **Decimation / FFT-bank parity**
+  - `FilterInput` geometry changed to the exact C values
+    `M = L / (overlap - 1) + 1`, `N = L + M - 1`; output points are now exact
+    integer ratios of the input spectrum.
+  - Fine-tuning NCO now includes the C block phase-adjust correction
+    (equation 12, Renfors/Yli-Kaakinen/Harris) across bin-shift changes.
+  - Implemented `filter2` as a secondary 1:1 fast-convolution stage with the
+    C `round2(2 * blocksize)` FFT size and widened roofing main filter.
+  - WFM now runs its downconverter at the 256 kHz composite rate and uses a
+    four-output fast-convolution filter bank (L+R, 19 kHz pilot, 38 kHz L-R,
+    57 kHz RDS) to decimate to 48 kHz, replacing the boxcar decimator.
+- **Config**: `[global] ring` and `[global] fft-threads` are parsed, with the
+  C defaults (4 and 1).
+- **Tests**: added exact filter-geometry/decimation, shared-ring ordering and
+  ring-lap drop tests, and a `filter2` output-rate test.
+
+### Verification
+
+- `cargo test --lib`: 50 tests pass.
+- `cargo check --all-targets`: clean.
+- Demo `radiod` startup/shutdown, `control --list`, PCM `monitor` recording,
+  CW `filter2` recording and WFM recording exercised end-to-end.
+
 ## 2026-12-04 — initial full port
 
 ### Scope

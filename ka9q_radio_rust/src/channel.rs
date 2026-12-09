@@ -4,16 +4,18 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use num_complex::Complex32;
+
 use crate::audio::{encode_pcm, LinearResampler, OpusEncoder};
 use crate::config::Dictionary;
 use crate::decoders::{channel_audio, Decode, NativeDecoder};
 use crate::demod::{Demod, DemodStats};
-use crate::dsp::filter::{FilterOutput, InputFrame};
+use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::dsp::noise::estimate_noise_density;
-use crate::modes::{ChannelConfig, WFM_OUTPUT_SAMPRATE};
+use crate::modes::{ChannelConfig, WFM_COMPOSITE_SAMPRATE, WFM_OUTPUT_SAMPRATE};
 use crate::multicast::UdpSender;
-use crate::rtp::{Encoding, PayloadInfo, RtpSender, DEFAULT_PT_TABLE};
-use crate::status::{ChannelStatus, DemodType, FrontendStatus, SpectrumStatus, StatusType, Tlv};
+use crate::rtp::{Encoding, RtpSender};
+use crate::status::{ChannelStatus, DemodType, FrontendStatus, SpectrumStatus, StatusType};
 use crate::util::power2dB;
 use crate::{Error, Result};
 use crossbeam_channel::{Receiver, Sender};
@@ -329,11 +331,68 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
     }
 }
 
+/// Secondary `filter2` stage (`chan->filter2` in radio.c).  It runs at 1:1
+/// relative to the main downconverter output and sharpens the passband for
+/// narrow modes (the CW presets use `filter2 = 4`).
+pub struct SecondaryFilter {
+    pub input: FilterInput,
+    pub output: FilterOutput,
+    pub blocking: i32,
+    last_output: Vec<Complex32>,
+}
+
+impl SecondaryFilter {
+    fn new(
+        out_rate: f64,
+        blocking: i32,
+        low: f32,
+        high: f32,
+        kaiser: f32,
+        blocktime: f64,
+    ) -> Option<Self> {
+        let blocking = blocking.abs().max(1);
+        let blocksize = ((blocking as f64 * out_rate * blocktime).round() as usize).max(8);
+        // radio.c uses the next power of two for N = round2(2 * blocksize).
+        let points = blocksize
+            .saturating_mul(2)
+            .next_power_of_two()
+            .max(blocksize + 1);
+        let input = FilterInput::with_points(blocksize, points);
+        let spec = input.spec();
+        let out_points = spec.output_points(blocksize)?;
+        let mut output = FilterOutput::with_len(spec, blocksize, out_points, out_rate);
+        output.set_filter(low, high, kaiser);
+        Some(Self {
+            input,
+            output,
+            blocking,
+            last_output: Vec::new(),
+        })
+    }
+
+    /// Feed one main-filter output block.  Returns `Some` only when a full
+    /// secondary input block has accumulated.
+    pub fn process<'a>(&'a mut self, block: &[Complex32]) -> Option<&'a [Complex32]> {
+        let frames = self.input.push(block);
+        if frames.is_empty() {
+            return None;
+        }
+        let frame = frames.last().unwrap();
+        let mut out = Vec::new();
+        self.output.process_into(frame, &mut out);
+        // `process_into` writes into a local; return through a cached buffer.
+        self.last_output = out;
+        Some(&self.last_output)
+    }
+}
+
 /// Runtime state of one demodulator channel.
 pub struct ChannelRuntime {
     pub cfg: ChannelConfig,
     pub ssrc: u32,
+    pub spec: InputSpec,
     pub filter: FilterOutput,
+    pub filter2: Option<SecondaryFilter>,
     pub demod: Demod,
     pub audio_rate: u32,
     pub out: Option<UdpSender>,
@@ -374,19 +433,75 @@ impl ChannelRuntime {
     pub fn new(
         cfg: ChannelConfig,
         ssrc: u32,
-        input: &crate::dsp::FilterInput,
+        spec: &InputSpec,
         blocktime: f64,
         frontend: &FrontendStatus,
         iface: Option<&str>,
     ) -> Result<Self> {
-        let filter_rate = cfg.samprate as f64;
-        let mut filter = FilterOutput::new(input, filter_rate, blocktime);
-        filter.set_filter(cfg.low, cfg.high, cfg.kaiser_beta);
+        // WFM always runs its downconverter at the composite rate (256 kHz)
+        // and does its own filter-bank decimation to 48 kHz audio.
+        let filter_rate = match cfg.demod {
+            DemodType::Wfm => WFM_COMPOSITE_SAMPRATE as f64,
+            _ => cfg.samprate as f64,
+        };
         let audio_rate = match cfg.demod {
             DemodType::Wfm => WFM_OUTPUT_SAMPRATE,
             _ => cfg.samprate,
         };
-        let demod = Demod::new(&cfg, blocktime);
+        // Build filter2 first (if requested) so the main filter can be widened
+        // into a roofing filter, exactly like set_channel_filter() in radio.c.
+        let filter2 = if cfg.filter2 > 0 && cfg.demod != DemodType::Wfm {
+            let nyquist = filter_rate / 2.0;
+            let lower = cfg.low.max(-nyquist as f32);
+            let upper = cfg.high.min(nyquist as f32);
+            let binsize =
+                (spec.overlap.saturating_sub(1)) as f32 / (blocktime as f32 * spec.overlap as f32);
+            let margin = 4.0 * binsize;
+            let sec = SecondaryFilter::new(
+                filter_rate,
+                cfg.filter2,
+                lower,
+                upper,
+                cfg.kaiser_beta,
+                blocktime,
+            );
+            if sec.is_some() {
+                // Widen the main filter so its skirts don't cut into the
+                // secondary response.
+                let widened_low = (lower - margin).max(-nyquist as f32 + margin);
+                let widened_high = (upper + margin).min(nyquist as f32 - margin);
+                let mut f = FilterOutput::new_spec(*spec, filter_rate, blocktime);
+                f.set_filter(widened_low, widened_high, cfg.kaiser_beta);
+                let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
+                return Self::finish_new(
+                    cfg, ssrc, *spec, f, sec, demod, audio_rate, blocktime, frontend, iface,
+                );
+            }
+            None
+        } else {
+            None
+        };
+        let mut filter = FilterOutput::new_spec(*spec, filter_rate, blocktime);
+        filter.set_filter(cfg.low, cfg.high, cfg.kaiser_beta);
+        let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
+        Self::finish_new(
+            cfg, ssrc, *spec, filter, filter2, demod, audio_rate, blocktime, frontend, iface,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_new(
+        cfg: ChannelConfig,
+        ssrc: u32,
+        spec: InputSpec,
+        filter: FilterOutput,
+        filter2: Option<SecondaryFilter>,
+        demod: Demod,
+        audio_rate: u32,
+        _blocktime: f64,
+        frontend: &FrontendStatus,
+        iface: Option<&str>,
+    ) -> Result<Self> {
         let mut payload_table = crate::rtp::PayloadMap::new();
         let payload_type =
             if let Some(pt) = payload_table.find_or_alloc(audio_rate, cfg.channels, cfg.encoding) {
@@ -423,13 +538,15 @@ impl ChannelRuntime {
             status_out = Some(UdpSender::new(stat, cfg.ttl, true, iface)?);
         }
         let rtp = RtpSender::new(ssrc, payload_type);
-        let _ = DEFAULT_PT_TABLE;
         let lifetime = cfg.lifetime_blocks;
+        let filter_rate = filter.out_rate;
         Ok(Self {
             ssrc,
+            spec,
             filter_rate,
             input_rate: frontend.samprate,
             filter,
+            filter2,
             demod,
             audio_rate,
             out,
@@ -471,10 +588,12 @@ impl ChannelRuntime {
         })
     }
 
-    pub fn tune_to(&mut self, frontend_freq: f64, input: &crate::dsp::FilterInput) {
+    pub fn tune_to(&mut self, frontend_freq: f64) {
         let offset = self.cfg.freq - frontend_freq;
+        // Bin width is set by the *front-end* rate and shared FFT size, not by
+        // the channel's output rate.
         if let Some((shift, fine)) =
-            FilterOutput::compute_tuning(input.points, self.filter_rate, offset)
+            FilterOutput::compute_tuning(self.spec.points, self.input_rate, offset)
         {
             if shift != self.last_shift || (fine - self.last_fine).abs() > 1e-9 {
                 self.filter.set_tuning(shift, fine);
@@ -484,15 +603,10 @@ impl ChannelRuntime {
         }
     }
 
-    pub fn process(
-        &mut self,
-        frame: &InputFrame,
-        frontend_freq: f64,
-        input: &crate::dsp::FilterInput,
-    ) -> Result<Option<Vec<f32>>> {
-        self.tune_to(frontend_freq, input);
+    pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<Vec<f32>>> {
+        self.tune_to(frontend_freq);
         let offset = self.cfg.freq - frontend_freq;
-        if FilterOutput::compute_tuning(input.points, self.filter_rate, offset).is_none() {
+        if FilterOutput::compute_tuning(self.spec.points, self.input_rate, offset).is_none() {
             self.output_power = 0.0;
             return Ok(None);
         }
@@ -520,6 +634,16 @@ impl ChannelRuntime {
         if baseband.is_empty() {
             return Ok(None);
         }
+        // Optional secondary filter.  It is 1:1 with the main output and only
+        // produces a baseband block every `blocking` main blocks.
+        let baseband = if let Some(sec) = &mut self.filter2 {
+            match sec.process(&baseband) {
+                Some(out) => out.to_vec(),
+                None => return Ok(None),
+            }
+        } else {
+            baseband
+        };
         if !self.last_n0.is_finite() || self.last_n0 <= 0.0 {
             self.last_n0 = estimate_noise_density(&frame.spectrum, self.input_rate, 1.0);
         } else {
@@ -626,7 +750,7 @@ impl ChannelRuntime {
         self.demod.stats()
     }
 
-    pub fn status(&self, frontend: &FrontendStatus) -> ChannelStatus {
+    pub fn status(&self, _frontend: &FrontendStatus) -> ChannelStatus {
         let stats = self.stats();
         ChannelStatus {
             ssrc: self.ssrc,
@@ -681,9 +805,21 @@ impl ChannelRuntime {
             headroom: self.cfg.headroom,
             independent_sideband: self.cfg.independent_sideband,
             filter2: self.cfg.filter2,
-            filter2_blocksize: 0,
-            filter2_fir_length: 0,
-            filter2_kaiser_beta: self.cfg.kaiser_beta,
+            filter2_blocksize: self
+                .filter2
+                .as_ref()
+                .map(|f| f.input.block_len as i32)
+                .unwrap_or(0),
+            filter2_fir_length: self
+                .filter2
+                .as_ref()
+                .map(|f| f.input.impulse_len as i32)
+                .unwrap_or(0),
+            filter2_kaiser_beta: self
+                .filter2
+                .as_ref()
+                .map(|f| f.output.kaiser_beta)
+                .unwrap_or(self.cfg.kaiser_beta),
             squelch_enable: self.cfg.snr_squelch,
             squelch_open: self.cfg.squelch_open,
             squelch_close: self.cfg.squelch_close,
@@ -713,12 +849,7 @@ impl ChannelRuntime {
     }
 
     /// Apply a command; returns true when the channel should be restarted.
-    pub fn apply(
-        &mut self,
-        cmd: ChannelCommand,
-        input: &crate::dsp::FilterInput,
-        blocktime: f64,
-    ) -> bool {
+    pub fn apply(&mut self, cmd: ChannelCommand, blocktime: f64) -> bool {
         match cmd {
             ChannelCommand::SetFrequency(f) => self.cfg.freq = f,
             ChannelCommand::SetShift(f) => {
@@ -891,16 +1022,15 @@ impl ChannelRuntime {
                 return true;
             }
             ChannelCommand::Restart => return true,
-            ChannelCommand::Delete => {}
+            ChannelCommand::Delete => self.deleted = true,
             ChannelCommand::Poll(_) => {}
         }
-        let _ = input;
         false
     }
 
     pub fn rebuild(
         &mut self,
-        input: &crate::dsp::FilterInput,
+        spec: &InputSpec,
         blocktime: f64,
         frontend: &FrontendStatus,
         iface: Option<&str>,
@@ -908,12 +1038,14 @@ impl ChannelRuntime {
         let fresh = ChannelRuntime::new(
             self.cfg.clone(),
             self.ssrc,
-            input,
+            spec,
             blocktime,
             frontend,
             iface,
         )?;
         self.filter = fresh.filter;
+        self.filter2 = fresh.filter2;
+        self.spec = fresh.spec;
         self.input_rate = fresh.input_rate;
         self.demod = fresh.demod;
         self.decoder = fresh.decoder;
@@ -938,6 +1070,30 @@ impl ChannelRuntime {
 /// threads.  Kept here so the public API is ready for the threaded version.
 pub type FrameSender = Sender<Arc<InputFrame>>;
 pub type FrameReceiver = Receiver<Arc<InputFrame>>;
+
+#[cfg(test)]
+mod secondary_tests {
+    use super::*;
+
+    #[test]
+    fn filter2_outputs_at_the_main_rate() {
+        let mut sec = SecondaryFilter::new(12_000.0, 4, -200.0, 200.0, 11.0, 0.02).unwrap();
+        assert_eq!(sec.input.block_len, 960);
+        let block = vec![Complex32::new(0.0, 0.0); 240];
+        let mut outputs = 0;
+        let mut samples = 0;
+        for _ in 0..200 {
+            if let Some(out) = sec.process(&block) {
+                outputs += 1;
+                samples += out.len();
+            }
+        }
+        // 200 main blocks = 4 s at 50 blocks/s; filter2 should emit 960
+        // samples every 4 main blocks => 50 outputs * 960 = 48000 samples.
+        assert_eq!(outputs, 50);
+        assert_eq!(samples, 48_000);
+    }
+}
 
 /// Build a config for a dynamically created channel.
 pub fn dynamic_config(

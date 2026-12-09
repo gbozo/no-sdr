@@ -41,6 +41,8 @@ mode = usb
 samprate = {rate}m
 blocktime = 0.02
 overlap = 5
+ring = 4
+fft-threads = 1
 ttl = 0
 
 [soapy]
@@ -136,6 +138,12 @@ def main() -> None:
         index.append(
             f"| {name} | {low:.3f}–{high:.3f} MHz | {center:.3f} MHz | {driver} | `config/bands/{filename}` |"
         )
+    index.append("")
+    index.append(
+        "There is no ITU amateur allocation at exactly 1 m (300 MHz); the nearest "
+        "band, **1.25 m (222–225 MHz)**, is included, and **70 cm (420–450 MHz)** "
+        "is included because it is the next common UHF band."
+    )
     (out / "README.md").write_text("\n".join(index) + "\n")
     print(f"wrote {len(BANDS)} band configs to {out}")
 

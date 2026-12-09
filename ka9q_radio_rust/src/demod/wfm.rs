@@ -1,104 +1,123 @@
 //! Wideband FM stereo demodulator with pilot recovery, de-emphasis and an
 //! optional RDS decoder (`wfm.c`, `rdsd.c`).
+//!
+//! The downconverter delivers a 256 kHz complex baseband (the C
+//! `Composite_samprate`).  This demodulator runs the same secondary
+//! fast-convolution filter bank as `wfm.c`: the discriminator output (MPX) is
+//! filtered by independent output filters that decimate to 48 kHz — one for
+//! the L+R mono component, one for the 19 kHz pilot, one for the 38 kHz L-R
+//! subcarrier, and one for the 57 kHz RDS subcarrier.
 
 use num_complex::Complex32;
 
 use super::rds::RdsDecoder;
 use super::{DemodBlock, DemodStats};
-use crate::dsp::iir::Iir;
-use crate::dsp::pll::Pll;
+use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::modes::{ChannelConfig, WFM_OUTPUT_SAMPRATE};
 use crate::util::cargpif;
 
-const PILOT_HZ: f32 = 19_000.0;
-const RDS_HZ: f32 = 57_000.0;
+const PILOT_HZ: f64 = 19_000.0;
+const SUB_CARRIER_HZ: f64 = 38_000.0;
+const RDS_HZ: f64 = 57_000.0;
+const LOW_CUT: f32 = 50.0;
+const HIGH_CUT: f32 = 15_000.0;
+const PILOT_BW: f32 = 50.0;
+const RDS_BW: f32 = 2_400.0;
 
-/// One-pole complex lowpass.
-#[derive(Debug, Clone, Copy)]
-struct ComplexLp {
-    state: Complex32,
-    alpha: f32,
+/// One output filter plus its fixed fine-tuning values.
+struct WfmFilter {
+    filter: FilterOutput,
+    shift: i32,
+    fine: f64,
 }
 
-impl ComplexLp {
-    fn new(alpha: f32) -> Self {
+impl WfmFilter {
+    fn new(spec: InputSpec, audio_len: usize, rate: f64, low: f32, high: f32, beta: f32) -> Self {
+        let out_points = spec.output_points(audio_len).unwrap_or_else(|| {
+            ((audio_len as f64 * spec.points as f64 / spec.block_len as f64).round() as usize)
+                .max(1)
+        });
+        let mut filter = FilterOutput::with_len(spec, audio_len, out_points, rate);
+        filter.set_filter(low, high, beta);
         Self {
-            state: Complex32::new(0.0, 0.0),
-            alpha,
+            filter,
+            shift: 0,
+            fine: 0.0,
         }
     }
-    #[inline]
-    fn apply(&mut self, x: Complex32) -> Complex32 {
-        self.state += (x - self.state) * self.alpha;
-        self.state
+
+    fn set_tuning(&mut self, shift: i32, fine: f64) {
+        self.shift = shift;
+        self.fine = fine;
+        self.filter.set_tuning(shift, fine);
     }
-    fn reset(&mut self) {
-        self.state = Complex32::new(0.0, 0.0);
+
+    fn process(&mut self, frame: &InputFrame, out: &mut Vec<Complex32>) {
+        self.filter.process_into(frame, out);
     }
 }
 
 pub struct WfmDemod {
     fs_in: u32,
-    fs_out: u32,
-    decim: usize,
+    audio_rate: u32,
     headroom: f32,
     deemph_rate: f32,
     deemph_gain: f32,
     deemph_l: f32,
     deemph_r: f32,
     previous: Complex32,
-    pilot_pll: Pll,
-    pilot_lp: ComplexLp,
-    pilot_amp: f32,
-    audio_lp_i: ComplexLp,
-    audio_lp_q: ComplexLp,
-    audio_lr_l: Iir,
-    audio_lr_r: Iir,
-    acc_l: f32,
-    acc_r: f32,
-    acc_count: usize,
-    mute: bool,
+    composite: FilterInput,
+    mono: WfmFilter,
+    pilot: WfmFilter,
+    lminusr: WfmFilter,
+    rds_filter: WfmFilter,
     rds: Option<RdsDecoder>,
-    rds_lp: ComplexLp,
     stats: DemodStats,
 }
 
 impl WfmDemod {
-    pub fn new(cfg: &ChannelConfig, _blocktime: f64) -> Self {
-        let fs_in = cfg.samprate.max(200_000);
-        let fs_out = WFM_OUTPUT_SAMPRATE;
-        let decim = ((fs_in as f64 / fs_out as f64).round() as usize).max(1);
-        let pilot_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 1500.0 / fs_in as f32).exp();
-        let audio_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 15_000.0 / fs_in as f32).exp();
-        let mut pll = Pll::new();
-        pll.u = PILOT_HZ / fs_in as f32;
-        pll.set_params(100.0 / fs_in as f32, std::f32::consts::FRAC_1_SQRT_2);
-        pll.set_limits(-200.0 / fs_in as f32, 200.0 / fs_in as f32);
+    pub fn new(cfg: &ChannelConfig, blocktime: f64, input_rate: u32) -> Self {
+        let fs_in = input_rate.max(200_000);
+        let audio_rate = WFM_OUTPUT_SAMPRATE;
+        let composite_len = ((fs_in as f64 * blocktime).round() as usize).max(8);
+        let audio_len = ((audio_rate as f64 * blocktime).round() as usize).max(8);
+        // 2:1 overlap, exactly like wfm.c (composite_M = composite_L + 1).
+        let composite = FilterInput::new(composite_len, fs_in as f64, 2);
+        let spec = composite.spec();
+        let fs = fs_in as f64;
+        let audio = audio_rate as f64;
+        let beta = cfg.kaiser_beta;
+        let mono = WfmFilter::new(spec, audio_len, audio, LOW_CUT, HIGH_CUT, beta);
+        let mut pilot = WfmFilter::new(spec, audio_len, audio, -PILOT_BW, PILOT_BW, beta);
+        let mut lminusr = WfmFilter::new(spec, audio_len, audio, -HIGH_CUT, HIGH_CUT, beta);
+        let mut rds_filter = WfmFilter::new(spec, audio_len, audio, -RDS_BW, RDS_BW, beta);
+        // Bin shift is computed on the composite input; the residual (Hz) is
+        // applied by the output filter at the 48 kHz audio rate, exactly as in
+        // downconvert().
+        for (f, hz) in [
+            (&mut pilot, PILOT_HZ),
+            (&mut lminusr, SUB_CARRIER_HZ),
+            (&mut rds_filter, RDS_HZ),
+        ] {
+            if let Some((shift, fine)) = FilterOutput::compute_tuning(spec.points, fs, hz) {
+                f.set_tuning(shift, fine);
+            }
+        }
         Self {
             fs_in,
-            fs_out,
-            decim,
+            audio_rate,
             headroom: cfg.headroom,
-            deemph_rate: cfg.deemph_rate(fs_in),
+            deemph_rate: cfg.deemph_rate(audio_rate),
             deemph_gain: cfg.deemph_gain,
             deemph_l: 0.0,
             deemph_r: 0.0,
             previous: Complex32::new(0.0, 0.0),
-            pilot_pll: pll,
-            pilot_lp: ComplexLp::new(pilot_alpha),
-            pilot_amp: 0.0,
-            audio_lp_i: ComplexLp::new(audio_alpha),
-            audio_lp_q: ComplexLp::new(audio_alpha),
-            audio_lr_l: Iir::lowpass(15_000.0 / fs_in as f32),
-            audio_lr_r: Iir::lowpass(15_000.0 / fs_in as f32),
-            acc_l: 0.0,
-            acc_r: 0.0,
-            acc_count: 0,
-            mute: false,
-            rds: Some(RdsDecoder::new(fs_in as f32)),
-            rds_lp: ComplexLp::new(
-                1.0 - (-2.0 * std::f32::consts::PI * 2400.0 / fs_in as f32).exp(),
-            ),
+            composite,
+            mono,
+            pilot,
+            lminusr,
+            rds_filter,
+            rds: Some(RdsDecoder::new(audio as f32)),
             stats: DemodStats::default(),
         }
     }
@@ -107,10 +126,7 @@ impl WfmDemod {
         self.previous = Complex32::new(0.0, 0.0);
         self.deemph_l = 0.0;
         self.deemph_r = 0.0;
-        self.pilot_lp.reset();
-        self.audio_lp_i.reset();
-        self.audio_lp_q.reset();
-        self.pilot_amp = 0.0;
+        self.composite.reset();
         if let Some(r) = &mut self.rds {
             r.reset();
         }
@@ -124,97 +140,84 @@ impl WfmDemod {
         let inv_n = 1.0 / n as f32;
         self.stats.n0 = n0;
         self.stats.bb_power = baseband.iter().map(|z| z.norm_sqr()).sum::<f32>() * inv_n;
-        let out_capacity = (n / self.decim + 1) * 2;
-        let mut out = Vec::with_capacity(out_capacity);
-        let mut energy = 0.0f32;
-        let mut peak = 0.0f32;
-        let mut foffset_sum = 0.0f32;
 
+        // FM discriminator: phase difference in cycles, then scale to Hz.
+        let mut mpx = Vec::with_capacity(n);
+        let mut foffset_sum = 0.0f32;
         for &s in baseband {
-            // FM discriminator: phase difference in cycles.
             let z = s * self.previous.conj();
             let phase = cargpif(z);
             self.previous = s;
             foffset_sum += phase;
-            // MPX signal, scaled so ±1 corresponds to ±deviation.
-            let mpx = phase * self.fs_in as f32;
+            mpx.push(Complex32::new(phase * self.fs_in as f32, 0.0));
+        }
+        let frames = self.composite.push(&mpx);
 
-            // Pilot recovery: mix 19 kHz to DC and lock a PLL to it.
-            let pilot_mix = mpx * self.pilot_pll.phasor().conj();
-            let pilot_lp = self.pilot_lp.apply(pilot_mix);
-            let err = cargpif(pilot_lp);
-            self.pilot_pll.run(err);
-            let pilot = self.pilot_pll.phasor();
-            let amp = pilot_lp.norm();
-            self.pilot_amp += 0.0005 * (amp - self.pilot_amp);
-
-            // L+R: lowpass the MPX.
-            let lr_sum = self.audio_lp_i.apply(Complex32::new(mpx, 0.0)).re;
-            // L-R: synchronous detection at 38 kHz (twice the pilot phase).
-            let sc = pilot * pilot;
-            let lr_diff_complex = self
-                .audio_lp_q
-                .apply(Complex32::new(mpx * sc.conj().re, mpx * sc.conj().im));
-            let pilot_ref = self.pilot_amp.max(1e-3);
-            let lr_diff = 2.0 * lr_diff_complex.re / pilot_ref;
-
-            let (mut left, mut right) = if self.pilot_amp < 0.01 * 75_000.0 {
-                (lr_sum, lr_sum)
-            } else {
-                (lr_sum + lr_diff, lr_sum - lr_diff)
-            };
-
-            // De-emphasis.
-            if self.deemph_rate != 1.0 {
-                let r = self.deemph_rate;
-                let g = self.deemph_gain;
-                self.deemph_l += r * (g * left - self.deemph_l);
-                self.deemph_r += r * (g * right - self.deemph_r);
-                left = self.deemph_l;
-                right = self.deemph_r;
-            }
-
-            // Anti-alias before decimation.
-            left = self.audio_lr_l.apply(left);
-            right = self.audio_lr_r.apply(right);
-
-            self.acc_l += left;
-            self.acc_r += right;
-            self.acc_count += 1;
-            if self.acc_count >= self.decim {
-                let l = self.acc_l / self.decim as f32 * self.headroom;
-                let r = self.acc_r / self.decim as f32 * self.headroom;
-                self.acc_l = 0.0;
-                self.acc_r = 0.0;
-                self.acc_count = 0;
-                out.push(l.clamp(-1.0, 1.0));
-                out.push(r.clamp(-1.0, 1.0));
+        let mut out = Vec::with_capacity(frames.len() * self.audio_rate as usize / 50 * 2);
+        let mut energy = 0.0f32;
+        let mut out_frames = 0usize;
+        let mut mono_buf = Vec::new();
+        let mut pilot_buf = Vec::new();
+        let mut lr_buf = Vec::new();
+        let mut rds_buf = Vec::new();
+        for frame in &frames {
+            self.mono.process(frame, &mut mono_buf);
+            self.pilot.process(frame, &mut pilot_buf);
+            self.lminusr.process(frame, &mut lr_buf);
+            self.rds_filter.process(frame, &mut rds_buf);
+            let count = self.mono.filter.block_len.min(mono_buf.len());
+            for i in 0..count {
+                let p = pilot_buf.get(i).copied().unwrap_or_default();
+                let pn = p.norm().max(1e-9);
+                let pu = p / pn;
+                let subc = pu * pu;
+                let lr = lr_buf.get(i).copied().unwrap_or_default();
+                // C: 2 * imag(conj(subc) * lminusr)
+                let lr_diff = 2.0 * (subc.conj() * lr).im;
+                let mono = mono_buf[i].re;
+                let (mut left, mut right) = if pn < 1e-3 {
+                    (mono, mono)
+                } else {
+                    (mono + lr_diff, mono - lr_diff)
+                };
+                if self.deemph_rate != 1.0 {
+                    let r = self.deemph_rate;
+                    let g = self.deemph_gain;
+                    self.deemph_l += r * (g * left - self.deemph_l);
+                    self.deemph_r += r * (g * right - self.deemph_r);
+                    left = self.deemph_l;
+                    right = self.deemph_r;
+                }
+                let l = (left * self.headroom).clamp(-1.0, 1.0);
+                let r = (right * self.headroom).clamp(-1.0, 1.0);
+                out.push(l);
+                out.push(r);
                 energy += l * l + r * r;
-                peak = peak.max(l.abs()).max(r.abs());
-            }
-
-            // RDS subcarrier at 57 kHz = 3 * pilot.  The cubed pilot is an
-            // exact coherent reference, avoiding a second PLL.
-            if let Some(rds) = &mut self.rds {
-                rds.process(mpx, pilot * pilot * pilot);
+                out_frames += 1;
+                if let Some(rds) = &mut self.rds {
+                    // The RDS filter has already mixed 57 kHz to DC, so the
+                    // decoder's coherent reference is unity.
+                    rds.process(
+                        rds_buf.get(i).map(|z| z.re).unwrap_or(0.0),
+                        Complex32::new(1.0, 0.0),
+                    );
+                }
             }
         }
 
-        let frames = out.len() / 2;
-        self.stats.output_power = if frames > 0 {
-            energy / frames as f32
+        self.stats.output_power = if out_frames > 0 {
+            energy / out_frames as f32
         } else {
             0.0
         };
-        self.stats.output_samples = self.stats.output_samples.wrapping_add(frames as u64);
+        self.stats.output_samples = self.stats.output_samples.wrapping_add(out_frames as u64);
         self.stats.foffset = foffset_sum / n as f32 * self.fs_in as f32;
         self.stats.fm_snr = if n0 > 0.0 {
             (self.stats.bb_power / (n0 * 200_000.0) - 1.0).max(0.0)
         } else {
             f32::INFINITY
         };
-        self.stats.squelch_open = !self.mute;
-        let _ = peak;
+        self.stats.squelch_open = true;
         DemodBlock {
             samples: out,
             channels: 2,
@@ -241,14 +244,14 @@ mod tests {
     fn stereo_pilot_matrix() {
         let cfg = ChannelConfig {
             demod: DemodType::Wfm,
-            samprate: 384_000,
+            samprate: 256_000,
             ..Default::default()
         };
-        let mut d = WfmDemod::new(&cfg, 0.02);
+        let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
         // Generate MPX = pilot + (L+R) with L=R=0.2 tone.
-        let fs = 384_000.0f32;
+        let fs = 256_000.0f32;
         let mut phase = 0.0f32;
-        let block: Vec<Complex32> = (0..3840)
+        let block: Vec<Complex32> = (0..5120)
             .map(|i| {
                 let t = i as f32 / fs;
                 let audio = 0.2 * (std::f32::consts::TAU * 440.0 * t).sin();
@@ -260,6 +263,8 @@ mod tests {
             })
             .collect();
         let out = d.process(&block, 0.0);
-        assert!(!out.samples.is_empty());
+        // 5120 composite samples at 256 kHz = 20 ms; the filter bank must
+        // decimate them to 960 stereo frames at 48 kHz.
+        assert_eq!(out.samples.len(), 960 * 2);
     }
 }

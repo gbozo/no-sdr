@@ -82,11 +82,14 @@ pub enum Demod {
 }
 
 impl Demod {
-    pub fn new(config: &ChannelConfig, blocktime: f64) -> Self {
+    /// Create a demodulator.  `input_rate` is the rate of the baseband
+    /// delivered by the downconverter (for WFM this is the 256 kHz composite
+    /// rate, not the configured audio sample rate).
+    pub fn new(config: &ChannelConfig, blocktime: f64, input_rate: u32) -> Self {
         match config.demod {
             DemodType::Linear => Self::Linear(linear::LinearDemod::new(config, blocktime)),
             DemodType::Fm => Self::Fm(fm::FmDemod::new(config, blocktime)),
-            DemodType::Wfm => Self::Wfm(wfm::WfmDemod::new(config, blocktime)),
+            DemodType::Wfm => Self::Wfm(wfm::WfmDemod::new(config, blocktime, input_rate)),
             DemodType::Spectrum | DemodType::Spectrum2 => {
                 Self::Spectrum(spectrum::SpectrumDemod::new(config, blocktime))
             }

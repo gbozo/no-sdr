@@ -1,0 +1,621 @@
+//! Threaded receive pipeline.
+//!
+//! This is the Rust equivalent of the C `radiod` threading model:
+//!
+//! * one **front-end reader** thread owns the blocking [`Source`] and assembles
+//!   input blocks (`write_cfilter` / `write_rfilter`);
+//! * one or more **FFT worker** threads run the shared forward FFT
+//!   (`run_fft`) — enabled with the `fft-threads` config key;
+//! * a **shared input ring** publishes completed frames by job number, with
+//!   per-slot completion counters and a condvar (`completed_jobs` /
+//!   `completion_counter` in filter.c);
+//! * one **demodulator worker** thread per channel waits for its next job,
+//!   runs the output IFFT, demodulator, RTP send and status beacons
+//!   (`demod_thread` in radio.c).
+//!
+//! Keeping channels on their own threads means a slow channel (Opus, RDS, WFM)
+//! cannot stall the front end or the other channels, exactly as in the C
+//! version.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use num_complex::Complex32;
+
+use crate::channel::{ChannelCommand, ChannelRuntime};
+use crate::config::Dictionary;
+use crate::dsp::filter::{FilterInput, InputFrame, InputSpec, TimeBlock};
+use crate::frontend::Source;
+use crate::multicast::UdpSender;
+use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
+use crate::util::gps_time_ns;
+use crate::{Error, Result, DEFAULT_STAT_PORT};
+
+/// A raw interleaved uint8 IQ chunk for the background decoders.
+pub struct RawChunk {
+    pub center_hz: f64,
+    pub sample_rate: u32,
+    pub iq: Vec<u8>,
+}
+
+/// Completed frames shared by the reader and every channel worker.
+struct RingInner {
+    slots: Vec<Option<Arc<InputFrame>>>,
+    /// Job number stored in each slot; `None` means "never written".
+    completed: Vec<Option<u64>>,
+    /// One past the highest published job number.
+    highest: u64,
+}
+
+pub struct SharedInput {
+    inner: Mutex<RingInner>,
+    cond: Condvar,
+    nd: usize,
+}
+
+impl SharedInput {
+    /// `nd` ring slots (the `ring` config key).  It must be at least
+    /// `fft_threads + 1` so a worker can never overwrite an in-flight frame.
+    pub fn new(nd: usize, _points: usize) -> Arc<Self> {
+        let nd = nd.max(2);
+        Arc::new(Self {
+            inner: Mutex::new(RingInner {
+                slots: (0..nd).map(|_| None).collect(),
+                completed: vec![None; nd],
+                highest: 0,
+            }),
+            cond: Condvar::new(),
+            nd,
+        })
+    }
+
+    pub fn nd(&self) -> usize {
+        self.nd
+    }
+
+    /// Publish a completed input frame.  Frames may arrive out of order when
+    /// several FFT workers are active; consumers wait on the slot for their
+    /// exact job number.
+    pub fn publish(&self, frame: InputFrame) {
+        let job = frame.jobnum;
+        let mut g = self.inner.lock().unwrap();
+        let slot = (job % self.nd as u64) as usize;
+        if let Some(old) = g.slots[slot].as_ref() {
+            // A very slow consumer may still hold an Arc clone, so dropping
+            // the ring reference is safe.
+            let _ = old;
+        }
+        g.slots[slot] = Some(Arc::new(frame));
+        g.completed[slot] = Some(job);
+        g.highest = g.highest.max(job + 1);
+        self.cond.notify_all();
+    }
+
+    /// Create a cursor positioned at the next frame to be published.
+    pub fn cursor(self: &Arc<Self>) -> FrameCursor {
+        let g = self.inner.lock().unwrap();
+        FrameCursor {
+            shared: self.clone(),
+            next_jobnum: g.highest,
+            dropped: 0,
+        }
+    }
+}
+
+/// Per-channel read cursor into [`SharedInput`].  Blocks until the next job is
+/// available and skips forward (counting drops) if the ring has lapped it.
+pub struct FrameCursor {
+    shared: Arc<SharedInput>,
+    next_jobnum: u64,
+    pub dropped: u64,
+}
+
+impl FrameCursor {
+    fn take_locked(&mut self, g: &mut RingInner) -> Option<Arc<InputFrame>> {
+        loop {
+            let slot = (self.next_jobnum % self.shared.nd as u64) as usize;
+            match g.completed[slot] {
+                Some(job) if job >= self.next_jobnum => {
+                    if let Some(frame) = g.slots[slot].as_ref() {
+                        if frame.jobnum == self.next_jobnum {
+                            let out = frame.clone();
+                            self.next_jobnum += 1;
+                            return Some(out);
+                        }
+                        // The ring advanced past this job while we were not
+                        // scheduled.  Account for the skip and continue.
+                        self.dropped += frame.jobnum - self.next_jobnum;
+                        self.next_jobnum = frame.jobnum;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            // If the writer has lapped the ring, jump to the oldest slot that
+            // may still be live instead of waiting forever for a lost job.
+            if g.highest > self.next_jobnum + self.shared.nd as u64 {
+                let target = g.highest - self.shared.nd as u64;
+                if target > self.next_jobnum {
+                    self.dropped += target - self.next_jobnum;
+                    self.next_jobnum = target;
+                    continue;
+                }
+            }
+            return None;
+        }
+    }
+
+    /// Block until the next frame is ready.
+    pub fn next(&mut self) -> Option<Arc<InputFrame>> {
+        let shared = self.shared.clone();
+        let mut g = shared.inner.lock().unwrap();
+        loop {
+            if let Some(f) = self.take_locked(&mut g) {
+                return Some(f);
+            }
+            g = shared.cond.wait(g).unwrap();
+        }
+    }
+
+    /// Wait up to `timeout` for the next frame.  Used by worker loops so they
+    /// can still service commands when the front end is idle or out of range.
+    pub fn next_timeout(&mut self, timeout: Duration) -> Option<Arc<InputFrame>> {
+        let shared = self.shared.clone();
+        let mut g = shared.inner.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(f) = self.take_locked(&mut g) {
+                return Some(f);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next, _) = shared.cond.wait_timeout(g, deadline - now).unwrap();
+            g = next;
+        }
+    }
+}
+
+/// Commands sent to the front-end reader thread.  Keeping the blocking
+/// `Source::read` on its own thread means tuning never has to wait for the
+/// demodulators and vice versa.
+pub enum SourceCommand {
+    Tune(f64, Sender<Result<f64>>),
+    SetGain(f32, Sender<Result<f32>>),
+    Shutdown,
+}
+
+/// Front-end reader thread.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_reader(
+    mut source: Box<dyn Source>,
+    mut input: FilterInput,
+    shared: Arc<SharedInput>,
+    frontend: Arc<Mutex<FrontendStatus>>,
+    running: Arc<AtomicBool>,
+    cmd_rx: Receiver<SourceCommand>,
+    raw_tx: Option<Sender<RawChunk>>,
+    fft_tx: Option<Sender<TimeBlock>>,
+    pace: bool,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("radio input".into())
+        .spawn(move || {
+            let sample_rate = source.sample_rate().max(1.0);
+            let mut readbuf = vec![Complex32::new(0.0, 0.0); 16384];
+            let pace_start = Instant::now();
+            let mut paced_samples = 0u64;
+            let mut shutdown = false;
+            while running.load(Ordering::Relaxed) && !shutdown {
+                // Apply pending source commands before blocking on the device.
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if apply_source_command(&mut *source, &frontend, cmd) {
+                        shutdown = true;
+                    }
+                }
+                if shutdown {
+                    break;
+                }
+                let n = match source.read(&mut readbuf) {
+                    Ok(0) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Ok(n) => n,
+                    Err(_) => {
+                        running.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                };
+                {
+                    let mut fe = frontend.lock().unwrap();
+                    fe.samples += n as u64;
+                    if n > 0 {
+                        let p = readbuf[..n].iter().map(|z| z.norm_sqr()).sum::<f32>() / n as f32;
+                        if fe.if_power.is_finite() {
+                            fe.if_power += 0.1 * (p - fe.if_power);
+                        } else {
+                            fe.if_power = p;
+                        }
+                    }
+                }
+                if let Some(tx) = &raw_tx {
+                    let mut raw_iq = Vec::with_capacity(n * 2);
+                    for z in &readbuf[..n] {
+                        raw_iq.push(((z.re.clamp(-1.0, 1.0) * 127.5) + 127.5) as u8);
+                        raw_iq.push(((z.im.clamp(-1.0, 1.0) * 127.5) + 127.5) as u8);
+                    }
+                    let (center, rate) = {
+                        let fe = frontend.lock().unwrap();
+                        (fe.frequency, fe.samprate as u32)
+                    };
+                    let _ = tx.send(RawChunk {
+                        center_hz: center,
+                        sample_rate: rate,
+                        iq: raw_iq,
+                    });
+                }
+                paced_samples += n as u64;
+                if pace {
+                    let target = Duration::from_secs_f64(paced_samples as f64 / sample_rate);
+                    let elapsed = pace_start.elapsed();
+                    if target > elapsed {
+                        std::thread::sleep(target - elapsed);
+                    }
+                }
+                for block in input.push_blocks(&readbuf[..n]) {
+                    match &fft_tx {
+                        Some(tx) => {
+                            let _ = tx.send(block);
+                        }
+                        None => shared.publish(block.complete()),
+                    }
+                }
+            }
+            let _ = source.shutdown();
+        })
+        .expect("spawn radio input thread")
+}
+
+/// Returns true when the reader should shut down.
+fn apply_source_command(
+    source: &mut dyn Source,
+    frontend: &Arc<Mutex<FrontendStatus>>,
+    cmd: SourceCommand,
+) -> bool {
+    match cmd {
+        SourceCommand::Tune(hz, reply) => {
+            let r = source.tune(hz);
+            if let Ok(actual) = r {
+                frontend.lock().unwrap().frequency = actual;
+            }
+            let _ = reply.send(r);
+            false
+        }
+        SourceCommand::SetGain(db, reply) => {
+            let r = source.set_gain(db);
+            let _ = reply.send(r);
+            false
+        }
+        SourceCommand::Shutdown => true,
+    }
+}
+
+/// One or more forward-FFT workers (`run_fft`).
+pub fn spawn_fft_worker(
+    rx: Receiver<TimeBlock>,
+    shared: Arc<SharedInput>,
+    running: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("radio fft".into())
+        .spawn(move || {
+            while running.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(block) => shared.publish(block.complete()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .expect("spawn radio fft thread")
+}
+
+/// A command bundle routed to one channel worker.
+pub struct ChannelRequest {
+    pub tag: u64,
+    pub commands: Vec<ChannelCommand>,
+    /// When set, send a status packet back to this requester after applying.
+    pub reply: Option<SocketAddr>,
+}
+
+pub enum ChannelEvent {
+    Finished { ssrc: u32 },
+}
+
+/// Per-channel worker (`demod_thread`).  It owns the `ChannelRuntime`, so all
+/// filter/demod/RTP state is single-threaded; only the shared input ring and
+/// the front-end snapshot are shared.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_channel(
+    mut runtime: ChannelRuntime,
+    mut cursor: FrameCursor,
+    frontend: Arc<Mutex<FrontendStatus>>,
+    spec: InputSpec,
+    blocktime: f64,
+    presets: Arc<Dictionary>,
+    cmd_rx: Receiver<ChannelRequest>,
+    event_tx: Sender<ChannelEvent>,
+    status_shared: Arc<Mutex<ChannelStatus>>,
+    status_addr: SocketAddr,
+    iface: Option<String>,
+    running: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    let ssrc = runtime.ssrc;
+    let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
+    let global_status = UdpSender::new(status_addr, 0, true, iface.as_deref()).ok();
+    let stat_addr = {
+        let mut a = status_addr;
+        a.set_port(DEFAULT_STAT_PORT);
+        a
+    };
+    thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            let mut update_counter = 0i32;
+            loop {
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                // 1. Service commands.
+                let mut restart = false;
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(req) => {
+                            runtime.tag = req.tag;
+                            runtime.packets_in += 1;
+                            runtime.clocktime = gps_time_ns() as i64;
+                            for cmd in req.commands {
+                                if let ChannelCommand::SetPreset(ref p) = cmd {
+                                    if presets.section(p).is_some() {
+                                        runtime.cfg.apply_section(&presets, p, blocktime);
+                                        runtime.cfg.apply_demod_defaults();
+                                        restart = true;
+                                        continue;
+                                    }
+                                }
+                                if runtime.apply(cmd, blocktime) {
+                                    restart = true;
+                                }
+                            }
+                            if restart {
+                                let fe = frontend.lock().unwrap().clone();
+                                if let Err(e) =
+                                    runtime.rebuild(&spec, blocktime, &fe, iface.as_deref())
+                                {
+                                    eprintln!("channel {ssrc:08x} restart: {e}");
+                                }
+                                restart = false;
+                            }
+                            let status = {
+                                let fe = frontend.lock().unwrap();
+                                runtime.status(&fe)
+                            };
+                            *status_shared.lock().unwrap() = status.clone();
+                            send_status(
+                                &runtime,
+                                &fe_snapshot(&frontend),
+                                &status,
+                                req.reply,
+                                &stat_addr,
+                                global_status.as_ref(),
+                            );
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            return finish(ssrc, &event_tx);
+                        }
+                    }
+                }
+                if runtime.deleted {
+                    break;
+                }
+                // 2. Wait for the next input frame (with a timeout so
+                //    commands are serviced when the front end is idle).
+                let frame = match cursor.next_timeout(Duration::from_millis(50)) {
+                    Some(f) => f,
+                    None => continue,
+                };
+                let fe = frontend.lock().unwrap().clone();
+                let result = runtime.process(&frame, fe.frequency);
+                match result {
+                    Ok(Some(samples)) => {
+                        let silent = runtime.silence;
+                        if runtime.send(&samples, silent).is_err() {
+                            // Keep the worker alive; a transient socket error
+                            // must not take the channel down.
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("channel {ssrc:08x} process: {e}"),
+                }
+                // 3. Periodic status.
+                update_counter += 1;
+                if update_counter >= runtime.update.max(1) {
+                    update_counter = 0;
+                    let status = runtime.status(&fe);
+                    *status_shared.lock().unwrap() = status.clone();
+                    send_status(
+                        &runtime,
+                        &fe,
+                        &status,
+                        None,
+                        &stat_addr,
+                        global_status.as_ref(),
+                    );
+                }
+                // 4. Lifetime.
+                if runtime.lifetime > 0 {
+                    runtime.lifetime -= 1;
+                    if runtime.lifetime == 0 {
+                        runtime.deleted = true;
+                    }
+                }
+                if runtime.deleted {
+                    break;
+                }
+            }
+            finish(ssrc, &event_tx);
+        })
+        .expect("spawn channel worker")
+}
+
+fn finish(ssrc: u32, event_tx: &Sender<ChannelEvent>) {
+    let _ = event_tx.send(ChannelEvent::Finished { ssrc });
+}
+
+fn fe_snapshot(frontend: &Arc<Mutex<FrontendStatus>>) -> FrontendStatus {
+    frontend.lock().unwrap().clone()
+}
+
+fn send_status(
+    runtime: &ChannelRuntime,
+    frontend: &FrontendStatus,
+    status: &ChannelStatus,
+    reply: Option<SocketAddr>,
+    stat_addr: &SocketAddr,
+    global: Option<&UdpSender>,
+) {
+    let fe_packet = encode_channel_status(frontend, status);
+    match reply {
+        Some(dst) => {
+            if let Some(s) = global {
+                let _ = s.send_to(&fe_packet, &dst);
+            }
+            if let Some(s) = &runtime.status_out {
+                let _ = s.send_to(&fe_packet, &dst);
+            }
+        }
+        None => {
+            if let Some(s) = &runtime.status_out {
+                let _ = s.send(&fe_packet);
+            }
+            if let Some(s) = global {
+                let _ = s.send_to(&fe_packet, stat_addr);
+            }
+        }
+    }
+}
+
+/// Background raw-IQ decoder worker (ADS-B/AIS/...).
+pub fn spawn_raw_decoder(
+    mut decoders: crate::rawdecoders::RawDecoders,
+    rx: Receiver<RawChunk>,
+    running: Arc<AtomicBool>,
+    verbose: u8,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("radio decoders".into())
+        .spawn(move || {
+            let mut last_poll = Instant::now();
+            while running.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(chunk) => decoders.push(chunk.center_hz, chunk.sample_rate, &chunk.iq),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                if last_poll.elapsed() >= Duration::from_secs(1) {
+                    last_poll = Instant::now();
+                    for value in decoders.poll() {
+                        let mode = value.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
+                        let text = value
+                            .get("text")
+                            .or_else(|| value.get("callsign"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !text.is_empty() {
+                            eprintln!("decoder {mode}: {text}");
+                        } else if verbose > 0 {
+                            eprintln!("decoder {mode}: {value}");
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn raw decoder thread")
+}
+
+/// Convenience wrapper used by the controller to tune the front end.
+pub fn tune_source(tx: &Sender<SourceCommand>, hz: f64) -> Result<f64> {
+    let (reply, rx) = crossbeam_channel::bounded(1);
+    tx.send(SourceCommand::Tune(hz, reply))
+        .map_err(|_| Error::other("front-end reader stopped"))?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| Error::other("front-end tune timed out"))?
+}
+
+/// Drain a receiver of command bundles (used by tests and worker loops).
+pub fn try_drain<T>(rx: &Receiver<T>) -> Vec<T> {
+    let mut out = Vec::new();
+    while let Ok(v) = rx.try_recv() {
+        out.push(v);
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn _assert_send<T: Send>() {}
+#[allow(dead_code)]
+fn _assertions() {
+    _assert_send::<ChannelRuntime>();
+    _assert_send::<crate::rawdecoders::RawDecoders>();
+    _assert_send::<FilterInput>();
+    let _ = unbounded::<u8>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(job: u64, points: usize) -> InputFrame {
+        InputFrame {
+            jobnum: job,
+            sample_index: job * 8,
+            block_len: 8,
+            points,
+            spectrum: vec![Complex32::new(job as f32, 0.0); points],
+        }
+    }
+
+    #[test]
+    fn ring_reorders_out_of_order_completions() {
+        let shared = SharedInput::new(4, 32);
+        let mut cursor = shared.cursor();
+        shared.publish(frame(1, 32));
+        shared.publish(frame(0, 32));
+        shared.publish(frame(2, 32));
+        let a = cursor.next_timeout(Duration::from_millis(10)).unwrap();
+        let b = cursor.next_timeout(Duration::from_millis(10)).unwrap();
+        let c = cursor.next_timeout(Duration::from_millis(10)).unwrap();
+        assert_eq!((a.jobnum, b.jobnum, c.jobnum), (0, 1, 2));
+        assert_eq!(cursor.dropped, 0);
+    }
+
+    #[test]
+    fn ring_skips_when_consumer_laps() {
+        let shared = SharedInput::new(2, 32);
+        let mut cursor = shared.cursor();
+        for job in 0..6 {
+            shared.publish(frame(job, 32));
+        }
+        // Slot 0 now holds job 4; the cursor must skip 0..3 and count drops.
+        let first = cursor.next_timeout(Duration::from_millis(10)).unwrap();
+        assert_eq!(first.jobnum, 4);
+        assert!(cursor.dropped >= 4);
+    }
+}

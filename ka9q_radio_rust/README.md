@@ -83,23 +83,46 @@ for the band/centre/driver table.
 
 ```
 sig_gen / librtlsdr / SoapySDR / rtl_tcp / IQ file
-        │  blocking Source::read()
+        │  blocking Source::read()          (radio input thread)
         ▼
-FilterInput (one forward FFT per block, overlap-save)
-        │  Arc<InputFrame>
-        ├─► ChannelRuntime (per channel)
+FilterInput  ──► TimeBlock ──► forward FFT   (1..N `fft-threads`)
+        │  completed-input ring (`ring` slots)
+        ▼
+SharedInput: jobnum + per-slot completion counter + condvar
+        │  FrameCursor (one per channel)
+        ├─► channel worker thread #1          (demod_thread)
         │     ├─ FilterOutput: bin shift + Kaiser response + IFFT
+        │     ├─ optional filter2 secondary stage (1:1, sharper skirts)
         │     ├─ Demod: linear/AM/SSB/CW, NBFM, WFM stereo+RDS, spectrum
         │     └─ RTP packetiser (PCM, μ-law/A-law, float, Opus)
-        ├─► status beacons (TLV)
-        └─► command channel (multicast UDP)
+        ├─► channel worker thread #2 ...
+        ├─► raw-IQ decoder thread (ADS-B/AIS/...)
+        └─► status beacons (TLV) + command channel (multicast UDP)
 ```
 
 The FFT filter bank follows Mark Borgerding's overlap-save multiband method
 used by the C program: a single forward FFT per input block is shared, and each
 channel selects an independent frequency slice and inverse-transforms it at its
 own output rate.  This gives independent tuning, bandwidth, sample rate and
-mode for every channel.
+mode for every channel.  As in the C version, the block geometry is exactly
+`M = L / (overlap - 1) + 1`, `N = L + M - 1`, so `N / L` is the rational
+overlap ratio and every rounded output rate is an exact number of FFT bins —
+that is the decimation mechanism of the filter bank.
+
+`[global]` accepts the C tuning keys:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `blocktime` | `0.02` | Block duration in seconds |
+| `overlap` | `5` | Fast-convolution overlap factor (5 = 20%) |
+| `ring` | `4` | Completed-input ring slots (2–16) |
+| `fft-threads` | `1` | Independent forward-FFT worker threads (0 = inline) |
+
+Channels preserve the C rate structure: the main output IFFT decimates to the
+channel's `samprate`, `filter2` adds the optional 1:1 secondary filter used by
+the narrow CW presets, and WFM runs its downconverter at the 256 kHz composite
+rate before a four-filter bank (L+R, 19 kHz pilot, 38 kHz L-R, 57 kHz RDS)
+decimates to 48 kHz audio.
 
 ### Configuration
 
@@ -133,9 +156,9 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
 
 ## Differences / current limitations
 
-* One worker thread owns the front end and all channels.  The C version uses
-  per-channel pthreads; the filter-bank layout is ready for a threaded
-  scheduler, but the Rust port currently executes channels inline.
+* The front end, forward FFT and each channel run on their own threads, like
+  the C version.  CPU affinity (`affinity`/`prio`) is not implemented; thread
+  priority uses the operating system defaults.
 * FFT planning is dynamic (`rustfft`), so there is no FFTW wisdom file.  The
   `fft-gen` tool measures the same sizes and writes `fft.log`.
 * Audio playback is delegated to a player (`monitor --exec 'aplay ...'`) or a

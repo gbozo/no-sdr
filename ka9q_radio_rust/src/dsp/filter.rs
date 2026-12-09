@@ -11,13 +11,71 @@ use std::f32::consts::TAU;
 use num_complex::Complex32;
 use std::sync::Arc;
 
-use super::fft::{next_fast_len, plan, FftPlan};
-use super::nco::Nco;
+use super::fft::{plan, FftPlan};
+use super::nco::{nco, set_nco, Phase};
 use super::window::{make_kaiser, WindowType};
+
+/// Immutable geometry shared by the input filter and every output filter that
+/// hangs off it.  Mirrors the `L`, `M`, `N` and `Overlap` values in filter.c.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputSpec {
+    /// Input data block length `L`.
+    pub block_len: usize,
+    /// Filter impulse response length `M` (`M - 1` is the FIR order).
+    pub impulse_len: usize,
+    /// FFT size `N = L + M - 1`.
+    pub points: usize,
+    /// Fast-convolution overlap factor (`5` means 20% overlap).
+    pub overlap: usize,
+}
+
+impl InputSpec {
+    /// The decimation/interpolation ratio between the input and an output
+    /// filter of `out_len` samples per block.  `None` means the ratio is not
+    /// an exact integer number of FFT bins.
+    pub fn output_points(&self, out_len: usize) -> Option<usize> {
+        let num = out_len.checked_mul(self.points)?;
+        if num % self.block_len == 0 {
+            Some(num / self.block_len)
+        } else {
+            None
+        }
+    }
+}
+
+/// One block of assembled input data, before its forward FFT has run.
+///
+/// The input thread only has to copy samples into `time`; a worker thread (or
+/// the same thread when `fft-threads = 0`) runs [`TimeBlock::complete`].  This
+/// is the Rust equivalent of the `struct fft_job` queue in filter.c.
+pub struct TimeBlock {
+    pub jobnum: u64,
+    pub sample_index: u64,
+    pub block_len: usize,
+    pub points: usize,
+    pub time: Vec<Complex32>,
+    plan: Arc<FftPlan>,
+}
+
+impl TimeBlock {
+    /// Run the forward FFT and turn this into a published [`InputFrame`].
+    pub fn complete(mut self) -> InputFrame {
+        self.plan.forward(&mut self.time);
+        InputFrame {
+            jobnum: self.jobnum,
+            sample_index: self.sample_index,
+            block_len: self.block_len,
+            points: self.points,
+            spectrum: self.time,
+        }
+    }
+}
 
 /// One block of input data and its frequency-domain representation.
 #[derive(Debug, Clone)]
 pub struct InputFrame {
+    /// Monotonic job number assigned when the block was assembled.
+    pub jobnum: u64,
     /// Sample index of the first sample in the block (valid output region).
     pub sample_index: u64,
     /// Input block length `L`.
@@ -44,36 +102,63 @@ pub struct FilterInput {
     pub block_len: usize,
     pub impulse_len: usize,
     pub points: usize,
+    pub overlap: usize,
     /// Previous `N - L` samples, used for overlap-save.
     history: Vec<Complex32>,
     pending: Vec<Complex32>,
     sample_index: u64,
+    jobnum: u64,
     plan: Arc<FftPlan>,
 }
 
 impl FilterInput {
     /// Create an input filter.  `overlap` is the fast-convolution overlap
     /// factor (5 means 20% overlap), matching the C `overlap` config key.
-    pub fn new(block_len: usize, sample_rate: f64, overlap: usize) -> Self {
+    ///
+    /// As in the C original, `M = L / (overlap - 1) + 1` and `N = L + M - 1`.
+    /// `N` is deliberately *not* rounded up to a "nice" FFT length: keeping
+    /// the exact ratio `N / L = overlap / (overlap - 1)` is what makes every
+    /// output sample rate an exact integer number of bins (see
+    /// [`InputSpec::output_points`]).
+    pub fn new(block_len: usize, _sample_rate: f64, overlap: usize) -> Self {
         let block_len = block_len.max(8);
         let overlap = overlap.max(2);
-        // M ~ L / (overlap - 1), but choose N to be a fast FFT length.
-        let target_m = (block_len / (overlap - 1)).max(8);
-        let mut points = next_fast_len(block_len + target_m - 1);
-        if points <= block_len {
-            points = next_fast_len(block_len + 1);
-        }
-        let impulse_len = points - block_len + 1;
+        let impulse_len = block_len / (overlap - 1) + 1;
+        let points = block_len + impulse_len - 1;
+        Self::with_geometry(block_len, impulse_len, points, overlap)
+    }
+
+    /// Create an input filter with an explicit (power-of-two style) FFT size.
+    /// Used for the secondary `filter2` stage, matching `create_filter2` in
+    /// radio.c, where `N = round2(2 * L)`.
+    pub fn with_points(block_len: usize, points: usize) -> Self {
+        let block_len = block_len.max(8).min(points.saturating_sub(1).max(8));
+        let impulse_len = points.saturating_sub(block_len) + 1;
+        let overlap = (points / block_len).max(2);
+        Self::with_geometry(block_len, impulse_len, points, overlap)
+    }
+
+    fn with_geometry(block_len: usize, impulse_len: usize, points: usize, overlap: usize) -> Self {
         let plan = plan(points);
-        let _ = sample_rate;
         Self {
             block_len,
             impulse_len,
             points,
+            overlap,
             history: vec![Complex32::new(0.0, 0.0); points],
             pending: Vec::with_capacity(points * 2),
             sample_index: 0,
+            jobnum: 0,
             plan,
+        }
+    }
+
+    pub fn spec(&self) -> InputSpec {
+        InputSpec {
+            block_len: self.block_len,
+            impulse_len: self.impulse_len,
+            points: self.points,
+            overlap: self.overlap,
         }
     }
 
@@ -82,13 +167,14 @@ impl FilterInput {
         self.impulse_len as f64 / sample_rate
     }
 
-    /// Feed samples and return any completed frames.
-    pub fn push(&mut self, samples: &[Complex32]) -> Vec<InputFrame> {
+    /// Feed samples and return any assembled blocks, without running the FFT.
+    /// The caller completes them (on a worker thread or inline).
+    pub fn push_blocks(&mut self, samples: &[Complex32]) -> Vec<TimeBlock> {
         self.pending.extend_from_slice(samples);
         let mut out = Vec::new();
         while self.pending.len() >= self.block_len {
             let block: Vec<Complex32> = self.pending.drain(0..self.block_len).collect();
-            // Build [history (N-L), block (L)] and transform.
+            // Build [history (N-L), block (L)].
             let guard = self.points - self.block_len;
             let mut time = vec![Complex32::new(0.0, 0.0); self.points];
             time[..guard].copy_from_slice(&self.history[..guard]);
@@ -97,16 +183,26 @@ impl FilterInput {
             if guard > 0 {
                 self.history[..guard].copy_from_slice(&time[self.block_len..]);
             }
-            self.plan.forward(&mut time);
-            out.push(InputFrame {
+            out.push(TimeBlock {
+                jobnum: self.jobnum,
                 sample_index: self.sample_index,
                 block_len: self.block_len,
                 points: self.points,
-                spectrum: time,
+                time,
+                plan: self.plan.clone(),
             });
+            self.jobnum += 1;
             self.sample_index += self.block_len as u64;
         }
         out
+    }
+
+    /// Feed samples and return any completed frames (inline FFT).
+    pub fn push(&mut self, samples: &[Complex32]) -> Vec<InputFrame> {
+        self.push_blocks(samples)
+            .into_iter()
+            .map(TimeBlock::complete)
+            .collect()
     }
 
     /// Reset filter state (e.g. after retuning the front end).
@@ -114,6 +210,7 @@ impl FilterInput {
         self.history.fill(Complex32::new(0.0, 0.0));
         self.pending.clear();
         self.sample_index = 0;
+        self.jobnum = 0;
     }
 }
 
@@ -123,6 +220,8 @@ pub struct FilterOutput {
     pub out_points: usize,
     pub out_rate: f64,
     pub input_points: usize,
+    pub input_block_len: usize,
+    pub overlap: usize,
     pub low: f32,
     pub high: f32,
     pub kaiser_beta: f32,
@@ -130,24 +229,49 @@ pub struct FilterOutput {
     pub fine_offset: f64,
     response: Vec<Complex32>,
     plan: Arc<FftPlan>,
-    nco: Nco,
+    /// Fine-tuning NCO phase (1/2^64 cycle units), just like `chan->fine_phase`.
+    fine_phase: Phase,
+    /// Per-block phase correction when the FFT bin shift is not a multiple of
+    /// the overlap factor (`chan->filter.phase_adjust`).
+    phase_adjust: Phase,
+    /// Last bin shift; `i32::MIN` forces the phase adjustment on first tune.
+    bin_shift: i32,
     work: Vec<Complex32>,
+    /// Scratch buffer used by [`FilterOutput::process`].
+    process_buf: Vec<Complex32>,
 }
 
 impl FilterOutput {
     /// Create a filter output for `out_rate` and the given relative edges in
     /// Hz.  `input` provides the input FFT size and block length.
     pub fn new(input: &FilterInput, out_rate: f64, blocktime: f64) -> Self {
+        Self::new_spec(input.spec(), out_rate, blocktime)
+    }
+
+    /// Create a filter output from a reusable [`InputSpec`] (used by channel
+    /// worker threads, which do not own the input filter state).
+    pub fn new_spec(spec: InputSpec, out_rate: f64, blocktime: f64) -> Self {
         let out_len = ((out_rate * blocktime).round() as usize).max(8);
-        let out_points =
-            ((out_len * input.points) as f64 / input.block_len as f64).round() as usize;
-        let out_points = out_points.max(out_len + 8);
+        let out_points = spec.output_points(out_len).unwrap_or_else(|| {
+            ((out_len as f64 * spec.points as f64 / spec.block_len as f64).round() as usize).max(1)
+        });
+        Self::with_len(spec, out_len, out_points, out_rate)
+    }
+
+    /// Create an output filter with an explicit output block length.  Used for
+    /// `filter2` and the WFM composite filter bank, where the output length is
+    /// chosen independently of `out_rate * blocktime`.
+    pub fn with_len(spec: InputSpec, out_len: usize, out_points: usize, out_rate: f64) -> Self {
+        let out_len = out_len.max(8);
+        let out_points = out_points.max(out_len + 1);
         let plan = plan(out_points);
         Self {
             block_len: out_len,
             out_points,
             out_rate,
-            input_points: input.points,
+            input_points: spec.points,
+            input_block_len: spec.block_len,
+            overlap: spec.overlap.max(2),
             low: (-out_rate / 2.0 * 0.8) as f32,
             high: (out_rate / 2.0 * 0.8) as f32,
             kaiser_beta: 11.0,
@@ -155,8 +279,11 @@ impl FilterOutput {
             fine_offset: 0.0,
             response: vec![Complex32::new(0.0, 0.0); out_points],
             plan,
-            nco: Nco::from_hz(0.0, out_rate),
+            fine_phase: 0,
+            phase_adjust: 0,
+            bin_shift: i32::MIN,
             work: vec![Complex32::new(0.0, 0.0); out_points],
+            process_buf: vec![Complex32::new(0.0, 0.0); out_len],
         }
     }
 
@@ -219,32 +346,28 @@ impl FilterOutput {
     /// Select the bins for this channel from the input frame and produce the
     /// complex output block.
     pub fn process(&mut self, frame: &InputFrame) -> &[Complex32] {
-        let n_in = frame.points;
+        self.select_and_ifft(frame);
         let n_out = self.out_points;
-        let start = self.shift as i64 - (n_out as i64) / 2;
-        let half = n_out / 2;
-        for i in 0..n_out {
-            let src = rem_euclid_i64(start + i as i64, n_in as i64) as usize;
-            let dst = (i + half) % n_out; // DC at bin 0, negative bins wrapped
-            self.work[dst] = frame.spectrum[src] * self.response[dst];
-        }
-        // Enforce conjugate symmetry where it matters for real outputs is left
-        // to the demodulator; the complex output is always well-defined.
-        self.work[0].im = 0.0;
-        if n_out % 2 == 0 {
-            // Nyquist bin of the output; keep real to avoid a discontinuity.
-            let ny = n_out / 2;
-            self.work[ny].im = 0.0;
-        }
-        self.plan.inverse(&mut self.work);
-        let out = &self.work[n_out - self.block_len..];
-        // Apply the fine tuning NCO over the valid output samples.  `out` is
-        // borrowed immutably; the NCO increment is already in the struct.
-        out
+        let start = n_out - self.block_len;
+        let mut buf = std::mem::take(&mut self.process_buf);
+        buf.clear();
+        buf.extend_from_slice(&self.work[start..]);
+        self.mix_fine_tuning(&mut buf);
+        self.process_buf = buf;
+        &self.process_buf
     }
 
     /// Like [`process`] but writes into `output` and applies fine tuning.
     pub fn process_into(&mut self, frame: &InputFrame, output: &mut Vec<Complex32>) {
+        self.select_and_ifft(frame);
+        let n_out = self.out_points;
+        let start = n_out - self.block_len;
+        output.clear();
+        output.extend_from_slice(&self.work[start..]);
+        self.mix_fine_tuning(output);
+    }
+
+    fn select_and_ifft(&mut self, frame: &InputFrame) {
         let n_out = self.out_points;
         let start = self.shift as i64 - (n_out as i64) / 2;
         let half = n_out / 2;
@@ -253,22 +376,49 @@ impl FilterOutput {
             let dst = (i + half) % n_out;
             self.work[dst] = frame.spectrum[src] * self.response[dst];
         }
+        // Enforce a real DC and Nyquist bin; the complex output is always
+        // otherwise well-defined.
         self.work[0].im = 0.0;
-        self.plan.inverse(&mut self.work);
-        output.clear();
-        output.extend_from_slice(&self.work[n_out - self.block_len..]);
-        for s in output.iter_mut() {
-            *s *= self.nco.conj_next();
+        if n_out % 2 == 0 {
+            self.work[n_out / 2].im = 0.0;
         }
+        self.plan.inverse(&mut self.work);
+    }
+
+    /// Apply the fine-tuning NCO and per-block phase correction, matching
+    /// `mixdown(output, olen, fine_phase, increment)` in radio.c.
+    fn mix_fine_tuning(&mut self, output: &mut [Complex32]) {
+        let samptime = 1.0 / self.out_rate;
+        let increment = set_nco(-(self.fine_offset * samptime));
+        self.fine_phase = self.fine_phase.wrapping_add(self.phase_adjust);
+        let mut phase = self.fine_phase;
+        for s in output.iter_mut() {
+            *s *= nco(phase);
+            phase = phase.wrapping_add(increment);
+        }
+        self.fine_phase = phase;
     }
 
     /// Set the tuning offset in bins and the residual offset in Hz.
     pub fn set_tuning(&mut self, shift: i32, fine_offset_hz: f64) {
-        self.shift = shift;
-        if (fine_offset_hz - self.fine_offset).abs() > 1e-9 {
-            self.fine_offset = fine_offset_hz;
-            self.nco.set_freq_hz(fine_offset_hz, self.out_rate);
+        if shift != self.bin_shift {
+            // Equation (12) in Renfors/Yli-Kaakinen/Harris: correct the block
+            // phase when the bin shift is not an exact multiple of Overlap.
+            let overlap = self.overlap.max(2) as i32;
+            let r = shift.rem_euclid(overlap) as u128;
+            self.phase_adjust = ((r << 64) / overlap as u128) as u64;
+            let delta = self.bin_shift.wrapping_sub(shift);
+            let r = if self.bin_shift == i32::MIN {
+                0
+            } else {
+                delta.rem_euclid((2 * overlap) as i32) as u128
+            };
+            let adjustment = ((r << 64) / (2 * overlap) as u128) as u64;
+            self.fine_phase = self.fine_phase.wrapping_add(adjustment);
+            self.bin_shift = shift;
         }
+        self.shift = shift;
+        self.fine_offset = fine_offset_hz;
     }
 
     /// Compute the integer bin shift and residual for a target frequency.
@@ -375,6 +525,51 @@ mod tests {
             let _ = fi;
         }
         let rms = (rms / rms_n.max(1) as f32).sqrt();
+        assert!(rms > 0.5, "rms={rms}");
+    }
+
+    #[test]
+    fn input_geometry_matches_c() {
+        // L = 2.4 MHz * 20 ms = 48000, Overlap 5 => M = 12001, N = 60000.
+        let input = FilterInput::new(48_000, 2_400_000.0, 5);
+        assert_eq!(input.block_len, 48_000);
+        assert_eq!(input.impulse_len, 12_001);
+        assert_eq!(input.points, 60_000);
+        let spec = input.spec();
+        // Every rounded output rate is an exact integer number of bins,
+        // which is what makes the FFT-bank decimation work.
+        assert_eq!(spec.output_points(240), Some(300)); // 12 kHz
+        assert_eq!(spec.output_points(480), Some(600)); // 24 kHz
+        assert_eq!(spec.output_points(960), Some(1200)); // 48 kHz
+        assert_eq!(spec.output_points(5120), Some(6400)); // 256 kHz
+    }
+
+    #[test]
+    fn offset_tone_is_shifted_to_dc() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let mut input = FilterInput::new(l, fs, 5);
+        let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+        out.set_filter(-5000.0, 5000.0, 11.0);
+        let (shift, fine) = FilterOutput::compute_tuning(input.points, fs, 30_000.0).unwrap();
+        out.set_tuning(shift, fine);
+        let n = l * 20;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * 30_000.0 * i as f32 / fs as f32;
+                Complex32::new(a.cos(), a.sin())
+            })
+            .collect();
+        let frames = input.push(&samples);
+        let mut rms = 0.0f32;
+        let mut count = 0usize;
+        for f in frames.iter().skip(5) {
+            let mut o = Vec::new();
+            out.process_into(f, &mut o);
+            rms += o.iter().map(|z| z.norm_sqr()).sum::<f32>();
+            count += o.len();
+        }
+        let rms = (rms / count.max(1) as f32).sqrt();
         assert!(rms > 0.5, "rms={rms}");
     }
 

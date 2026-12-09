@@ -1,29 +1,35 @@
 //! The `radiod` daemon: front-end reader, multichannel downconversion,
 //! demodulation, RTP output, status beacons and command channel.
+//!
+//! The receive path is threaded like the C original: a front-end reader feeds
+//! a shared ring of completed forward-FFT frames, and every channel has its own
+//! demodulator thread (see [`crate::pipeline`]).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
-use num_complex::Complex32;
-use rayon::prelude::*;
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 
 use crate::channel::{dynamic_config, ChannelCommand, ChannelRuntime, CommandPacket};
 use crate::config::{parse_number, Dictionary};
-use crate::dsp::filter::{FilterInput, InputFrame};
+use crate::dsp::filter::{FilterInput, InputSpec};
 use crate::frontend::{create_source, FrontendConfig, Source};
 use crate::modes::{builtin_presets, load_presets, make_maddr, ChannelConfig, CHANNEL_KEYS};
 use crate::multicast::{parse_dest, UdpReceiver, UdpSender};
+use crate::pipeline::{
+    spawn_channel, spawn_fft_worker, spawn_raw_decoder, spawn_reader, tune_source, ChannelEvent,
+    ChannelRequest, SharedInput, SourceCommand,
+};
 use crate::rawdecoders::RawDecoders;
 use crate::status::{
     encode_channel_status, encode_frontend_status, ChannelStatus, DemodType, FrontendStatus,
 };
-use crate::util::{gps_time_ns, power2dB};
-use crate::{Error, Result, DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, PKTSIZE};
+use crate::util::power2dB;
+use crate::{Error, Result, DEFAULT_MCAST_PORT, PKTSIZE};
 
 /// Configuration for a radiod instance.
 #[derive(Debug, Clone)]
@@ -49,33 +55,53 @@ impl RadiodConfig {
     }
 }
 
-pub struct DynamicChannel {
-    pub runtime: ChannelRuntime,
-    pub update_counter: i32,
+/// Public description of one configured channel.
+#[derive(Debug, Clone)]
+pub struct ChannelInfo {
+    pub ssrc: u32,
+    pub name: String,
+    pub freq: f64,
+    pub demod: DemodType,
+}
+
+struct ChannelHandle {
+    ssrc: u32,
+    cfg: ChannelConfig,
+    /// The runtime is created in `Radiod::new` (so configuration errors are
+    /// reported early) and moved into its worker thread by `run()`.
+    runtime: Option<ChannelRuntime>,
+    status: Arc<Mutex<ChannelStatus>>,
+    cmd_tx: Option<Sender<ChannelRequest>>,
+    join: Option<JoinHandle<()>>,
 }
 
 /// A running radiod instance.
 pub struct Radiod {
     cfg: RadiodConfig,
     dict: Dictionary,
-    preset_table: Dictionary,
-    source: Box<dyn Source>,
-    input: FilterInput,
-    frontend: FrontendStatus,
+    preset_table: Arc<Dictionary>,
+    source: Option<Box<dyn Source>>,
+    input: Option<FilterInput>,
+    spec: InputSpec,
+    bus: Arc<SharedInput>,
+    frontend: Arc<Mutex<FrontendStatus>>,
     frontend_cfg: FrontendConfig,
-    channels: Vec<DynamicChannel>,
+    channels: Vec<ChannelHandle>,
     template: ChannelConfig,
     status_addr: SocketAddr,
     status_sender: Option<UdpSender>,
     cmd_rx: Option<Receiver<CommandPacket>>,
+    finish_rx: Receiver<ChannelEvent>,
+    finish_tx: Sender<ChannelEvent>,
     running: Arc<AtomicBool>,
+    started: bool,
     next_ssrc: u32,
-    block_index: u64,
-    last_status: Instant,
     last_frontend_status: Instant,
     raw_decoders: Option<RawDecoders>,
-    last_decoder_poll: Instant,
     iface: Option<String>,
+    fft_threads: usize,
+    source_rate: f64,
+    source_cmd_tx: Option<Sender<SourceCommand>>,
 }
 
 impl Radiod {
@@ -98,7 +124,7 @@ impl Radiod {
             .get("global", "mode-file")
             .or_else(|| dict.get("global", "presets"))
             .map(PathBuf::from);
-        let preset_table = load_presets(preset_path.as_deref());
+        let preset_table = Arc::new(load_presets(preset_path.as_deref()));
 
         let mut frontend_cfg = FrontendConfig::from_dictionary(&dict)?;
         if cfg.demo {
@@ -112,6 +138,7 @@ impl Radiod {
         l = ((l + 7) / 8) * 8;
         l = l.max(64);
         let input = FilterInput::new(l, source.sample_rate(), overlap);
+        let spec = input.spec();
 
         let mut frontend = FrontendStatus {
             description: frontend_cfg.description.clone(),
@@ -151,34 +178,63 @@ impl Radiod {
         template.apply_section(&dict, "global", blocktime);
         template.freq = frontend.frequency;
 
+        let fft_threads = dict
+            .get("global", "fft-threads")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .min(15);
+        let mut nd = dict
+            .get("global", "ring")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(2, 16);
+        if nd < fft_threads + 1 {
+            nd = fft_threads + 1;
+        }
+        let bus = SharedInput::new(nd, spec.points);
+        let (finish_tx, finish_rx) = unbounded();
+
         let mut radiod = Self {
             cfg,
             dict,
             preset_table,
-            source,
-            input,
-            frontend,
+            source: Some(source),
+            input: Some(input),
+            spec,
+            bus,
+            frontend: Arc::new(Mutex::new(frontend)),
             frontend_cfg,
             channels: Vec::new(),
             template,
             status_addr,
             status_sender,
             cmd_rx: None,
+            finish_rx,
+            finish_tx,
             running: Arc::new(AtomicBool::new(true)),
+            started: false,
             next_ssrc: 1,
-            block_index: 0,
-            last_status: Instant::now(),
             last_frontend_status: Instant::now(),
             raw_decoders: None,
-            last_decoder_poll: Instant::now(),
             iface: None,
+            fft_threads,
+            source_rate: 0.0,
+            source_cmd_tx: None,
         };
         radiod.iface = radiod.frontend_cfg.iface.clone();
+        radiod.source_rate = radiod.frontend.lock().unwrap().samprate;
         radiod.raw_decoders = RawDecoders::new(&radiod.dict, "radiod")?;
         radiod.load_static_channels()?;
         // Pre-warm FFT plans for the shared input and every channel output.
-        let mut sizes = vec![radiod.input.points];
-        sizes.extend(radiod.channels.iter().map(|c| c.runtime.filter.out_points));
+        let mut sizes = vec![radiod.spec.points];
+        for ch in &radiod.channels {
+            if let Some(rt) = &ch.runtime {
+                sizes.push(rt.filter.out_points);
+                if let Some(f) = &rt.filter2 {
+                    sizes.push(f.output.out_points);
+                }
+            }
+        }
         if let Some(path) = dict_path(&radiod.dict, "wisdom-file") {
             crate::dsp::fft::prewarm_from_file(&path);
         }
@@ -230,18 +286,19 @@ impl Radiod {
             let cfg = ChannelConfig::from_section(
                 &self.dict,
                 &section,
-                Some(&presets),
+                Some(presets.as_ref()),
                 self.cfg.blocktime,
                 &self.template,
             );
             if cfg.disable {
                 continue;
             }
+            let fe_freq = self.frontend.lock().unwrap().frequency;
             let freqs: Vec<f64> = sec
                 .get("freq")
                 .map(crate::config::parse_freq_list)
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| vec![cfg.freq.max(self.frontend.frequency)]);
+                .unwrap_or_else(|| vec![cfg.freq.max(fe_freq)]);
             for (i, freq) in freqs.into_iter().enumerate() {
                 let mut c = cfg.clone();
                 c.freq = freq;
@@ -271,7 +328,7 @@ impl Radiod {
         if count == 0 {
             let mut c = self.template.clone();
             c.name = "default".into();
-            c.freq = self.frontend.frequency;
+            c.freq = self.frontend.lock().unwrap().frequency;
             c.demod = DemodType::Linear;
             c.low = -5000.0;
             c.high = 5000.0;
@@ -293,7 +350,7 @@ impl Radiod {
         if h == 0 || h == u32::MAX {
             h = self.next_ssrc;
         }
-        while self.channels.iter().any(|c| c.runtime.ssrc == h) {
+        while self.channels.iter().any(|c| c.ssrc == h) {
             h = h.wrapping_add(1);
         }
         self.next_ssrc = h.wrapping_add(1);
@@ -301,17 +358,24 @@ impl Radiod {
     }
 
     fn add_channel(&mut self, cfg: ChannelConfig, ssrc: u32) -> Result<()> {
+        let fe = self.frontend.lock().unwrap().clone();
         let rt = ChannelRuntime::new(
             cfg,
             ssrc,
-            &self.input,
+            &self.spec,
             self.cfg.blocktime,
-            &self.frontend,
+            &fe,
             self.iface.as_deref(),
         )?;
-        self.channels.push(DynamicChannel {
-            runtime: rt,
-            update_counter: 0,
+        let status = Arc::new(Mutex::new(rt.status(&fe)));
+        let cfg = rt.cfg.clone();
+        self.channels.push(ChannelHandle {
+            ssrc,
+            cfg,
+            runtime: Some(rt),
+            status,
+            cmd_tx: None,
+            join: None,
         });
         Ok(())
     }
@@ -320,7 +384,7 @@ impl Radiod {
         // The command socket joins the status multicast group on the control
         // port.  Commands are simply datagrams sent there.
         let group = self.status_addr;
-        let mut recv = match UdpReceiver::join(group, self.iface.as_deref()) {
+        let recv = match UdpReceiver::join(group, self.iface.as_deref()) {
             Ok(r) => r,
             Err(_) => UdpReceiver::bind(
                 SocketAddr::new(
@@ -365,16 +429,26 @@ impl Radiod {
         Ok(())
     }
 
-    pub fn frontend_status(&self) -> &FrontendStatus {
-        &self.frontend
+    pub fn frontend_status(&self) -> FrontendStatus {
+        self.frontend.lock().unwrap().clone()
     }
 
-    pub fn channels(&self) -> &[DynamicChannel] {
-        &self.channels
+    /// Snapshot of the configured channels.
+    pub fn channels(&self) -> Vec<ChannelInfo> {
+        self.channels
+            .iter()
+            .map(|c| ChannelInfo {
+                ssrc: c.ssrc,
+                name: c.cfg.name.clone(),
+                freq: c.cfg.freq,
+                demod: c.cfg.demod,
+            })
+            .collect()
     }
 
     fn send_frontend_status(&self, dest: Option<SocketAddr>) {
-        let packet = encode_frontend_status(&self.frontend);
+        let frontend = self.frontend.lock().unwrap().clone();
+        let packet = encode_frontend_status(&frontend);
         if let Some(dst) = dest {
             if let Some(s) = &self.status_sender {
                 let _ = s.send_to(&packet, &dst);
@@ -384,25 +458,13 @@ impl Radiod {
         }
     }
 
-    fn send_channel_status(&self, ch: &ChannelRuntime, dest: Option<SocketAddr>) {
-        let status = ch.status(&self.frontend);
-        let packet = encode_channel_status(&self.frontend, &status);
-        if let Some(dst) = dest {
-            if let Some(s) = &self.status_sender {
-                let _ = s.send_to(&packet, &dst);
-            }
-            if let Some(s) = &ch.status_out {
-                let _ = s.send_to(&packet, &dst);
-            }
-        } else {
-            if let Some(s) = &ch.status_out {
-                let _ = s.send(&packet);
-            }
-            if let Some(s) = &self.status_sender {
-                let mut sa = self.status_addr;
-                sa.set_port(DEFAULT_STAT_PORT);
-                let _ = s.send_to(&packet, &sa);
-            }
+    fn send_channel_snapshot(&self, index: usize, dest: SocketAddr, tag: u64) {
+        let mut status = self.channels[index].status.lock().unwrap().clone();
+        status.tag = tag;
+        let frontend = self.frontend.lock().unwrap().clone();
+        let packet = encode_channel_status(&frontend, &status);
+        if let Some(s) = &self.status_sender {
+            let _ = s.send_to(&packet, &dest);
         }
     }
 
@@ -411,64 +473,42 @@ impl Radiod {
             match pkt.ssrc {
                 0 => self.send_frontend_status(Some(pkt.source)),
                 0xffff_ffff => {
-                    let mut packets = Vec::new();
-                    for ch in &mut self.channels {
-                        ch.runtime.tag = pkt.tag;
-                        packets.push(encode_channel_status(
-                            &self.frontend,
-                            &ch.runtime.status(&self.frontend),
-                        ));
-                    }
-                    if let Some(s) = &self.status_sender {
-                        for p in packets {
-                            let _ = s.send_to(&p, &pkt.source);
-                        }
+                    for i in 0..self.channels.len() {
+                        self.send_channel_snapshot(i, pkt.source, pkt.tag);
                     }
                     self.send_frontend_status(Some(pkt.source));
                 }
                 ssrc => {
-                    let packet = self
-                        .channels
-                        .iter_mut()
-                        .find(|c| c.runtime.ssrc == ssrc)
-                        .map(|ch| {
-                            ch.runtime.tag = pkt.tag;
-                            encode_channel_status(
-                                &self.frontend,
-                                &ch.runtime.status(&self.frontend),
-                            )
-                        });
-                    if let Some(p) = packet {
-                        if let Some(s) = &self.status_sender {
-                            let _ = s.send_to(&p, &pkt.source);
-                        }
+                    if let Some(i) = self.channels.iter().position(|c| c.ssrc == ssrc) {
+                        self.send_channel_snapshot(i, pkt.source, pkt.tag);
                     } else {
                         self.create_dynamic(pkt.ssrc, &pkt)?;
+                        if let Some(i) = self.channels.iter().position(|c| c.ssrc == ssrc) {
+                            self.send_channel_snapshot(i, pkt.source, pkt.tag);
+                        }
                     }
                 }
             }
             return Ok(());
         }
         let ssrc = pkt.ssrc;
-        let exists = self.channels.iter().any(|c| c.runtime.ssrc == ssrc);
-        if !exists && ssrc != 0 && ssrc != u32::MAX {
-            self.create_dynamic(ssrc, &pkt)?;
-        }
         if ssrc == 0 {
             for cmd in pkt.commands {
                 if let ChannelCommand::SetFirstLo(f) = cmd {
-                    let actual = self.source.tune(f)?;
-                    self.frontend.frequency = actual;
+                    let tx = self.reader_cmd_tx()?;
+                    let actual = tune_source(&tx, f)?;
+                    self.frontend.lock().unwrap().frequency = actual;
+                    let half = self.source_rate / 2.0;
                     for ch in &mut self.channels {
-                        ch.runtime.cfg.freq = ch
-                            .runtime
-                            .cfg
-                            .freq
-                            .max(actual - self.source.sample_rate() / 2.0);
+                        ch.cfg.freq = ch.cfg.freq.max(actual - half);
                     }
                 }
             }
             return Ok(());
+        }
+        let exists = self.channels.iter().any(|c| c.ssrc == ssrc);
+        if !exists && ssrc != u32::MAX {
+            self.create_dynamic(ssrc, &pkt)?;
         }
         // Retune the front end before touching channel state if any command
         // asks for a frequency outside the current passband.
@@ -476,70 +516,35 @@ impl Radiod {
             ChannelCommand::SetFrequency(f) => Some(*f),
             _ => None,
         }) {
-            let half = self.source.sample_rate() / 2.0;
-            if (f - self.frontend.frequency).abs() > half * 0.9 {
-                let actual = self.source.tune(f)?;
-                self.frontend.frequency = actual;
-            }
-        }
-        let mut restart = Vec::new();
-        let mut reply = None;
-        for (i, ch) in self.channels.iter_mut().enumerate() {
-            if ch.runtime.ssrc != ssrc {
-                continue;
-            }
-            ch.runtime.tag = pkt.tag;
-            ch.runtime.packets_in += 1;
-            ch.runtime.clocktime = gps_time_ns() as i64;
-            for cmd in pkt.commands.clone() {
-                if let ChannelCommand::SetPreset(name) = &cmd {
-                    let table = self.preset_table.clone();
-                    if table.section(name).is_some() {
-                        ch.runtime
-                            .cfg
-                            .apply_section(&table, name, self.cfg.blocktime);
-                        ch.runtime.cfg.apply_demod_defaults();
-                        restart.push(i);
-                        continue;
+            let half = self.source_rate / 2.0;
+            let current = self.frontend.lock().unwrap().frequency;
+            if (f - current).abs() > half * 0.9 {
+                if let Ok(tx) = self.reader_cmd_tx() {
+                    if let Ok(actual) = tune_source(&tx, f) {
+                        self.frontend.lock().unwrap().frequency = actual;
                     }
                 }
-                let should_restart = ch.runtime.apply(cmd, &self.input, self.cfg.blocktime);
-                if should_restart {
-                    restart.push(i);
-                }
-            }
-            reply = Some(encode_channel_status(
-                &self.frontend,
-                &ch.runtime.status(&self.frontend),
-            ));
-            break;
-        }
-        if let Some(p) = reply {
-            if let Some(s) = &self.status_sender {
-                let _ = s.send_to(&p, &pkt.source);
             }
         }
-        for i in restart {
-            let Some(ch) = self.channels.get(i) else {
-                continue;
-            };
-            let config = ch.runtime.cfg.clone();
-            let ssrc = ch.runtime.ssrc;
-            let tag = ch.runtime.tag;
-            let packets_in = ch.runtime.packets_in;
-            let mut fresh = ChannelRuntime::new(
-                config,
-                ssrc,
-                &self.input,
-                self.cfg.blocktime,
-                &self.frontend,
-                self.iface.as_deref(),
-            )?;
-            fresh.tag = tag;
-            fresh.packets_in = packets_in;
-            self.channels[i].runtime = fresh;
+        if let Some(ch) = self.channels.iter().find(|c| c.ssrc == ssrc) {
+            if let Some(tx) = &ch.cmd_tx {
+                let _ = tx.send(ChannelRequest {
+                    tag: pkt.tag,
+                    commands: pkt.commands,
+                    reply: Some(pkt.source),
+                });
+            }
         }
         Ok(())
+    }
+
+    fn reader_cmd_tx(&self) -> Result<Sender<SourceCommand>> {
+        // The sender is stored in a slot that exists only while `run()` is
+        // active; clone it out of the shared option.
+        self.source_cmd_tx
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::other("front-end reader is not running"))
     }
 
     fn create_dynamic(&mut self, ssrc: u32, pkt: &CommandPacket) -> Result<()> {
@@ -550,15 +555,14 @@ impl Radiod {
             }
         }
         let mut cfg = dynamic_config(&self.dict, ssrc, &template, self.cfg.blocktime);
-        cfg.freq = self.frontend.frequency;
+        cfg.freq = self.frontend.lock().unwrap().frequency;
         for cmd in &pkt.commands {
             if let ChannelCommand::SetFrequency(f) = cmd {
                 cfg.freq = *f;
             }
             if let ChannelCommand::SetPreset(p) = cmd {
                 if self.preset_table.section(p).is_some() {
-                    let cl = self.preset_table.clone();
-                    cfg.apply_section(&cl, p, self.cfg.blocktime);
+                    cfg.apply_section(&self.preset_table, p, self.cfg.blocktime);
                 }
             }
         }
@@ -566,144 +570,180 @@ impl Radiod {
             cfg.data = Some(format!("ssrc-{ssrc:08x}.local"));
             cfg.resolve_dest(crate::DEFAULT_RTP_PORT);
         }
+        let fe = self.frontend.lock().unwrap().clone();
         let runtime = ChannelRuntime::new(
             cfg,
             ssrc,
-            &self.input,
+            &self.spec,
             self.cfg.blocktime,
-            &self.frontend,
+            &fe,
             self.iface.as_deref(),
         )?;
-        self.channels.push(DynamicChannel {
-            runtime,
-            update_counter: 0,
+        let status = Arc::new(Mutex::new(runtime.status(&fe)));
+        let cfg = runtime.cfg.clone();
+        self.channels.push(ChannelHandle {
+            ssrc,
+            cfg,
+            runtime: Some(runtime),
+            status,
+            cmd_tx: None,
+            join: None,
         });
+        if self.started {
+            let i = self.channels.len() - 1;
+            self.start_channel(i);
+        }
         Ok(())
+    }
+
+    /// Move a prepared runtime into a worker thread.
+    fn start_channel(&mut self, index: usize) {
+        let Some(runtime) = self.channels[index].runtime.take() else {
+            return;
+        };
+        let (tx, rx) = unbounded();
+        self.channels[index].cmd_tx = Some(tx);
+        let handle = spawn_channel(
+            runtime,
+            self.bus.cursor(),
+            self.frontend.clone(),
+            self.spec,
+            self.cfg.blocktime,
+            self.preset_table.clone(),
+            rx,
+            self.finish_tx.clone(),
+            self.channels[index].status.clone(),
+            self.status_addr,
+            self.iface.clone(),
+            self.running.clone(),
+        );
+        self.channels[index].join = Some(handle);
+    }
+
+    fn reap_finished(&mut self) {
+        while let Ok(ChannelEvent::Finished { ssrc }) = self.finish_rx.try_recv() {
+            if let Some(i) = self.channels.iter().position(|c| c.ssrc == ssrc) {
+                let mut ch = self.channels.remove(i);
+                ch.cmd_tx = None;
+                if let Some(h) = ch.join.take() {
+                    let _ = h.join();
+                }
+            }
+        }
     }
 
     /// Run until an error or a shutdown request.
     pub fn run(&mut self) -> Result<()> {
         self.send_frontend_status(None);
-        let mut readbuf = vec![Complex32::new(0.0, 0.0); 16384];
-        let pace_start = Instant::now();
-        let mut paced_samples = 0u64;
-        let sample_rate = self.source.sample_rate().max(1.0);
+        let source = self
+            .source
+            .take()
+            .ok_or_else(|| Error::other("front end already started"))?;
+        let input = self
+            .input
+            .take()
+            .ok_or_else(|| Error::other("input filter already started"))?;
+        let (cmd_tx, cmd_rx) = unbounded();
+        self.source_cmd_tx = Some(cmd_tx.clone());
+        let (raw_tx, raw_rx) = if self.raw_decoders.is_some() {
+            let (t, r) = unbounded();
+            (Some(t), Some(r))
+        } else {
+            (None, None)
+        };
+        let (fft_tx, fft_rx) = if self.fft_threads > 0 {
+            let (t, r) = unbounded();
+            (Some(t), Some(r))
+        } else {
+            (None, None)
+        };
+        let pace = self.cfg.demo || self.frontend_cfg.hardware == "sig_gen";
+        let reader = spawn_reader(
+            source,
+            input,
+            self.bus.clone(),
+            self.frontend.clone(),
+            self.running.clone(),
+            cmd_rx,
+            raw_tx,
+            fft_tx,
+            pace,
+        );
+        let mut fft_workers = Vec::new();
+        if let Some(rx) = fft_rx {
+            for _ in 0..self.fft_threads {
+                fft_workers.push(spawn_fft_worker(
+                    rx.clone(),
+                    self.bus.clone(),
+                    self.running.clone(),
+                ));
+            }
+        }
+        let decoder_worker = if let (Some(rx), Some(decoders)) = (raw_rx, self.raw_decoders.take())
+        {
+            Some(spawn_raw_decoder(
+                decoders,
+                rx,
+                self.running.clone(),
+                self.cfg.verbose,
+            ))
+        } else {
+            None
+        };
+        for i in 0..self.channels.len() {
+            self.start_channel(i);
+        }
+        self.started = true;
+
         while self.running.load(Ordering::Relaxed) {
-            let n = match self.source.read(&mut readbuf) {
-                Ok(0) => {
-                    // End of file or transient timeout; avoid a hot spin.
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+            let packet = match self.cmd_rx.as_ref() {
+                Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(p) => Some(p),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        thread::sleep(Duration::from_millis(50));
+                        None
+                    }
+                },
+                None => {
+                    thread::sleep(Duration::from_millis(50));
+                    None
                 }
-                Ok(n) => n,
-                Err(e) => return Err(e),
             };
-            // Real front ends already deliver Q = 0 from the source wrapper.
-            self.frontend.samples += n as u64;
-            if let Some(raw) = &self.raw_decoders {
-                let mut raw_iq = Vec::with_capacity(n * 2);
-                for z in &readbuf[..n] {
-                    raw_iq.push(((z.re.clamp(-1.0, 1.0) * 127.5) + 127.5) as u8);
-                    raw_iq.push(((z.im.clamp(-1.0, 1.0) * 127.5) + 127.5) as u8);
-                }
-                raw.push(
-                    self.frontend.frequency,
-                    self.source.sample_rate() as u32,
-                    &raw_iq,
-                );
-            }
-            if n > 0 {
-                let p = readbuf[..n].iter().map(|z| z.norm_sqr()).sum::<f32>() / n as f32;
-                if self.frontend.if_power.is_finite() {
-                    self.frontend.if_power += 0.1 * (p - self.frontend.if_power);
-                } else {
-                    self.frontend.if_power = p;
+            if let Some(pkt) = packet {
+                if let Err(e) = self.handle_command(pkt) {
+                    if self.cfg.verbose > 0 {
+                        eprintln!("command error: {e}");
+                    }
                 }
             }
-            paced_samples += n as u64;
-            if self.cfg.demo || self.frontend_cfg.hardware == "sig_gen" {
-                let target = Duration::from_secs_f64(paced_samples as f64 / sample_rate);
-                let elapsed = pace_start.elapsed();
-                if target > elapsed {
-                    std::thread::sleep(target - elapsed);
-                }
-            }
-            let frames: Vec<InputFrame> = self.input.push(&readbuf[..n]);
-            for frame in &frames {
-                self.block_index += 1;
-                // Drain commands at block rate.
-                while let Some(pkt) = self.cmd_rx.as_ref().and_then(|r| r.try_recv().ok()) {
-                    if let Err(e) = self.handle_command(pkt) {
-                        if self.cfg.verbose > 0 {
-                            eprintln!("command error: {e}");
-                        }
-                    }
-                }
-                let mut removals = Vec::new();
-                let mut statuses = Vec::new();
-                for (i, dch) in self.channels.iter_mut().enumerate() {
-                    if let Ok(Some(samples)) =
-                        dch.runtime
-                            .process(frame, self.frontend.frequency, &self.input)
-                    {
-                        let silent = dch.runtime.silence;
-                        if let Err(e) = dch.runtime.send(&samples, silent) {
-                            if self.cfg.verbose > 0 {
-                                eprintln!("send error on {:08x}: {e}", dch.runtime.ssrc);
-                            }
-                        }
-                    }
-                    dch.update_counter += 1;
-                    if dch.update_counter >= dch.runtime.update.max(1) {
-                        dch.update_counter = 0;
-                        statuses.push(encode_channel_status(
-                            &self.frontend,
-                            &dch.runtime.status(&self.frontend),
-                        ));
-                    }
-                    if dch.runtime.deleted {
-                        removals.push(i);
-                    } else if dch.runtime.lifetime > 0 {
-                        dch.runtime.lifetime -= 1;
-                        if dch.runtime.lifetime == 0 {
-                            removals.push(i);
-                        }
-                    }
-                }
-                for packet in statuses {
-                    if let Some(s) = &self.status_sender {
-                        let mut sa = self.status_addr;
-                        sa.set_port(DEFAULT_STAT_PORT);
-                        let _ = s.send_to(&packet, &sa);
-                    }
-                }
-                for i in removals.into_iter().rev() {
-                    self.channels.remove(i);
-                }
-            }
+            self.reap_finished();
             if self.last_frontend_status.elapsed() >= Duration::from_secs(1) {
                 self.last_frontend_status = Instant::now();
                 self.send_frontend_status(None);
             }
-            if self.last_decoder_poll.elapsed() >= Duration::from_secs(1) {
-                self.last_decoder_poll = Instant::now();
-                if let Some(raw) = &mut self.raw_decoders {
-                    for value in raw.poll() {
-                        let mode = value.get("mode").and_then(|v| v.as_str()).unwrap_or("?");
-                        let text = value
-                            .get("text")
-                            .or_else(|| value.get("callsign"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if !text.is_empty() {
-                            eprintln!("decoder {mode}: {text}");
-                        } else if self.cfg.verbose > 0 {
-                            eprintln!("decoder {mode}: {value}");
-                        }
-                    }
-                }
+        }
+
+        // Shut down the reader first so no new frames are published, then let
+        // the channel workers drain the ring and exit.
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(tx) = &self.source_cmd_tx {
+            let _ = tx.send(SourceCommand::Shutdown);
+        }
+        let _ = reader.join();
+        for h in fft_workers {
+            let _ = h.join();
+        }
+        if let Some(h) = decoder_worker {
+            let _ = h.join();
+        }
+        for ch in &mut self.channels {
+            ch.cmd_tx = None;
+            if let Some(h) = ch.join.take() {
+                let _ = h.join();
             }
         }
+        self.source_cmd_tx = None;
         Ok(())
     }
 
@@ -719,14 +759,7 @@ impl Radiod {
     pub fn list_channels(&self) -> Vec<(u32, String, f64, DemodType)> {
         self.channels
             .iter()
-            .map(|c| {
-                (
-                    c.runtime.ssrc,
-                    c.runtime.cfg.name.clone(),
-                    c.runtime.cfg.freq,
-                    c.runtime.cfg.demod,
-                )
-            })
+            .map(|c| (c.ssrc, c.cfg.name.clone(), c.cfg.freq, c.cfg.demod))
             .collect()
     }
 }

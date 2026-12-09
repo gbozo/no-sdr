@@ -77,11 +77,13 @@ Everything on the wire is intentionally compatible:
 
 ## Known gaps / next steps
 
-1. **Threaded channels.**  Channels are processed in a Rayon work-stealing
-   pool per input frame (parallel over channels), which uses all cores and
-   keeps the shared forward FFT amortized.  A persistent per-channel worker
-   ring would save the small per-frame dispatch cost but is not required for
-   correctness.
+1. **Threaded channels.**  Implemented in `src/pipeline.rs`, mirroring
+   `demod_thread`/`run_fft`: a front-end reader thread, `fft-threads`
+   forward-FFT workers, a shared completed-input ring (`ring` slots, per-slot
+   job numbers, condvar wakeups and drop accounting), and one worker thread
+   per channel with its own command queue.  `radiod` itself only creates and
+   reaps channels and handles front-end commands.  CPU affinity/priority
+   (`sched.c` `affinity`/`prio`) is the remaining scheduling difference.
 2. **Wideband spectrum algorithm.**  Implemented: `SPECT_DEMOD`/
    `SPECT2_DEMOD` read the shared front-end FFT directly (`SpectrumDemod::
    process_input`) and report a full-span bin vector.
@@ -102,3 +104,10 @@ Everything on the wire is intentionally compatible:
    size at startup.
 6. **WAV sample-rate conversion.**  `pcmsend --rate` now resamples with the
    shared `LinearResampler`, and `opussend` already resamples to 48 kHz.
+7. **Decimation parity.**  `FilterInput` now uses the exact C geometry
+   `M = L / (overlap - 1) + 1`, `N = L + M - 1` (no "round up to a nice FFT
+   size"), so `N / L = overlap / (overlap - 1)` and each rounded output rate is
+   an exact number of output bins.  `filter2` is implemented as the same
+   secondary fast-convolution stage as `set_channel_filter()` in radio.c, and
+   the WFM composite filter bank (L+R, pilot, L-R, RDS → 48 kHz) replaces the
+   old boxcar decimator.
