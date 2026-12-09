@@ -240,6 +240,10 @@ impl WfmDemod {
                 let pn = p.norm().max(1e-9);
                 let pu = p / pn;
                 let subc = pu * pu;
+                // The RDS subcarrier is the third harmonic of the pilot
+                // (19 kHz * 3 = 57 kHz).  Cubing the recovered pilot gives a
+                // DC phasor that coherently demodulates the RDS filter output.
+                let rds_ref = subc * pu;
                 let lr = lr_buf.get(i).copied().unwrap_or_default();
                 // C: 2 * imag(conj(subc) * lminusr)
                 let lr_diff = 2.0 * (subc.conj() * lr).im;
@@ -257,29 +261,29 @@ impl WfmDemod {
                     left = self.deemph_l;
                     right = self.deemph_r;
                 }
-                let l = (left * self.output_gain).clamp(-1.0, 1.0);
-                let r = (right * self.output_gain).clamp(-1.0, 1.0);
-                out.push(l);
+                let lg = left * self.output_gain;
+                let rg = right * self.output_gain;
+                out.push(lg.clamp(-1.0, 1.0));
                 if stereo {
-                    out.push(r);
-                    energy += l * l + r * r;
+                    out.push(rg.clamp(-1.0, 1.0));
+                    energy += lg * lg + rg * rg;
                 } else {
-                    energy += l * l;
+                    energy += lg * lg;
                 }
                 out_frames += 1;
                 if let Some(rds) = &mut self.rds {
-                    // The RDS filter has already mixed 57 kHz to DC, so the
-                    // decoder's coherent reference is unity.
-                    rds.process(
-                        rds_buf.get(i).map(|z| z.re).unwrap_or(0.0),
-                        Complex32::new(1.0, 0.0),
-                    );
+                    // The RDS filter has already mixed 57 kHz to DC.  Feed
+                    // the full complex baseband and let the decoder mix it
+                    // coherently with the cubed pilot; taking only the real
+                    // part here throws away half the BPSK information and
+                    // fails when the residual carrier phase is in quadrature.
+                    rds.process_complex(rds_buf.get(i).copied().unwrap_or_default(), rds_ref);
                 }
             }
         }
 
         self.stats.output_power = if out_frames > 0 {
-            energy / out_frames as f32
+            energy / (out_frames as f32 * block_channels as f32)
         } else {
             0.0
         };
@@ -308,6 +312,58 @@ mod tests {
     use super::*;
     use crate::modes::ChannelConfig;
     use crate::status::DemodType;
+    use std::f32::consts::TAU;
+
+    fn rds_syndrome(mut block: u32) -> u16 {
+        for i in (10..26).rev() {
+            if block & (1 << i) != 0 {
+                block ^= 0x5B9 << (i - 10);
+            }
+        }
+        (block & 0x3ff) as u16
+    }
+
+    fn rds_block(info: u16, offset: u16) -> u32 {
+        let raw = (info as u32) << 10;
+        raw | (rds_syndrome(raw) ^ offset) as u32
+    }
+
+    /// A repeating 0A PS sequence, differentially and biphase encoded for the
+    /// 57 kHz subcarrier.
+    fn rds_symbols() -> Vec<f32> {
+        const OFFSET_A: u16 = 0x0FC;
+        const OFFSET_B: u16 = 0x198;
+        const OFFSET_C: u16 = 0x168;
+        const OFFSET_D: u16 = 0x1B4;
+        let mut bits = Vec::new();
+        for _ in 0..6 {
+            for (segment, ps) in [b"TE", b"ST", b"FM", b"  "].iter().enumerate() {
+                let b = (1u16 << 10) | (10u16 << 5) | segment as u16;
+                let d = ((ps[0] as u16) << 8) | ps[1] as u16;
+                for (info, offset) in [
+                    (0x1234u16, OFFSET_A),
+                    (b, OFFSET_B),
+                    (0u16, OFFSET_C),
+                    (d, OFFSET_D),
+                ] {
+                    let block = rds_block(info, offset);
+                    for bit in (0..26).rev() {
+                        bits.push(block >> bit & 1 != 0);
+                    }
+                }
+            }
+        }
+
+        let mut prev = false;
+        let mut symbols = Vec::with_capacity(bits.len() * 2);
+        for bit in bits {
+            let raw = bit ^ prev;
+            prev = bit;
+            symbols.push(if raw { 1.0 } else { -1.0 });
+            symbols.push(if raw { -1.0 } else { 1.0 });
+        }
+        symbols
+    }
 
     #[test]
     fn stereo_pilot_matrix() {
@@ -336,5 +392,50 @@ mod tests {
         // 5120 composite samples at 256 kHz = 20 ms; the filter bank must
         // decimate them to 960 stereo frames at 48 kHz.
         assert_eq!(out.samples.len(), 960 * 2);
+    }
+
+    #[test]
+    fn rds_feed_uses_complex_baseband_and_pilot_cube() {
+        let cfg = ChannelConfig {
+            demod: DemodType::Wfm,
+            samprate: 256_000,
+            channels: 2,
+            ..Default::default()
+        };
+        let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
+        let fs = 256_000.0f32;
+        let symbols = rds_symbols();
+        let pilot_phase = std::f32::consts::FRAC_PI_6;
+        // Deliberately put the RDS carrier in quadrature to the pilot cube.
+        // A real-only feed (or a unity carrier) cannot recover this.
+        let rds_phase = 3.0 * pilot_phase + std::f32::consts::FRAC_PI_2;
+        let total = (symbols.len() as f32 / 2375.0 * fs) as usize;
+        let mut phase = 0.0f32;
+        let mut sym_pos = 0.0f32;
+        let mut block = Vec::with_capacity(5120);
+        let mut consumed = 0usize;
+        for n in 0..total {
+            let t = n as f32 / fs;
+            let symbol = symbols[(sym_pos as usize).min(symbols.len() - 1)];
+            let pilot = 0.09 * (TAU * 19_000.0 * t + pilot_phase).cos();
+            let rds = 0.03 * symbol * (TAU * 57_000.0 * t + rds_phase).cos();
+            let dev = (pilot + rds) * 75_000.0;
+            phase = (phase + dev / fs).rem_euclid(1.0);
+            let a = phase * TAU;
+            block.push(Complex32::new(a.cos(), a.sin()));
+            sym_pos += 2375.0 / fs;
+            if block.len() == 5120 {
+                d.process(&block, 0.0);
+                block.clear();
+                consumed += 5120;
+            }
+        }
+        assert!(consumed > 0);
+        let rds = d.rds().expect("RDS decoder");
+        let data = rds.data();
+        assert!(data.synced, "RDS did not sync");
+        assert_eq!(data.pi, 0x1234);
+        assert_eq!(data.ps, "TESTFM");
+        assert_eq!(data.pty, 10);
     }
 }

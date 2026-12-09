@@ -1,18 +1,37 @@
 //! RDS (Radio Data System) decoder.
 //!
-//! The decoder recovers the 57 kHz BPSK subcarrier using the cubed 19 kHz
-//! pilot as a coherent reference, slices the 2375 baud biphase symbols with
-//! several timing phases, and searches for the four-block group sync words
-//! using the RDS (26,16) BCH syndrome.  Once synced it extracts PI, PTY, PS,
-//! RadioText, alternative frequencies and the 4A clock group.
+//! The decoder recovers the 57 kHz BPSK subcarrier using the coherent
+//! reference supplied by the WFM demodulator (the cubed 19 kHz pilot),
+//! slices the 2375 baud biphase symbols with several timing phases, and
+//! searches for the four-block group sync words using the RDS (26,16) BCH
+//! syndrome.  Once synced it extracts PI, PTY, TP, PS, RadioText,
+//! alternative frequencies, decoder identification bits and the 4A clock
+//! group.
+//!
+//! Group sync follows the block offset words rather than assuming a group
+//! always starts at block A.  Every block is checked individually, short
+//! error bursts are corrected, and bad blocks are carried as missing so a
+//! single corrupt block does not throw away the surrounding group.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use num_complex::Complex32;
 
 const RDS_BITRATE: f64 = 1187.5;
 const RDS_SYMBOL_RATE: f64 = RDS_BITRATE * 2.0;
-const SYNC_BITS: usize = 104;
+const BLOCK_BITS: usize = 26;
+const BLOCK_MASK: u32 = (1 << BLOCK_BITS) - 1;
+/// Consecutive good blocks needed before data from a new sync is trusted.
+const SYNC_CONFIRM_BLOCKS: u32 = 2;
+/// Consecutive uncorrectable blocks tolerated before dropping sync.
+const MAX_BLOCK_ERRORS: u32 = 3;
+/// Longest error burst corrected in tracking.  Two bits covers the
+/// single-bit and adjacent-pair errors a marginal signal produces while
+/// keeping the false-correction rate low (the same trade-off the reference
+/// decoder documents).
+const MAX_BURST: usize = 2;
+
 /// Generator polynomial x^10 + x^8 + x^7 + x^5 + x^4 + x^3 + 1.
 const POLY: u32 = 0x5B9;
 const OFFSET_A: u16 = 0x0FC;
@@ -63,14 +82,36 @@ pub struct RdsData {
     pub tp: bool,
     pub ps: String,
     pub rt: String,
+    /// Alternative-frequency channel codes (1..=204).  Use
+    /// [`RdsData::af_frequencies_mhz`] for the corresponding frequencies.
     pub af: Vec<u8>,
+    /// Decoder identification bits, d3..d0 mapped to bits 3..0.
+    pub di: u8,
+    /// Extended country code from group 1A.
+    pub ecc: Option<u8>,
+    /// Programme type name from group 10A.
+    pub ptyn: String,
     pub synced: bool,
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
     pub groups: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+impl RdsData {
+    pub fn pty_name(&self) -> &'static str {
+        PTY_NAMES.get(self.pty as usize).copied().unwrap_or("None")
+    }
+
+    /// Decode the stored AF channel codes to MHz.
+    pub fn af_frequencies_mhz(&self) -> Vec<f32> {
+        self.af
+            .iter()
+            .map(|&code| 87.6 + code as f32 * 0.1)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RdsClock {
     pub year: i32,
     pub month: u8,
@@ -80,38 +121,267 @@ pub struct RdsClock {
     pub offset_half_hours: i8,
 }
 
+/// One of the four block offset words (plus C' for version-B groups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Offset {
+    A,
+    B,
+    C,
+    CPrime,
+    D,
+}
+
+impl Offset {
+    fn index(self) -> usize {
+        match self {
+            Offset::A => 0,
+            Offset::B => 1,
+            Offset::C | Offset::CPrime => 2,
+            Offset::D => 3,
+        }
+    }
+
+    fn next(self) -> Offset {
+        match self {
+            Offset::A => Offset::B,
+            Offset::B => Offset::C,
+            Offset::C | Offset::CPrime => Offset::D,
+            Offset::D => Offset::A,
+        }
+    }
+
+    fn syndrome(self) -> u16 {
+        match self {
+            Offset::A => OFFSET_A,
+            Offset::B => OFFSET_B,
+            Offset::C => OFFSET_C,
+            Offset::CPrime => OFFSET_CP,
+            Offset::D => OFFSET_D,
+        }
+    }
+
+    fn from_syndrome(s: u16) -> Option<Offset> {
+        match s {
+            OFFSET_A => Some(Offset::A),
+            OFFSET_B => Some(Offset::B),
+            OFFSET_C => Some(Offset::C),
+            OFFSET_CP => Some(Offset::CPrime),
+            OFFSET_D => Some(Offset::D),
+            _ => None,
+        }
+    }
+
+    /// A version-A C block and a version-B C' block both occupy the third
+    /// position; either is acceptable when C is expected.
+    fn matches(self, expected: Offset) -> bool {
+        self == expected
+            || matches!(
+                (self, expected),
+                (Offset::C, Offset::CPrime) | (Offset::CPrime, Offset::C)
+            )
+    }
+}
+
+/// Syndrome -> error pattern for every burst of up to [`MAX_BURST`] bits.
+fn burst_table() -> &'static HashMap<u16, u32> {
+    static TABLE: OnceLock<HashMap<u16, u32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut map = HashMap::new();
+        for len in 1..=MAX_BURST {
+            let interior = if len <= 2 { 1u32 } else { 1 << (len - 2) };
+            for fill in 0..interior {
+                let pattern = if len == 1 {
+                    1u32
+                } else {
+                    1 | (fill << 1) | (1 << (len - 1))
+                };
+                for pos in 0..=(BLOCK_BITS - len) {
+                    let err = pattern << pos;
+                    map.entry(syndrome(err)).or_insert(err);
+                }
+            }
+        }
+        map
+    })
+}
+
+/// Try to repair a short burst so the block matches `expected`.
+fn correct_block(register: u32, expected: Offset) -> Option<u32> {
+    let actual = syndrome(register);
+    let mut wants = [expected.syndrome(), 0];
+    if expected == Offset::C {
+        wants[1] = OFFSET_CP;
+    } else if expected == Offset::CPrime {
+        wants[1] = OFFSET_C;
+    }
+    for want in wants {
+        if want == 0 {
+            continue;
+        }
+        let error_syndrome = actual ^ want;
+        if let Some(&err) = burst_table().get(&error_syndrome) {
+            return Some(register ^ err);
+        }
+    }
+    None
+}
+
+fn info_bits(block: u32) -> u16 {
+    ((block >> 10) & 0xffff) as u16
+}
+
+/// Block-level sync state.  Starts on any valid offset word so groups can be
+/// acquired at B, C or D as well as at A.
+struct BlockSync {
+    register: u32,
+    bit_count: usize,
+    synced: bool,
+    confirmed: bool,
+    expected: Offset,
+    block_index: usize,
+    group: [Option<u16>; 4],
+    error_count: u32,
+    good_blocks: u32,
+}
+
+impl BlockSync {
+    fn new() -> Self {
+        Self {
+            register: 0,
+            bit_count: 0,
+            synced: false,
+            confirmed: false,
+            expected: Offset::A,
+            block_index: 0,
+            group: [None; 4],
+            error_count: 0,
+            good_blocks: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Push one data bit.  Returns a complete group when the fourth block of
+    /// a group has been received.
+    fn push_bit(&mut self, bit: bool) -> Option<[Option<u16>; 4]> {
+        self.register = ((self.register << 1) | bit as u32) & BLOCK_MASK;
+
+        if !self.synced {
+            let offset = Offset::from_syndrome(syndrome(self.register))?;
+            self.synced = true;
+            self.confirmed = false;
+            self.block_index = offset.index();
+            self.expected = offset.next();
+            self.bit_count = 0;
+            self.error_count = 0;
+            self.good_blocks = 1;
+            self.group = [None; 4];
+            self.group[self.block_index] = Some(info_bits(self.register));
+            self.block_index = (self.block_index + 1) & 3;
+            return None;
+        }
+
+        self.bit_count += 1;
+        if self.bit_count < BLOCK_BITS {
+            return None;
+        }
+        self.bit_count = 0;
+
+        let actual = Offset::from_syndrome(syndrome(self.register));
+        let matched = actual.is_some_and(|a| a.matches(self.expected));
+
+        if matched {
+            self.group[self.block_index] = Some(info_bits(self.register));
+            self.error_count = 0;
+            self.good_blocks += 1;
+        } else if let Some(fixed) = correct_block(self.register, self.expected) {
+            self.group[self.block_index] = Some(info_bits(fixed));
+            self.error_count = 0;
+            self.good_blocks += 1;
+        } else {
+            self.group[self.block_index] = None;
+            self.error_count += 1;
+            if !self.confirmed || self.error_count > MAX_BLOCK_ERRORS {
+                self.reset();
+                return None;
+            }
+        }
+
+        if !self.confirmed && self.good_blocks >= SYNC_CONFIRM_BLOCKS {
+            self.confirmed = true;
+        }
+
+        self.expected = self.expected.next();
+        self.block_index = (self.block_index + 1) & 3;
+
+        if self.block_index == 0 {
+            let group = self.group;
+            self.group = [None; 4];
+            // A group that starts at C or D has no useful block B; drop it
+            // rather than feeding a partial group to the parser.
+            if self.confirmed && (group[0].is_some() || group[1].is_some()) {
+                return Some(group);
+            }
+        }
+        None
+    }
+}
+
 struct Pipeline {
     acc: f64,
     phase: f64,
+    /// Discard the first biphase symbol to try the opposite pair parity.
+    skip_first: bool,
     prev_symbol: Option<bool>,
     last_bit: bool,
-    bits: VecDeque<bool>,
+    sync: BlockSync,
     data: RdsData,
     group_count: u64,
     ps_buf: [u8; 8],
     ps_mask: u8,
     rt_buf: [u8; 64],
-    rt_mask: u64,
+    rt_len: usize,
+    rt_version: Option<u8>,
+    rt_ab: Option<bool>,
+    ptyn_buf: [u8; 8],
+    ptyn_ab: Option<bool>,
+    missing_pi: u8,
 }
 
 impl Pipeline {
     fn new(phase: f64) -> Self {
+        Self::with_parity(phase, false)
+    }
+
+    fn with_parity(phase: f64, skip_first: bool) -> Self {
         Self {
             acc: phase,
             phase,
+            skip_first,
             prev_symbol: None,
             last_bit: false,
-            bits: VecDeque::with_capacity(SYNC_BITS * 2),
+            sync: BlockSync::new(),
             data: RdsData::default(),
             group_count: 0,
             ps_buf: [b' '; 8],
             ps_mask: 0,
             rt_buf: [b' '; 64],
-            rt_mask: 0,
+            rt_len: 64,
+            rt_version: None,
+            rt_ab: None,
+            ptyn_buf: [b' '; 8],
+            ptyn_ab: None,
+            missing_pi: 0,
         }
     }
 
     fn push_symbol(&mut self, sign: bool) {
+        if self.skip_first {
+            self.skip_first = false;
+            return;
+        }
         // Biphase pairs: (+,-) or (-,+).  The first symbol is the raw bit,
         // then differential decoding against the previous data bit.
         if let Some(first) = self.prev_symbol.take() {
@@ -125,171 +395,242 @@ impl Pipeline {
     }
 
     fn push_bit(&mut self, bit: bool) {
-        self.bits.push_back(bit);
-        if self.data.synced {
-            if self.bits.len() >= SYNC_BITS {
-                self.consume_group();
-            }
-        } else {
-            if self.bits.len() > SYNC_BITS {
-                self.bits.pop_front();
-            }
-            if self.bits.len() >= SYNC_BITS {
-                self.search_sync();
-            }
-        }
-        if self.bits.len() > SYNC_BITS * 2 {
-            let excess = self.bits.len() - SYNC_BITS;
-            self.bits.drain(..excess);
-        }
-    }
-
-    fn read_group(&self, start: usize) -> [u32; 4] {
-        let mut blocks = [0u32; 4];
-        for (bi, block) in blocks.iter_mut().enumerate() {
-            let mut v = 0u32;
-            for k in 0..26 {
-                v = (v << 1) | self.bits[start + bi * 26 + k] as u32;
-            }
-            *block = v;
-        }
-        blocks
-    }
-
-    fn is_sync(blocks: &[u32; 4]) -> bool {
-        let s = [
-            syndrome(blocks[0]),
-            syndrome(blocks[1]),
-            syndrome(blocks[2]),
-            syndrome(blocks[3]),
-        ];
-        s[0] == OFFSET_A
-            && s[1] == OFFSET_B
-            && (s[2] == OFFSET_C || s[2] == OFFSET_CP)
-            && s[3] == OFFSET_D
-    }
-
-    fn search_sync(&mut self) {
-        let n = self.bits.len();
-        let mut found = None;
-        for start in 0..=n.saturating_sub(SYNC_BITS) {
-            let blocks = self.read_group(start);
-            if Self::is_sync(&blocks) {
-                found = Some((start, blocks));
-                break;
-            }
-        }
-        if let Some((start, blocks)) = found {
-            if start > 0 {
-                self.bits.drain(..start);
-            }
-            self.bits.drain(..SYNC_BITS);
+        if let Some(group) = self.sync.push_bit(bit) {
             self.data.synced = true;
-            self.data.pi = (blocks[0] >> 10) as u16;
             self.group_count += 1;
             self.data.groups += 1;
-            self.parse_group(blocks);
+            self.parse_group(group);
+        } else {
+            self.data.synced = self.sync.synced && self.sync.confirmed;
         }
     }
 
-    fn consume_group(&mut self) {
-        if self.bits.len() < SYNC_BITS {
-            return;
-        }
-        let blocks = self.read_group(0);
-        if !Self::is_sync(&blocks) {
-            self.data.synced = false;
-            // Drop one bit and re-acquire.
-            self.bits.pop_front();
-            return;
-        }
-        self.bits.drain(..SYNC_BITS);
-        self.data.pi = (blocks[0] >> 10) as u16;
-        self.group_count += 1;
-        self.data.groups += 1;
-        self.parse_group(blocks);
+    fn reset_station(&mut self) {
+        self.ps_buf = [b' '; 8];
+        self.ps_mask = 0;
+        self.rt_buf = [b' '; 64];
+        self.rt_len = 64;
+        self.rt_version = None;
+        self.rt_ab = None;
+        self.ptyn_buf = [b' '; 8];
+        self.ptyn_ab = None;
+        self.data.ps.clear();
+        self.data.rt.clear();
+        self.data.af.clear();
+        self.data.di = 0;
+        self.data.ecc = None;
+        self.data.ptyn.clear();
+        self.data.clock = None;
+        self.missing_pi = 0;
     }
 
-    fn parse_group(&mut self, blocks: [u32; 4]) {
-        let b = (blocks[1] >> 10) as u16;
+    fn parse_group(&mut self, blocks: [Option<u16>; 4]) {
+        let [a, b, c, d] = blocks;
+
+        let b = match b {
+            Some(b) => b,
+            None => {
+                // Block B is needed to interpret the group.  Still keep the
+                // PI current when block A was received.
+                if let Some(pi) = a {
+                    self.update_pi(pi);
+                }
+                return;
+            }
+        };
+
         let group_type = (b >> 12) as u8;
         let version = ((b >> 11) & 1) as u8;
         let tp = ((b >> 10) & 1) != 0;
         let pty = ((b >> 5) & 0x1f) as u8;
+
+        // In a version-B group block C carries the PI and can stand in for a
+        // missed block A.  Allow one group without a PI before giving up.
+        let pi = a.or_else(|| if version == 1 { c } else { None });
+        if let Some(pi) = pi {
+            self.update_pi(pi);
+        } else {
+            self.missing_pi = self.missing_pi.saturating_add(1);
+            if self.missing_pi > 1 {
+                return;
+            }
+        }
+
         self.data.tp = tp;
         self.data.pty = pty;
-        self.data.last_group = Some(group_type << 1 | version as u8);
-        let c = (blocks[2] >> 10) as u16;
-        let d = (blocks[3] >> 10) as u16;
+        self.data.last_group = Some((group_type << 1) | version);
+
         match (group_type, version) {
-            (0, _) => {
-                let chars = [d as u8, (d >> 8) as u8];
-                let seg = (b & 0x3) as usize;
-                let pos = seg * 2;
-                if pos + 1 < self.ps_buf.len() {
-                    self.ps_buf[pos] = rds_char(chars[0]);
-                    self.ps_buf[pos + 1] = rds_char(chars[1]);
-                    self.ps_mask |= (1 << pos) | (1 << (pos + 1));
-                    if self.ps_mask == 0xff {
-                        self.data.ps = String::from_utf8_lossy(&self.ps_buf).trim().to_string();
-                    }
-                }
-                if version == 0 {
-                    let af1 = (c >> 8) as u8;
-                    let af2 = c as u8;
-                    for af in [af1, af2] {
-                        if af != 0 && af != 0xe0 && !self.data.af.contains(&af) {
-                            self.data.af.push(af);
-                        }
-                    }
+            (0, _) => self.parse_group0(b, c, d),
+            (1, 0) => {
+                if let Some(c) = c {
+                    self.data.ecc = Some((c & 0xff) as u8);
                 }
             }
-            (2, _) => {
-                let seg = (b & 0xf) as usize;
-                let bytes = [c as u8, (c >> 8) as u8, d as u8, (d >> 8) as u8];
-                let pos = seg * 4;
-                if pos + 3 < self.rt_buf.len() {
-                    for (k, &ch) in bytes.iter().enumerate() {
-                        self.rt_buf[pos + k] = rds_char(ch);
-                        self.rt_mask |= 1u64 << (pos + k);
-                    }
-                    let end = 64.min(seg * 4 + 4);
-                    let mut text = String::with_capacity(end);
-                    for &ch in &self.rt_buf[..end] {
-                        text.push(ch as char);
-                    }
-                    self.data.rt = text.trim_end().to_string();
-                }
-            }
-            (4, 0) => {
-                let mjd = ((b as u32 & 0x3) << 15) | ((c as u32) >> 1);
-                let hour = (((c & 1) << 4) | ((d >> 12) & 0xf)) as u8;
-                let minute = ((d >> 6) & 0x3f) as u8;
-                let offset = (d & 0x1f) as i8;
-                let offset = if offset >= 16 { offset - 32 } else { offset };
-                let (year, month, day) = mjd_to_date(mjd);
-                self.data.clock = Some(RdsClock {
-                    year,
-                    month,
-                    day,
-                    hour,
-                    minute,
-                    offset_half_hours: offset,
-                });
-            }
+            (2, _) => self.parse_group2(b, version, c, d),
+            (4, 0) => self.parse_group4a(b, c, d),
+            (10, 0) => self.parse_group10a(b, c, d),
             _ => {}
         }
     }
+
+    fn update_pi(&mut self, pi: u16) {
+        if self.data.pi != pi {
+            // New station (or a retune): station-dependent text and lists no
+            // longer belong to this PI.
+            self.reset_station();
+            self.data.pi = pi;
+        }
+    }
+
+    fn parse_group0(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
+        let segment = (b & 0x3) as usize;
+        let version = ((b >> 11) & 1) as u8;
+        let di = ((b >> 2) & 1) as u8;
+
+        // Group 0 block B: TA (bit 4), M/S (bit 3), DI bit (bit 2) and the
+        // two-bit segment address (bits 1..0).  Segment 0 carries d3.
+        let di_mask = 1u8 << (3 - segment);
+        self.data.di = (self.data.di & !di_mask) | (di << (3 - segment));
+
+        if version == 0 {
+            if let Some(c) = c {
+                for code in [(c >> 8) as u8, c as u8] {
+                    if (1..=204).contains(&code) && !self.data.af.contains(&code) {
+                        self.data.af.push(code);
+                    }
+                }
+            }
+        }
+
+        if let Some(d) = d {
+            let pos = segment * 2;
+            self.ps_buf[pos] = text_char((d >> 8) as u8);
+            self.ps_buf[pos + 1] = text_char(d as u8);
+            self.ps_mask |= (1 << pos) | (1 << (pos + 1));
+            if self.ps_mask == 0xff {
+                self.data.ps = decode_text(&self.ps_buf, false);
+            }
+        }
+    }
+
+    fn parse_group2(&mut self, b: u16, version: u8, c: Option<u16>, d: Option<u16>) {
+        let ab = ((b >> 4) & 1) != 0;
+        if self.rt_ab != Some(ab) {
+            if self.rt_ab.is_some() {
+                self.rt_buf = [b' '; 64];
+            }
+            self.rt_ab = Some(ab);
+        }
+        if self.rt_version != Some(version) {
+            if self.rt_version.is_some() {
+                self.rt_buf = [b' '; 64];
+            }
+            self.rt_version = Some(version);
+            self.rt_len = if version == 0 { 64 } else { 32 };
+        }
+
+        let segment = (b & 0xf) as usize;
+        if version == 0 {
+            // 2A: four characters per group from blocks C and D.
+            let pos = segment * 4;
+            if let Some(c) = c {
+                self.rt_buf[pos] = text_char((c >> 8) as u8);
+                self.rt_buf[pos + 1] = text_char(c as u8);
+            }
+            if let Some(d) = d {
+                self.rt_buf[pos + 2] = text_char((d >> 8) as u8);
+                self.rt_buf[pos + 3] = text_char(d as u8);
+            }
+        } else if let Some(d) = d {
+            // 2B: two characters per group from block D; block C is the PI.
+            let pos = segment * 2;
+            self.rt_buf[pos] = text_char((d >> 8) as u8);
+            self.rt_buf[pos + 1] = text_char(d as u8);
+        }
+
+        self.data.rt = decode_text(&self.rt_buf[..self.rt_len], true);
+    }
+
+    fn parse_group4a(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
+        let (c, d) = match (c, d) {
+            (Some(c), Some(d)) => (c, d),
+            _ => return,
+        };
+        let mjd = ((b as u32 & 0x3) << 15) | (c as u32 >> 1);
+        let hour = (((c & 1) << 4) | (d >> 12)) as u8;
+        let minute = ((d >> 6) & 0x3f) as u8;
+        let offset_magnitude = (d & 0x1f) as i8;
+        // Bit 5 is the sign; bits 4..0 are the magnitude in half-hours.
+        let offset_half_hours = if d & 0x20 != 0 {
+            -offset_magnitude
+        } else {
+            offset_magnitude
+        };
+
+        if hour > 23 || minute > 59 || mjd < 15_079 {
+            return;
+        }
+        let (year, month, day) = mjd_to_date(mjd);
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1900 {
+            return;
+        }
+
+        self.data.clock = Some(RdsClock {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            offset_half_hours,
+        });
+    }
+
+    fn parse_group10a(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
+        let ab = ((b >> 4) & 1) != 0;
+        if self.ptyn_ab != Some(ab) {
+            if self.ptyn_ab.is_some() {
+                self.ptyn_buf = [b' '; 8];
+            }
+            self.ptyn_ab = Some(ab);
+        }
+        let segment = (b & 0x1) as usize;
+        let pos = segment * 4;
+        if let Some(c) = c {
+            self.ptyn_buf[pos] = text_char((c >> 8) as u8);
+            self.ptyn_buf[pos + 1] = text_char(c as u8);
+        }
+        if let Some(d) = d {
+            self.ptyn_buf[pos + 2] = text_char((d >> 8) as u8);
+            self.ptyn_buf[pos + 3] = text_char(d as u8);
+        }
+        self.data.ptyn = decode_text(&self.ptyn_buf, false);
+    }
 }
 
-/// Map RDS's 8-bit character set to something printable.  The common
-/// subset is ISO-646 with a few accents; non-printable bytes become spaces.
-fn rds_char(b: u8) -> u8 {
-    if (0x20..0x7f).contains(&b) {
-        b
-    } else {
-        b' '
+/// Map the printable 8-bit RDS character subset.  CR is preserved so the
+/// RadioText builder can use it as a terminator; other control bytes become
+/// spaces.
+fn text_char(b: u8) -> u8 {
+    match b {
+        0x20..=0x7e => b,
+        0x0d => b'\r',
+        _ => b' ',
     }
+}
+
+/// Build a display string, optionally stopping at the RadioText CR
+/// terminator, and trimming trailing padding.
+fn decode_text(bytes: &[u8], stop_at_cr: bool) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if stop_at_cr && (b == b'\r' || b == 0) {
+            break;
+        }
+        out.push(if b == 0 || b == b'\r' { ' ' } else { b as char });
+    }
+    out.trim_end_matches(|c: char| c == ' ' || c == '\u{0}' || c == '\r')
+        .to_string()
 }
 
 fn syndrome(mut block: u32) -> u16 {
@@ -321,6 +662,10 @@ pub struct RdsDecoder {
     fs: f64,
     lp: Complex32,
     lp_alpha: f32,
+    /// Smoothed squared baseband; its argument is twice the residual carrier
+    /// phase, independent of the BPSK data sign.
+    phase_avg: Complex32,
+    phase_alpha: f32,
     pipelines: Vec<Pipeline>,
     best: usize,
 }
@@ -328,11 +673,24 @@ pub struct RdsDecoder {
 impl RdsDecoder {
     pub fn new(fs: f32) -> Self {
         let lp_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 2400.0 / fs).exp();
-        let pipelines = (0..8).map(|i| Pipeline::new(i as f64 / 8.0)).collect();
+        let phase_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 100.0 / fs).exp();
+        // Eight sample-clock phases spread over one RDS symbol (not one
+        // sample), times both biphase pair parities.  Without the symbol-wide
+        // spread the bank can start too close to a bit transition, and
+        // without the parity hypothesis it can lock onto the wrong half of
+        // every biphase pair.
+        let mut pipelines = Vec::with_capacity(16);
+        for i in 0..8 {
+            let phase = 1.0 - i as f64 / 8.0;
+            pipelines.push(Pipeline::new(phase));
+            pipelines.push(Pipeline::with_parity(phase, true));
+        }
         Self {
             fs: fs as f64,
             lp: Complex32::new(0.0, 0.0),
             lp_alpha,
+            phase_avg: Complex32::new(0.0, 0.0),
+            phase_alpha,
             pipelines,
             best: 0,
         }
@@ -340,17 +698,39 @@ impl RdsDecoder {
 
     pub fn reset(&mut self) {
         self.lp = Complex32::new(0.0, 0.0);
+        self.phase_avg = Complex32::new(0.0, 0.0);
         for p in &mut self.pipelines {
             let phase = p.phase;
-            *p = Pipeline::new(phase);
+            let skip_first = p.skip_first;
+            *p = Pipeline::with_parity(phase, skip_first);
         }
     }
 
-    /// Feed one MPX sample and the coherent 57 kHz carrier (the pilot cubed).
+    /// Feed one real MPX sample and the coherent 57 kHz carrier (the pilot
+    /// cubed).  Kept for callers that have already taken the real part.
     pub fn process(&mut self, mpx: f32, carrier_57k: Complex32) {
-        let mixed = Complex32::new(mpx, 0.0) * carrier_57k.conj();
+        self.process_complex(Complex32::new(mpx, 0.0), carrier_57k);
+    }
+
+    /// Feed one complex RDS baseband sample and the coherent 57 kHz carrier
+    /// (the pilot cubed).
+    ///
+    /// The WFM demodulator mixes 57 kHz to DC, so `mpx` is the complex RDS
+    /// baseband and `carrier_57k` is the DC phasor obtained by cubing the
+    /// recovered 19 kHz pilot.  Both I and Q carry information until this
+    /// coherent mixdown.  A slow squaring loop removes any remaining fixed
+    /// carrier phase (for example a quadrature-locked RDS subcarrier).
+    pub fn process_complex(&mut self, mpx: Complex32, carrier_57k: Complex32) {
+        let mixed = mpx * carrier_57k.conj();
         self.lp += (mixed - self.lp) * self.lp_alpha;
-        let sign = self.lp.re >= 0.0;
+        self.phase_avg += (self.lp * self.lp - self.phase_avg) * self.phase_alpha;
+        let aligned = if self.phase_avg.norm_sqr() > 1e-20 {
+            let phase = 0.5 * self.phase_avg.arg();
+            self.lp * Complex32::from_polar(1.0, -phase)
+        } else {
+            self.lp
+        };
+        let sign = aligned.re >= 0.0;
         let step = RDS_SYMBOL_RATE / self.fs;
         for p in &mut self.pipelines {
             p.acc += step;
@@ -361,7 +741,10 @@ impl RdsDecoder {
         }
         let mut best = 0;
         for (i, p) in self.pipelines.iter().enumerate() {
-            if p.group_count > self.pipelines[best].group_count {
+            let bp = &self.pipelines[best];
+            if (p.data.synced && !bp.data.synced)
+                || (p.data.synced == bp.data.synced && p.group_count > bp.group_count)
+            {
                 best = i;
             }
         }
@@ -377,16 +760,89 @@ impl RdsDecoder {
     }
 
     pub fn pty_name(&self) -> &'static str {
-        PTY_NAMES
-            .get(self.data().pty as usize)
-            .copied()
-            .unwrap_or("None")
+        self.data().pty_name()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a 26-bit block: 16 information bits + 10 check bits carrying the
+    /// requested offset word.
+    fn make_block(info: u16, offset: Offset) -> u32 {
+        let raw = (info as u32) << 10;
+        let check = syndrome(raw) ^ offset.syndrome();
+        raw | check as u32
+    }
+
+    fn block_b(group: u8, version: u8, tp: bool, pty: u8, low: u16) -> u16 {
+        ((group as u16) << 12)
+            | ((version as u16) << 11)
+            | ((tp as u16) << 10)
+            | (((pty & 0x1f) as u16) << 5)
+            | (low & 0x1f)
+    }
+
+    fn feed_blocks(sync: &mut BlockSync, blocks: &[(u16, Offset)]) -> Vec<[Option<u16>; 4]> {
+        let mut out = Vec::new();
+        for &(info, offset) in blocks {
+            let block = make_block(info, offset);
+            for bit in (0..BLOCK_BITS).rev() {
+                if let Some(group) = sync.push_bit((block >> bit) & 1 != 0) {
+                    out.push(group);
+                }
+            }
+        }
+        out
+    }
+
+    fn feed_group(pipeline: &mut Pipeline, blocks: &[(u16, Offset)]) -> Vec<[Option<u16>; 4]> {
+        let raw: Vec<u32> = blocks
+            .iter()
+            .map(|&(info, offset)| make_block(info, offset))
+            .collect();
+        feed_raw_group(pipeline, &raw)
+    }
+
+    fn feed_raw_group(pipeline: &mut Pipeline, blocks: &[u32]) -> Vec<[Option<u16>; 4]> {
+        let mut out = Vec::new();
+        for &block in blocks {
+            for bit in (0..BLOCK_BITS).rev() {
+                let group = pipeline.sync.push_bit((block >> bit) & 1 != 0);
+                if let Some(group) = group {
+                    pipeline.data.synced = true;
+                    pipeline.group_count += 1;
+                    pipeline.data.groups += 1;
+                    pipeline.parse_group(group);
+                    out.push(group);
+                }
+            }
+        }
+        out
+    }
+
+    fn group0(
+        pi: u16,
+        segment: u8,
+        ps: &[u8; 2],
+        af: Option<(u8, u8)>,
+        di: bool,
+    ) -> Vec<(u16, Offset)> {
+        let mut c = 0;
+        if let Some((af1, af2)) = af {
+            c = ((af1 as u16) << 8) | af2 as u16;
+        }
+        vec![
+            (pi, Offset::A),
+            (
+                block_b(0, 0, true, 10, (di as u16) << 2 | segment as u16),
+                Offset::B,
+            ),
+            (c, Offset::C),
+            (((ps[0] as u16) << 8) | ps[1] as u16, Offset::D),
+        ]
+    }
 
     #[test]
     fn syndrome_zero() {
@@ -396,5 +852,299 @@ mod tests {
     #[test]
     fn mjd_epoch() {
         assert_eq!(mjd_to_date(0), (1858, 11, 17));
+    }
+
+    #[test]
+    fn make_block_syndromes_match_offsets() {
+        for offset in [Offset::A, Offset::B, Offset::C, Offset::CPrime, Offset::D] {
+            assert_eq!(syndrome(make_block(0x1234, offset)), offset.syndrome());
+        }
+    }
+
+    #[test]
+    fn sync_acquires_at_block_b() {
+        // Start in the middle of a group so the first candidate is block B.
+        let blocks = [
+            (block_b(0, 0, true, 10, 0), Offset::B),
+            (0, Offset::C),
+            (((b'A' as u16) << 8) | b'B' as u16, Offset::D),
+            (0x4242, Offset::A),
+            (block_b(0, 0, true, 10, 1), Offset::B),
+            (0, Offset::C),
+            (((b'C' as u16) << 8) | b'D' as u16, Offset::D),
+        ];
+        let mut sync = BlockSync::new();
+        let groups = feed_blocks(&mut sync, &blocks);
+        assert!(sync.synced);
+        assert!(sync.confirmed);
+        assert!(groups.iter().any(|g| g[0] == Some(0x4242)));
+        assert!(groups
+            .iter()
+            .any(|g| g[3] == Some((b'C' as u16) << 8 | b'D' as u16)));
+    }
+
+    #[test]
+    fn two_bit_burst_is_corrected() {
+        let mut blocks: Vec<u32> = group0(0x1234, 2, b"EF", Some((95, 100)), false)
+            .iter()
+            .map(|&(info, offset)| make_block(info, offset))
+            .collect();
+        // Adjacent two-bit error in block D, and a single-bit error in C.
+        blocks[3] ^= 0b11 << 7;
+        blocks[2] ^= 1 << 14;
+
+        let mut pipeline = Pipeline::new(0.0);
+        let groups = feed_raw_group(&mut pipeline, &blocks);
+        assert!(!groups.is_empty());
+        // Complete the remaining PS segments so the name is emitted.
+        feed_group(&mut pipeline, &group0(0x1234, 0, b"TE", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 1, b"ST", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 3, b"  ", None, false));
+        assert_eq!(pipeline.data.pi, 0x1234);
+        assert_eq!(pipeline.data.af, vec![95, 100]);
+        assert_eq!(pipeline.data.ps, "TESTEF");
+    }
+
+    #[test]
+    fn bad_block_keeps_pi_and_sync() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group0(0x1234, 0, b"AB", None, false));
+        assert_eq!(pipeline.data.pi, 0x1234);
+
+        // Corrupt block A beyond the burst-correction capability.  The group
+        // must still be usable and the previous PI retained.
+        let mut blocks: Vec<u32> = group0(0x9999, 1, b"CD", None, false)
+            .iter()
+            .map(|&(info, offset)| make_block(info, offset))
+            .collect();
+        blocks[0] ^= (1 << 2) | (1 << 9) | (1 << 16);
+        assert!(correct_block(blocks[0], Offset::A).is_none());
+
+        let groups = feed_raw_group(&mut pipeline, &blocks);
+        assert!(!groups.is_empty());
+        feed_group(&mut pipeline, &group0(0x1234, 2, b"EF", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 3, b"GH", None, false));
+        assert_eq!(pipeline.data.pi, 0x1234);
+        assert_eq!(pipeline.data.ps, "ABCDEFGH");
+    }
+
+    #[test]
+    fn ps_completes_with_high_byte_first() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(
+            &mut pipeline,
+            &group0(0x1234, 0, b"TE", Some((95, 100)), false),
+        );
+        feed_group(&mut pipeline, &group0(0x1234, 1, b"ST", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 2, b"FM", None, true));
+        feed_group(&mut pipeline, &group0(0x1234, 3, b"  ", None, false));
+        assert_eq!(pipeline.data.ps, "TESTFM");
+        assert_eq!(pipeline.data.di, 0b0010); // d1 from segment 2
+        assert_eq!(pipeline.data.af, vec![95, 100]);
+        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![97.1, 97.6]);
+        assert!(pipeline.data.tp);
+        assert_eq!(pipeline.data.pty, 10);
+        assert_eq!(pipeline.data.last_group, Some(0));
+    }
+
+    #[test]
+    fn af_ignores_special_codes() {
+        let mut pipeline = Pipeline::new(0.0);
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(0, 0, false, 0, 0), Offset::B),
+            // 205 filler, 224 no-AF, 225 AF-count, 250 LF/MF marker and one
+            // real code.
+            ((205u16 << 8) | 224, Offset::C),
+            (0, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(0, 0, false, 0, 0), Offset::B),
+            ((225u16 << 8) | 250, Offset::C),
+            (0, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(0, 0, false, 0, 0), Offset::B),
+            ((1u16 << 8) | 2, Offset::C),
+            (0, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert_eq!(pipeline.data.af, vec![1, 2]);
+    }
+
+    fn group2a(pi: u16, ab: bool, segment: u8, text: &[u8; 4]) -> Vec<(u16, Offset)> {
+        vec![
+            (pi, Offset::A),
+            (
+                block_b(2, 0, false, 0, ((ab as u16) << 4) | segment as u16),
+                Offset::B,
+            ),
+            (((text[0] as u16) << 8) | text[1] as u16, Offset::C),
+            (((text[2] as u16) << 8) | text[3] as u16, Offset::D),
+        ]
+    }
+
+    #[test]
+    fn radiotext_2a_persists_and_stops_at_cr() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group2a(0x1234, false, 0, b"HELL"));
+        feed_group(&mut pipeline, &group2a(0x1234, false, 1, b"O RD"));
+        feed_group(&mut pipeline, &group2a(0x1234, false, 2, b"S\rXX"));
+        assert_eq!(pipeline.data.rt, "HELLO RDS");
+
+        // A/B flag change starts a new message and must not retain old text.
+        feed_group(&mut pipeline, &group2a(0x1234, true, 0, b"NEW "));
+        assert_eq!(pipeline.data.rt, "NEW");
+    }
+
+    #[test]
+    fn radiotext_2b_uses_only_block_d() {
+        let mut pipeline = Pipeline::new(0.0);
+        let text = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
+        for segment in 0..16u8 {
+            let pair = [text[segment as usize * 2], text[segment as usize * 2 + 1]];
+            // Block C is PI for 2B and must not be mistaken for text.
+            let group = vec![
+                (0x1234, Offset::A),
+                (block_b(2, 1, false, 0, segment as u16), Offset::B),
+                (0xdead, Offset::CPrime),
+                (((pair[0] as u16) << 8) | pair[1] as u16, Offset::D),
+            ];
+            feed_group(&mut pipeline, &group);
+        }
+        assert_eq!(pipeline.data.rt, "0123456789ABCDEFGHIJKLMNOPQRSTUV");
+    }
+
+    #[test]
+    fn radiotext_out_of_order_segments_are_kept() {
+        let mut pipeline = Pipeline::new(0.0);
+        for segment in (0..4u8).rev() {
+            let text = match segment {
+                0 => *b"ABCD",
+                1 => *b"EFGH",
+                2 => *b"IJKL",
+                3 => *b"MNOP",
+                _ => unreachable!(),
+            };
+            feed_group(&mut pipeline, &group2a(0x1234, false, segment, &text));
+        }
+        assert_eq!(pipeline.data.rt, "ABCDEFGHIJKLMNOP");
+    }
+
+    fn group4a(pi: u16, mjd: u32, hour: u8, minute: u8, offset: i8) -> Vec<(u16, Offset)> {
+        let b_low = ((mjd >> 15) & 0x3) as u16;
+        let c = (((mjd & 0x7fff) as u16) << 1) | ((hour >> 4) as u16 & 1);
+        let magnitude = offset.unsigned_abs() as u16 & 0x1f;
+        let sign = if offset < 0 { 0x20 } else { 0 };
+        let d = (((hour as u16) & 0x0f) << 12) | ((minute as u16) << 6) | sign | magnitude;
+        vec![
+            (pi, Offset::A),
+            (block_b(4, 0, false, 0, b_low), Offset::B),
+            (c, Offset::C),
+            (d, Offset::D),
+        ]
+    }
+
+    #[test]
+    fn clock_4a_decodes_date_time_and_signed_offset() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group4a(0x1234, 40587, 13, 45, -4));
+        let clock = pipeline.data.clock.expect("clock");
+        assert_eq!(
+            clock,
+            RdsClock {
+                year: 1970,
+                month: 1,
+                day: 1,
+                hour: 13,
+                minute: 45,
+                offset_half_hours: -4,
+            }
+        );
+
+        feed_group(&mut pipeline, &group4a(0x1234, 40587, 13, 45, 4));
+        assert_eq!(pipeline.data.clock.unwrap().offset_half_hours, 4);
+    }
+
+    #[test]
+    fn clock_4a_rejects_invalid_time() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group4a(0x1234, 40587, 24, 45, 0));
+        assert!(pipeline.data.clock.is_none());
+    }
+
+    #[test]
+    fn pi_falls_back_to_c_prime_for_version_b() {
+        let mut pipeline = Pipeline::new(0.0);
+        // Block A is uncorrectable; 0B carries the PI in block C'.
+        let blocks = vec![
+            (0x0000, Offset::A),
+            (block_b(0, 1, false, 0, 0), Offset::B),
+            (0x4321, Offset::CPrime),
+            (((b'A' as u16) << 8) | b'B' as u16, Offset::D),
+        ];
+        // Corrupt A with an uncorrectable pattern.
+        let (info, offset) = blocks[0];
+        let mut block = make_block(info, offset);
+        block ^= (1 << 1) | (1 << 8) | (1 << 15);
+        assert!(correct_block(block, Offset::A).is_none());
+        let mut raw: Vec<u32> = blocks[1..]
+            .iter()
+            .map(|&(info, offset)| make_block(info, offset))
+            .collect();
+        raw.insert(0, block);
+        feed_raw_group(&mut pipeline, &raw);
+        assert_eq!(pipeline.data.pi, 0x4321);
+    }
+
+    #[test]
+    fn ptyn_and_ecc_decode() {
+        let mut pipeline = Pipeline::new(0.0);
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(1, 0, false, 0, 0), Offset::B),
+            (0x00e1, Offset::C),
+            (0x1234, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert_eq!(pipeline.data.ecc, Some(0xe1));
+
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(10, 0, false, 0, 0), Offset::B),
+            (((b'S' as u16) << 8) | b'P' as u16, Offset::C),
+            (((b'O' as u16) << 8) | b'R' as u16, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(10, 0, false, 0, 1), Offset::B),
+            (((b'T' as u16) << 8) | b'S' as u16, Offset::C),
+            (b' ' as u16, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert_eq!(pipeline.data.ptyn, "SPORTS");
+    }
+
+    #[test]
+    fn reset_station_clears_text_on_pi_change() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(
+            &mut pipeline,
+            &group0(0x1234, 0, b"AB", Some((95, 100)), false),
+        );
+        feed_group(&mut pipeline, &group0(0x1234, 1, b"CD", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 2, b"EF", None, false));
+        feed_group(&mut pipeline, &group0(0x1234, 3, b"GH", None, false));
+        assert_eq!(pipeline.data.ps, "ABCDEFGH");
+        feed_group(&mut pipeline, &group0(0x4321, 0, b"XY", None, false));
+        assert_eq!(pipeline.data.pi, 0x4321);
+        assert!(pipeline.data.ps.is_empty());
+        assert!(pipeline.data.af.is_empty());
+        assert_eq!(pipeline.data.di, 0);
     }
 }
