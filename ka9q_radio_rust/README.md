@@ -157,8 +157,7 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
 ## Differences / current limitations
 
 * The front end, forward FFT and each channel run on their own threads, like
-  the C version.  CPU affinity (`affinity`/`prio`) is not implemented; thread
-  priority uses the operating system defaults.
+  the C version.
 * FFT planning is dynamic (`rustfft`), so there is no FFTW wisdom file.  The
   `fft-gen` tool measures the same sizes and writes `fft.log`.
 * Audio playback is delegated to a player (`monitor --exec 'aplay ...'`) or a
@@ -167,6 +166,12 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
   `[global] rtcp = yes` and `[global] sap = yes`.
 * `[global] prio = N` opts into SCHED_FIFO priorities and
   `[global] affinity = yes` pins threads round-robin across online CPUs.
+* Spectrum analysis implements both wideband and narrowband paths; the exact
+  `goodchoice`/lcm FFT-size search and raw-input ring averaging are
+  approximations.
+* RDS decoding is integrated in WFM but is not a full standalone `rdsd`
+  behavioral match, and ring-lap drops skip rather than synthesize zero
+  blocks.
 
 See [PORTING.md](PORTING.md) for a file-by-file map from the C sources.
 

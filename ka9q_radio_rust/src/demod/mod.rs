@@ -98,7 +98,7 @@ impl Demod {
             DemodType::Fm => Self::Fm(fm::FmDemod::new(config, blocktime)),
             DemodType::Wfm => Self::Wfm(wfm::WfmDemod::new(config, blocktime, input_rate)),
             DemodType::Spectrum | DemodType::Spectrum2 => {
-                Self::Spectrum(spectrum::SpectrumDemod::new(config, blocktime))
+                Self::Spectrum(spectrum::SpectrumDemod::new(config, blocktime, input_rate))
             }
             _ => Self::Idle,
         }

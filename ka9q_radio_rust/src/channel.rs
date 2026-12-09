@@ -17,7 +17,7 @@ use crate::multicast::UdpSender;
 use crate::rtp::{Encoding, RtpSender};
 use crate::status::{ChannelStatus, DemodType, FrontendStatus, SpectrumStatus, StatusType};
 use crate::util::power2dB;
-use crate::{Error, Result};
+use crate::Result;
 use crossbeam_channel::{Receiver, Sender};
 
 /// Commands accepted over the network or from the local control API.
@@ -509,51 +509,69 @@ impl ChannelRuntime {
             .max(1000);
         }
         // WFM always runs its downconverter at the composite rate (256 kHz)
-        // and does its own filter-bank decimation to 48 kHz audio.
+        // and does its own filter-bank decimation to 48 kHz audio.  Narrowband
+        // spectrum mode chooses its output rate from bin_count * rbw.
+        let spectrum_nb = if cfg.demod == DemodType::Spectrum {
+            crate::demod::spectrum::narrowband_setup(&cfg, blocktime, spec.overlap)
+        } else {
+            None
+        };
         let filter_rate = match cfg.demod {
             DemodType::Wfm => WFM_COMPOSITE_SAMPRATE as f64,
+            DemodType::Spectrum => spectrum_nb
+                .map(|(_, rate)| rate as f64)
+                .unwrap_or(cfg.samprate as f64),
             _ => cfg.samprate as f64,
         };
         let audio_rate = match cfg.demod {
             DemodType::Wfm => WFM_OUTPUT_SAMPRATE,
+            DemodType::Spectrum => spectrum_nb.map(|(_, rate)| rate).unwrap_or(cfg.samprate),
             _ => cfg.samprate,
+        };
+        let (filter_low, filter_high) = match spectrum_nb {
+            Some((_, rate)) => {
+                let m = (rate as f32 - 400.0).max(1.0) / 2.0;
+                (-m, m)
+            }
+            None => (cfg.low, cfg.high),
         };
         // Build filter2 first (if requested) so the main filter can be widened
         // into a roofing filter, exactly like set_channel_filter() in radio.c.
-        let filter2 = if cfg.filter2 > 0 && cfg.demod != DemodType::Wfm {
-            let nyquist = filter_rate / 2.0;
-            let lower = cfg.low.max(-nyquist as f32);
-            let upper = cfg.high.min(nyquist as f32);
-            let binsize =
-                (spec.overlap.saturating_sub(1)) as f32 / (blocktime as f32 * spec.overlap as f32);
-            let margin = 4.0 * binsize;
-            let sec = SecondaryFilter::new(
-                filter_rate,
-                cfg.filter2,
-                lower,
-                upper,
-                cfg.kaiser_beta,
-                blocktime,
-                cfg.independent_sideband,
-            );
-            if sec.is_some() {
-                // Widen the main filter so its skirts don't cut into the
-                // secondary response.
-                let widened_low = (lower - margin).max(-nyquist as f32 + margin);
-                let widened_high = (upper + margin).min(nyquist as f32 - margin);
-                let mut f = FilterOutput::new_spec(*spec, filter_rate, blocktime);
-                f.set_filter(widened_low, widened_high, cfg.kaiser_beta);
-                let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
-                return Self::finish_new(
-                    cfg, ssrc, *spec, f, sec, demod, audio_rate, blocktime, frontend, iface,
+        let filter2 =
+            if cfg.filter2 > 0 && cfg.demod != DemodType::Wfm && cfg.demod != DemodType::Spectrum {
+                let nyquist = filter_rate / 2.0;
+                let lower = cfg.low.max(-nyquist as f32);
+                let upper = cfg.high.min(nyquist as f32);
+                let binsize = (spec.overlap.saturating_sub(1)) as f32
+                    / (blocktime as f32 * spec.overlap as f32);
+                let margin = 4.0 * binsize;
+                let sec = SecondaryFilter::new(
+                    filter_rate,
+                    cfg.filter2,
+                    lower,
+                    upper,
+                    cfg.kaiser_beta,
+                    blocktime,
+                    cfg.independent_sideband,
                 );
-            }
-            None
-        } else {
-            None
-        };
+                if sec.is_some() {
+                    // Widen the main filter so its skirts don't cut into the
+                    // secondary response.
+                    let widened_low = (lower - margin).max(-nyquist as f32 + margin);
+                    let widened_high = (upper + margin).min(nyquist as f32 - margin);
+                    let mut f = FilterOutput::new_spec(*spec, filter_rate, blocktime);
+                    f.set_filter(widened_low, widened_high, cfg.kaiser_beta);
+                    let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
+                    return Self::finish_new(
+                        cfg, ssrc, *spec, f, sec, demod, audio_rate, blocktime, frontend, iface,
+                    );
+                }
+                None
+            } else {
+                None
+            };
         let mut filter = FilterOutput::new_spec(*spec, filter_rate, blocktime);
-        filter.set_filter(cfg.low, cfg.high, cfg.kaiser_beta);
+        filter.set_filter(filter_low, filter_high, cfg.kaiser_beta);
         let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
         Self::finish_new(
             cfg, ssrc, *spec, filter, filter2, demod, audio_rate, blocktime, frontend, iface,
@@ -692,16 +710,23 @@ impl ChannelRuntime {
             self.output_power = 0.0;
             return Ok(None);
         }
-        // Spectrum analysis reads the shared front-end FFT directly.
+        // Wideband spectrum reads the shared front-end FFT directly; narrowband
+        // spectrum analyzes the downconverted baseband like spectrum.c.
         if let Demod::Spectrum(s) = &mut self.demod {
-            let shift = self.filter.shift;
-            s.process_input(frame, shift, self.input_rate);
+            if s.is_narrowband() {
+                let mut baseband = Vec::new();
+                self.filter.process_into(frame, &mut baseband);
+                s.process(&baseband, self.last_n0);
+            } else {
+                let shift = self.filter.shift;
+                s.process_input(frame, shift, self.input_rate);
+            }
             self.spectrum.window = self.cfg.spectrum_window;
             self.spectrum.rbw = s.rbw();
             self.spectrum.bin_count = s.bins().len() as i32;
             self.spectrum.crossover = self.cfg.spectrum_crossover;
             self.spectrum.shape = self.cfg.spectrum_shape;
-            self.spectrum.fft_n = frame.points as i32;
+            self.spectrum.fft_n = s.fft_n() as i32;
             self.spectrum.noise_bw = s.noise_bw();
             self.spectrum.fft_avg = self.cfg.spectrum_avg;
             self.spectrum.overlap = self.cfg.spectrum_overlap;
@@ -849,7 +874,6 @@ impl ChannelRuntime {
         let maxdelay = self.cfg.buffer.clamp(0, 4);
         let mut marker = self.was_silent;
         let mut payload = Vec::new();
-        let mut sent_any = false;
         let out = self.out.as_ref().unwrap();
         loop {
             let queued = self.out_queue.len() / channels;
@@ -885,11 +909,10 @@ impl ChannelRuntime {
                 self.rtp
                     .packet(&payload, chunk as u32, marker, &mut self.data_packet);
                 marker = false;
-                if let Err(e) = out.send(&self.data_packet) {
+                if out.send(&self.data_packet).is_err() {
                     self.errors += 1;
                 } else {
                     self.packets += 1;
-                    sent_any = true;
                 }
             }
             self.queue_age = 0;
@@ -901,7 +924,6 @@ impl ChannelRuntime {
         }
         self.was_silent = false;
         self.opus = opus;
-        let _ = sent_any;
         Ok(())
     }
 

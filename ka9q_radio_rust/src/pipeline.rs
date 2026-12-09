@@ -524,6 +524,10 @@ pub fn spawn_channel(
                                         });
                                         continue;
                                     }
+                                    ChannelCommand::SetFirstLo(hz) => {
+                                        send_source_tune(&source_cmd, hz.abs());
+                                        continue;
+                                    }
                                     _ => {}
                                 }
                                 if runtime.apply(cmd, blocktime) {
@@ -708,6 +712,15 @@ fn send_sap(
     pkt.extend_from_slice(sdp.as_bytes());
     if let Err(e) = out.send(&pkt) {
         eprintln!("sap send: {e}");
+    }
+}
+
+fn send_source_tune(tx: &Option<Sender<SourceCommand>>, hz: f64) {
+    if let Some(tx) = tx {
+        let (reply, rx) = bounded(1);
+        if tx.send(SourceCommand::Tune(hz, reply)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+        }
     }
 }
 
