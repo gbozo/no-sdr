@@ -72,6 +72,7 @@ Working rules for this pass:
    rate changes are not handled.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
    full reorder/resequence queues are not.
-7. Spectrum wideband still lacks negative-shift spectrum inversion and a true
-   raw-A/D ring; `avg_limit` uses available history rather than clamping.
+7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
+   averaging clamps and full-span groups; it still reconstructs history from
+   overlap-save blocks rather than a front-end raw-A/D ring.
 8. Tests: expand parity-focused coverage for config expansion and tools.
