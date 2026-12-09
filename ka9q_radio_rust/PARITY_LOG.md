@@ -41,9 +41,11 @@ Working rules for this pass:
 - `b048ba9` front-end stream buffering, sig-gen absolute RF gain/atten,
   startup gain/atten/bias application.
 - `ba5dcef` direct sampling forwarded to native front ends.
-- parity subagent pass: RDS group decoding/sync correction, config/modes/status
-  defaults and TLVs, tool status/payload handling, AFSK NRZI, GPS+18 s,
-  startup calibration/AGC, edges/ports/presets/blocktime/raster fixes.
+- `b8ac25d` RDS group sync/correction + pilot-cubed feed.
+- `a4613d6` config/modes/status defaults and TLVs.
+- `8a6516b` tool status/payload handling.
+- `8206b3a` AFSK NRZI, GPS+18 s, channel/front-end commands.
+- `7c76bfa` status fields, presets, maxdelay/filter2, RDS/WFM details.
 
 ## Open items
 
