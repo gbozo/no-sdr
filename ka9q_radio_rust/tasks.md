@@ -66,6 +66,8 @@
 - **Thread priority**: `[global] prio = N` opts into SCHED_FIFO priority N
   (reader N+2, FFT N+1, channels N); failures fall back silently to normal
   scheduling.
+- **CPU affinity**: `[global] affinity = yes` pins reader/FFT/channel threads
+  round-robin across the process's online CPU set.
 - **Spectrum control TLVs**: `RESOLUTION_BW`, `BIN_COUNT`, `CROSSOVER`,
   `WINDOW_TYPE`, `SPECTRUM_SHAPE`, `SPECTRUM_AVG` and `SPECTRUM_OVERLAP`
   are decoded and restart the spectrum channel; `bin-count`/`resolution-bw`
@@ -80,7 +82,6 @@
 
 ### Remaining known differences
 
-- No CPU affinity (`affinity`) yet; `prio` SCHED_FIFO is available.
 - The spectrum demodulator is still the simplified noncoherent implementation.
 - Ring-lap drops skip to the newest block instead of emitting a zero block.
 - Front-end gain/attenuation commands are not decoded from TLV packets.

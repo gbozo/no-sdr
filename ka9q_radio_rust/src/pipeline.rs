@@ -185,6 +185,39 @@ impl FrameCursor {
 /// Commands sent to the front-end reader thread.  Keeping the blocking
 /// `Source::read` on its own thread means tuning never has to wait for the
 /// demodulators and vice versa.
+/// Best-effort CPU pinning like sched.c; failure is ignored.
+pub fn apply_affinity(cpu: Option<usize>) {
+    #[cfg(target_os = "linux")]
+    if let Some(cpu) = cpu {
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(cpu, &mut set);
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpu;
+}
+
+/// Online CPU ids, in ascending order.
+pub fn online_cpus() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            let mut out = Vec::new();
+            for cpu in 0..libc::CPU_SETSIZE as usize {
+                if libc::CPU_ISSET(cpu, &set) {
+                    out.push(cpu);
+                }
+            }
+            return out;
+        }
+    }
+    Vec::new()
+}
+
 /// Best-effort SCHED_FIFO like sched.c `realtime()`; failure is ignored.
 pub fn apply_priority(prio: i32) {
     if prio <= 0 {
@@ -218,10 +251,12 @@ pub fn spawn_reader(
     fft_tx: Option<Sender<TimeBlock>>,
     pace: bool,
     prio: i32,
+    cpu: Option<usize>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("radio input".into())
         .spawn(move || {
+            apply_affinity(cpu);
             apply_priority(prio + 2);
             let sample_rate = source.sample_rate().max(1.0);
             let mut readbuf = vec![Complex32::new(0.0, 0.0); 16384];
@@ -340,10 +375,12 @@ pub fn spawn_fft_worker(
     shared: Arc<SharedInput>,
     running: Arc<AtomicBool>,
     prio: i32,
+    cpu: Option<usize>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("radio fft".into())
         .spawn(move || {
+            apply_affinity(cpu);
             apply_priority(prio + 1);
             while running.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(100)) {
@@ -390,6 +427,7 @@ pub fn spawn_channel(
     hostname: Arc<String>,
     running: Arc<AtomicBool>,
     prio: i32,
+    cpu: Option<usize>,
 ) -> JoinHandle<()> {
     let ssrc = runtime.ssrc;
     let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
@@ -427,6 +465,7 @@ pub fn spawn_channel(
     thread::Builder::new()
         .name(name)
         .spawn(move || {
+            apply_affinity(cpu);
             apply_priority(prio);
             let mut update_counter = 0i32;
             let mut last_dropped = 0u64;

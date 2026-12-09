@@ -165,8 +165,8 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
   WAV file instead of linking PortAudio.
 * Optional RTCP SR/SDES reports and SAP/SDP announcements are available with
   `[global] rtcp = yes` and `[global] sap = yes`.
-* CPU affinity (`affinity`) is not implemented; `[global] prio = N` opts into
-  SCHED_FIFO priorities.
+* `[global] prio = N` opts into SCHED_FIFO priorities and
+  `[global] affinity = yes` pins threads round-robin across online CPUs.
 
 See [PORTING.md](PORTING.md) for a file-by-file map from the C sources.
 

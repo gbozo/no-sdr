@@ -106,6 +106,8 @@ pub struct Radiod {
     sap: bool,
     hostname: Arc<String>,
     prio: i32,
+    affinity_cpus: Vec<usize>,
+    next_cpu: usize,
 }
 
 impl Radiod {
@@ -211,6 +213,15 @@ impl Radiod {
             .get("global", "prio")
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0);
+        let affinity_cpus = if dict
+            .get("global", "affinity")
+            .map(crate::config::parse_bool)
+            .unwrap_or(false)
+        {
+            crate::pipeline::online_cpus()
+        } else {
+            Vec::new()
+        };
 
         let mut radiod = Self {
             cfg,
@@ -242,6 +253,8 @@ impl Radiod {
             sap,
             hostname,
             prio,
+            affinity_cpus,
+            next_cpu: 0,
         };
         radiod.iface = radiod.frontend_cfg.iface.clone();
         radiod.source_rate = radiod.frontend.lock().unwrap().samprate;
@@ -558,6 +571,15 @@ impl Radiod {
         Ok(())
     }
 
+    fn take_cpu(&mut self) -> Option<usize> {
+        if self.affinity_cpus.is_empty() {
+            return None;
+        }
+        let cpu = self.affinity_cpus[self.next_cpu % self.affinity_cpus.len()];
+        self.next_cpu = self.next_cpu.wrapping_add(1);
+        Some(cpu)
+    }
+
     fn reader_cmd_tx(&self) -> Result<Sender<SourceCommand>> {
         // The sender is stored in a slot that exists only while `run()` is
         // active; clone it out of the shared option.
@@ -623,6 +645,7 @@ impl Radiod {
         };
         let (tx, rx) = unbounded();
         self.channels[index].cmd_tx = Some(tx);
+        let cpu = self.take_cpu();
         let handle = spawn_channel(
             runtime,
             self.bus.cursor(),
@@ -641,6 +664,7 @@ impl Radiod {
             self.hostname.clone(),
             self.running.clone(),
             self.prio,
+            cpu,
         );
         self.channels[index].join = Some(handle);
     }
@@ -686,6 +710,7 @@ impl Radiod {
             (None, None)
         };
         let pace = self.cfg.demo || self.frontend_cfg.hardware == "sig_gen";
+        let reader_cpu = self.take_cpu();
         let reader = spawn_reader(
             source,
             input,
@@ -697,15 +722,18 @@ impl Radiod {
             fft_tx,
             pace,
             self.prio,
+            reader_cpu,
         );
         let mut fft_workers = Vec::new();
         if let Some(rx) = fft_rx {
             for _ in 0..self.fft_threads {
+                let cpu = self.take_cpu();
                 fft_workers.push(spawn_fft_worker(
                     rx.clone(),
                     self.bus.clone(),
                     self.running.clone(),
                     self.prio,
+                    cpu,
                 ));
             }
         }
