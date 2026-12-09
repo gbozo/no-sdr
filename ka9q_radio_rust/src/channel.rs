@@ -688,8 +688,30 @@ impl ChannelRuntime {
         })
     }
 
-    pub fn tune_to(&mut self, frontend_freq: f64) {
-        let offset = self.cfg.freq - frontend_freq;
+    /// Doppler/linear sweep offset at the start of a block, like radio.c.
+    fn sweep_offset(&self, jobnum: u64) -> f64 {
+        if self.cfg.sweep_rate == 0.0 || self.cfg.sweep_duration == 0.0 {
+            return 0.0;
+        }
+        let period = if self.cfg.sweep_period > 0.0 {
+            self.cfg.sweep_period
+        } else {
+            self.cfg.sweep_duration
+        };
+        let mut t = self.cfg.sweep_start + jobnum as f64 * self.blocktime;
+        t %= period;
+        if t < 0.0 {
+            t += period;
+        }
+        if t < self.cfg.sweep_duration {
+            t * self.cfg.sweep_rate
+        } else {
+            0.0
+        }
+    }
+
+    pub fn tune_to(&mut self, frontend_freq: f64, sweep: f64) {
+        let offset = self.cfg.freq + sweep - frontend_freq;
         // Bin width is set by the *front-end* rate and shared FFT size, not by
         // the channel's output rate.
         if let Some((shift, fine)) =
@@ -704,8 +726,10 @@ impl ChannelRuntime {
     }
 
     pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<Vec<f32>>> {
-        self.tune_to(frontend_freq);
-        let offset = self.cfg.freq - frontend_freq;
+        let sweep = self.sweep_offset(frame.jobnum);
+        self.filter.set_sweep_rate(self.cfg.sweep_rate);
+        self.tune_to(frontend_freq, sweep);
+        let offset = self.cfg.freq + sweep - frontend_freq;
         if FilterOutput::compute_tuning(self.spec.points, self.input_rate, offset).is_none() {
             self.output_power = 0.0;
             return Ok(None);
@@ -925,6 +949,25 @@ impl ChannelRuntime {
         self.was_silent = false;
         self.opus = opus;
         Ok(())
+    }
+
+    /// Number of output frames produced by one input block.
+    pub fn output_frames_per_block(&self) -> usize {
+        match &self.demod {
+            Demod::Wfm(_) => {
+                ((WFM_OUTPUT_SAMPRATE as f64 * self.blocktime).round() as usize).max(1)
+            }
+            _ => ((self.filter_rate * self.blocktime).round() as usize).max(1),
+        }
+    }
+
+    /// Emit one zero block after the input ring skipped a frame, keeping the
+    /// RTP timestamp continuous like spectrum/filter drop handling in C.
+    pub fn send_gap(&mut self) -> Result<()> {
+        let frames = self.output_frames_per_block();
+        let channels = self.demod_channels().max(1) as usize;
+        let zeros = vec![0.0; frames * channels];
+        self.send(&zeros, false)
     }
 
     pub fn encoding(&self) -> Encoding {

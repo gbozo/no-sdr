@@ -94,6 +94,11 @@
   sequence/loss state.
 - **First-LO commands sent to a channel** are routed to the front-end reader
   instead of being treated as a channel frequency change.
+- **Linear/Doppler sweep**: `sweep-rate`, `sweep-start`, `sweep-duration` and
+  `sweep-period` now shift the channel tuning per block using the job number,
+  matching radio.c's block-start sweep formula.  The fine-tuning NCO also
+  applies C's intra-block chirp (`0.5*slope` offset plus per-sample slope
+  increment).
 - **RTP packet sizing and queueing**: PCM/float/mu-law/A-law output is split
   at `BYTES_PER_PKT = 1440`; Opus uses legal frame sizes up to 120 ms.
   `buffer`/maxdelay queueing now matches `send_output()`: audio is held until
@@ -107,7 +112,9 @@
 - Spectrum analysis matches the C control surface, `goodchoice`/lcm setup,
   bin ordering, and wideband/narrowband averaging; raw history is reconstructed
   from contiguous blocks rather than the front-end A/D ring.
-- Ring-lap drops skip to the newest block instead of emitting a zero block.
+- Ring-lap drops emit one zero output block to keep RTP timestamps
+  continuous; C's split between small-lag zero blocks and large-lag resets is
+  approximated.
 - `RF_GAIN`/`RF_ATTEN` are decoded and routed, but attenuation depends on the
   backend source supporting it.
 

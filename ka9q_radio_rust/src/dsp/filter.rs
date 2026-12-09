@@ -246,6 +246,9 @@ pub struct FilterOutput {
     plan: Arc<FftPlan>,
     /// Fine-tuning NCO phase (1/2^64 cycle units), just like `chan->fine_phase`.
     fine_phase: Phase,
+    /// Linear sweep rate in Hz/s (`chan->tune.sweep_rate`), applied as an
+    /// intra-block NCO chirp like radio.c.
+    fine_slope: f64,
     /// Per-block phase correction when the FFT bin shift is not a multiple of
     /// the overlap factor (`chan->filter.phase_adjust`).
     phase_adjust: Phase,
@@ -297,6 +300,7 @@ impl FilterOutput {
             response: vec![Complex32::new(0.0, 0.0); out_points],
             plan,
             fine_phase: 0,
+            fine_slope: 0.0,
             phase_adjust: 0,
             bin_shift: i32::MIN,
             work: vec![Complex32::new(0.0, 0.0); out_points],
@@ -438,14 +442,22 @@ impl FilterOutput {
     /// `mixdown(output, olen, fine_phase, increment)` in radio.c.
     fn mix_fine_tuning(&mut self, output: &mut [Complex32]) {
         let samptime = 1.0 / self.out_rate;
-        let increment = set_nco(-(self.fine_offset * samptime));
+        let slope = self.fine_slope * samptime * samptime; // turns/sample^2
+        let chirp = set_nco(-slope);
+        let mut increment = set_nco(-(self.fine_offset * samptime + 0.5 * slope));
         self.fine_phase = self.fine_phase.wrapping_add(self.phase_adjust);
         let mut phase = self.fine_phase;
         for s in output.iter_mut() {
             *s *= nco(phase);
             phase = phase.wrapping_add(increment);
+            increment = increment.wrapping_add(chirp);
         }
         self.fine_phase = phase;
+    }
+
+    /// Set the linear sweep rate used for the intra-block NCO chirp.
+    pub fn set_sweep_rate(&mut self, hz_per_sec: f64) {
+        self.fine_slope = hz_per_sec;
     }
 
     /// Set the tuning offset in bins and the residual offset in Hz.

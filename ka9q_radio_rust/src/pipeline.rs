@@ -569,6 +569,7 @@ pub fn spawn_channel(
                 }
                 // 2. Wait for the next input frame (with a timeout so
                 //    commands are serviced when the front end is idle).
+                let dropped_before = last_dropped;
                 let frame = match cursor.next_timeout(Duration::from_millis(50)) {
                     Some(f) => f,
                     None => continue,
@@ -576,6 +577,12 @@ pub fn spawn_channel(
                 if cursor.dropped != last_dropped {
                     runtime.filter_drops = cursor.dropped.min(i32::MAX as u64) as i32;
                     last_dropped = cursor.dropped;
+                    // Keep timestamps continuous across a ring lapse.  C emits
+                    // a zero block for a small lag; one zero block per lapse is
+                    // a close match for the skipped-frame case.
+                    if cursor.dropped > dropped_before {
+                        let _ = runtime.send_gap();
+                    }
                 }
                 let fe = frontend.lock().unwrap().clone();
                 let result = runtime.process(&frame, fe.frequency);

@@ -170,8 +170,8 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
   `goodchoice`/lcm setup; wideband history is reconstructed from recent
   blocks rather than the front-end A/D ring.
 * RDS decoding is integrated in WFM but is not a full standalone `rdsd`
-  behavioral match, and ring-lap drops skip rather than synthesize zero
-  blocks.
+  behavioral match.  Ring-lap drops emit one zero block to preserve RTP
+  timestamp continuity.
 
 See [PORTING.md](PORTING.md) for a file-by-file map from the C sources.
 
