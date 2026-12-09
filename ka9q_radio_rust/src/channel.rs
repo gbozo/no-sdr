@@ -774,7 +774,7 @@ impl ChannelRuntime {
             self.spectrum.shape = self.cfg.spectrum_shape;
             self.spectrum.fft_n = s.fft_n() as i32;
             self.spectrum.noise_bw = s.noise_bw();
-            self.spectrum.fft_avg = self.cfg.spectrum_avg;
+            self.spectrum.fft_avg = s.avg_count();
             self.spectrum.overlap = self.cfg.spectrum_overlap;
             self.spectrum.base = s.base();
             self.spectrum.step = s.step();
@@ -849,7 +849,7 @@ impl ChannelRuntime {
             self.spectrum.shape = self.cfg.spectrum_shape;
             self.spectrum.fft_n = s.fft_n() as i32;
             self.spectrum.noise_bw = s.noise_bw();
-            self.spectrum.fft_avg = self.cfg.spectrum_avg;
+            self.spectrum.fft_avg = s.avg_count();
             self.spectrum.overlap = self.cfg.spectrum_overlap;
             self.spectrum.base = s.base();
             self.spectrum.step = s.step();
