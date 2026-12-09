@@ -72,6 +72,9 @@
   `WINDOW_TYPE`, `SPECTRUM_SHAPE`, `SPECTRUM_AVG` and `SPECTRUM_OVERLAP`
   are decoded and restart the spectrum channel; `bin-count`/`resolution-bw`
   work as config keys too.
+- **Spectrum BIN_DATA units**: float bins are now linear power like
+  `spectrum.c`; the 1-byte format converts with `base = power2dB(min)` and a
+  1/256 dB step.
 - **RTP packet sizing and queueing**: PCM/float/mu-law/A-law output is split
   at `BYTES_PER_PKT = 1440`; Opus uses legal frame sizes up to 120 ms.
   `buffer`/maxdelay queueing now matches `send_output()`: audio is held until

@@ -91,9 +91,8 @@ impl SpectrumDemod {
             self.plan.forward(&mut block);
             let scale = 2.0 / (self.fft_n as f32 * self.fft_n as f32);
             for i in 0..self.fft_n {
-                let p = block[i].norm_sqr() * scale;
-                let db = if p > 0.0 { 10.0 * p.log10() } else { -200.0 };
-                self.avg[i] += db;
+                // BIN_DATA is linear power, exactly like spectrum.c.
+                self.avg[i] += block[i].norm_sqr() * scale;
             }
             self.avg_count += 1;
             if self.avg_count >= self.avg_target {
@@ -103,7 +102,6 @@ impl SpectrumDemod {
                 for v in &self.avg {
                     self.bins.push(*v * inv);
                 }
-                self.bins[0] = self.bins[0].min(-20.0); // DC spike
                 self.avg.fill(0.0);
                 self.avg_count = 0;
                 self.build_bytes();
@@ -136,9 +134,7 @@ impl SpectrumDemod {
             for bin in &frame.spectrum[start..end] {
                 sum += bin.norm_sqr();
             }
-            let p = sum / (end - start).max(1) as f32;
-            let db = if p > 0.0 { 10.0 * p.log10() } else { -200.0 };
-            powers.push(db);
+            powers.push(sum / (end - start).max(1) as f32);
         }
         // A non-zero shift rotates the bins so the tuned carrier is at the
         // centre of the reported span (useful for channel-scoped displays).
@@ -157,6 +153,7 @@ impl SpectrumDemod {
         if self.avg_count == 0 {
             self.avg.copy_from_slice(&powers);
         } else {
+            // Exponential average in linear power, like bin_data[].
             let a = 0.25;
             for (dst, p) in self.avg.iter_mut().zip(&powers) {
                 *dst += a * (*p - *dst);
@@ -171,16 +168,21 @@ impl SpectrumDemod {
     }
 
     fn build_bytes(&mut self) {
-        let max = self.bins.iter().cloned().fold(-200.0f32, f32::max);
-        let min = self.bins.iter().cloned().fold(200.0f32, f32::min);
-        self.base = min.max(-200.0);
-        self.step = ((max - min) / 255.0).max(0.01);
+        let mut max_db = -200.0f32;
+        let mut min_db = 200.0f32;
+        for &p in &self.bins {
+            let db = crate::util::power2dB(p);
+            max_db = max_db.max(db);
+            min_db = min_db.min(db);
+        }
+        self.base = if min_db.is_finite() { min_db } else { -200.0 };
+        // spectrum.c uses a 1/256 dB step.
+        self.step = ((max_db - self.base) / 256.0).max(0.01);
         self.byte_bins.clear();
-        self.byte_bins.extend(
-            self.bins
-                .iter()
-                .map(|&db| (((db - self.base) / self.step) as i32).clamp(0, 255) as u8),
-        );
+        self.byte_bins.extend(self.bins.iter().map(|&p| {
+            let x = (crate::util::power2dB(p) - self.base) / self.step;
+            x.round().clamp(0.0, 255.0) as u8
+        }));
         self.noise_bw = noise_bandwidth(&self.window);
     }
 
