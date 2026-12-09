@@ -58,11 +58,24 @@
 - **Bounded FFT job queue** so multiple FFT workers cannot lap the ring.
 - **`make_maddr` now matches C exactly**: FNV-1 (not FNV-1a) plus the
   239.0.0.0/24 and 239.128.0.0/24 alias avoidance.
+- **RTCP sender reports**: `[global] rtcp = yes` starts a per-channel 1 s
+  SR+SDES compound packet on port 5005, using the C CNAME/NAME/EMAIL/TOOL
+  fields and GPS-based RTP timestamp.
+- **Spectrum control TLVs**: `RESOLUTION_BW`, `BIN_COUNT`, `CROSSOVER`,
+  `WINDOW_TYPE`, `SPECTRUM_SHAPE`, `SPECTRUM_AVG` and `SPECTRUM_OVERLAP`
+  are decoded and restart the spectrum channel; `bin-count`/`resolution-bw`
+  work as config keys too.
+- **RTP packet sizing**: PCM/float/mu-law/A-law output is split at
+  `BYTES_PER_PKT = 1440` like `audio.c`; Opus is split into legal Opus frame
+  sizes up to 120 ms. This stops WFM (3840-byte) packets from fragmenting.
+- **`control` front-end gain**: added `--rf-gain DB`, `--rf-atten DB` and
+  interactive `rfgain`/`rfatten` commands, wired through `RF_GAIN`/`RF_ATTEN`.
 
 ### Remaining known differences
 
 - No CPU affinity / realtime priority (`affinity`, `prio`).
-- No per-channel RTCP/SAP threads; queue/maxdelay pacing is not implemented.
+- SAP announcements and queue/maxdelay pacing are not implemented.
+- The spectrum demodulator is still the simplified noncoherent implementation.
 - Ring-lap drops skip to the newest block instead of emitting a zero block.
 - Front-end gain/attenuation commands are not decoded from TLV packets.
 

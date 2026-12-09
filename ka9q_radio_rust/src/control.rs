@@ -162,6 +162,19 @@ impl ControlClient {
         })
     }
 
+    /// Front-end RF gain / attenuation (`RF_GAIN` / `RF_ATTEN`).
+    pub fn set_rf_gain(&self, ssrc: u32, db: f32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.float(StatusType::RF_GAIN, db);
+        })
+    }
+
+    pub fn set_rf_attenuation(&self, ssrc: u32, db: f32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.float(StatusType::RF_ATTEN, db.abs());
+        })
+    }
+
     pub fn set_headroom(&self, ssrc: u32, db: f32) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
             e.float(StatusType::HEADROOM, db);

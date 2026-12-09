@@ -102,6 +102,8 @@ pub struct Radiod {
     fft_threads: usize,
     source_rate: f64,
     source_cmd_tx: Option<Sender<SourceCommand>>,
+    rtcp: bool,
+    hostname: Arc<String>,
 }
 
 impl Radiod {
@@ -194,6 +196,8 @@ impl Radiod {
         }
         let bus = SharedInput::new(nd, spec.points);
         let (finish_tx, finish_rx) = unbounded();
+        let rtcp = radiod_rtcp_enabled(&dict);
+        let hostname = Arc::new(local_hostname());
 
         let mut radiod = Self {
             cfg,
@@ -221,6 +225,8 @@ impl Radiod {
             fft_threads,
             source_rate: 0.0,
             source_cmd_tx: None,
+            rtcp,
+            hostname,
         };
         radiod.iface = radiod.frontend_cfg.iface.clone();
         radiod.source_rate = radiod.frontend.lock().unwrap().samprate;
@@ -615,6 +621,8 @@ impl Radiod {
             self.status_addr,
             self.iface.clone(),
             self.source_cmd_tx.clone(),
+            self.rtcp,
+            self.hostname.clone(),
             self.running.clone(),
         );
         self.channels[index].join = Some(handle);
@@ -919,4 +927,20 @@ mod tests {
 
 fn dict_path(dict: &Dictionary, key: &str) -> Option<std::path::PathBuf> {
     dict.get("global", key).map(std::path::PathBuf::from)
+}
+
+fn radiod_rtcp_enabled(dict: &Dictionary) -> bool {
+    dict.get("global", "rtcp")
+        .map(crate::config::parse_bool)
+        .unwrap_or(false)
+}
+
+fn local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if r != 0 {
+        return "localhost".into();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }

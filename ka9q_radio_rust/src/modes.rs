@@ -141,6 +141,9 @@ pub const CHANNEL_KEYS: &[&str] = &[
     "crossover",
     "window",
     "spectrum-overlap",
+    "resolution-bw",
+    "rbw",
+    "bin-count",
     "sweep-rate",
     "sweep-duration",
     "sweep-period",
@@ -206,6 +209,9 @@ pub struct ChannelConfig {
     pub spectrum_crossover: f32,
     pub spectrum_window: crate::dsp::WindowType,
     pub spectrum_overlap: f32,
+    /// Requested resolution bandwidth and bin count (set by control TLVs).
+    pub spectrum_rbw: f32,
+    pub spectrum_bin_count: i32,
     pub sweep_rate: f64,
     pub sweep_duration: f64,
     pub sweep_period: f64,
@@ -270,6 +276,8 @@ impl Default for ChannelConfig {
             spectrum_crossover: DEFAULT_CROSSOVER,
             spectrum_window: crate::dsp::WindowType::Hann,
             spectrum_overlap: 0.0,
+            spectrum_rbw: 0.0,
+            spectrum_bin_count: 0,
             sweep_rate: 0.0,
             sweep_duration: 0.0,
             sweep_period: 0.0,
@@ -552,6 +560,16 @@ impl ChannelConfig {
         }
         if let Some(v) = sec.get("spectrum-overlap").and_then(parse_number) {
             self.spectrum_overlap = (v as f32).clamp(0.0, 0.95);
+        }
+        if let Some(v) = sec
+            .get("resolution-bw")
+            .or_else(|| sec.get("rbw"))
+            .and_then(parse_number)
+        {
+            self.spectrum_rbw = (v as f32).abs();
+        }
+        if let Some(v) = sec.get("bin-count").and_then(|s| s.parse::<i32>().ok()) {
+            self.spectrum_bin_count = v.max(0);
         }
         if let Some(v) = sec.get("sweep-rate").and_then(parse_number) {
             self.sweep_rate = v;

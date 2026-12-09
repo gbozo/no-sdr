@@ -23,6 +23,7 @@ pub struct SpectrumDemod {
     bins: Vec<f32>,
     byte_bins: Vec<u8>,
     bin_count: usize,
+    rbw_override: f32,
     base: f32,
     step: f32,
     noise_bw: f32,
@@ -51,7 +52,12 @@ impl SpectrumDemod {
             overlap: cfg.spectrum_overlap.clamp(0.0, 0.95),
             bins: Vec::new(),
             byte_bins: Vec::new(),
-            bin_count: 2048,
+            bin_count: if cfg.spectrum_bin_count > 0 {
+                cfg.spectrum_bin_count as usize
+            } else {
+                2048
+            },
+            rbw_override: cfg.spectrum_rbw,
             base: -150.0,
             step: 0.5,
             noise_bw: 1.0,
@@ -205,7 +211,11 @@ impl SpectrumDemod {
     }
 
     pub fn rbw(&self) -> f32 {
-        (self.fs / self.fft_n as f64 * self.noise_bw as f64) as f32
+        if self.rbw_override > 0.0 {
+            self.rbw_override
+        } else {
+            (self.fs / self.fft_n as f64 * self.noise_bw as f64) as f32
+        }
     }
 
     pub fn set_bin_count(&mut self, n: usize) {

@@ -37,6 +37,8 @@ enum Command {
     Squelch(f32, f32),
     SnrSquelch(bool),
     Gain(f32),
+    RfGain(f32),
+    RfAtten(f32),
     Headroom(f32),
     Agc(bool),
     Pll(bool, bool),
@@ -69,6 +71,8 @@ fn usage() {
            --squelch OPEN CLOSE  set squelch thresholds in dB\n\
            --snr-squelch ON|OFF  enable SNR squelch\n\
            --gain DB             set audio gain\n\
+           --rf-gain DB          set front-end RF gain\n\
+           --rf-atten DB         set front-end RF attenuation\n\
            --headroom DB         set output headroom (negative dB)\n\
            --agc ON|OFF          enable AGC\n\
            --pll ON|OFF          enable PLL\n\
@@ -156,6 +160,8 @@ fn main() {
             }
             "--snr-squelch" => args.command = Some(Command::SnrSquelch(parse_bool_arg(&need()))),
             "--gain" => args.command = Some(Command::Gain(need().parse().unwrap_or(0.0))),
+            "--rf-gain" => args.command = Some(Command::RfGain(need().parse().unwrap_or(0.0))),
+            "--rf-atten" => args.command = Some(Command::RfAtten(need().parse().unwrap_or(0.0))),
             "--headroom" => args.command = Some(Command::Headroom(need().parse().unwrap_or(-15.0))),
             "--agc" => args.command = Some(Command::Agc(parse_bool_arg(&need()))),
             "--pll" => args.command = Some(Command::Pll(parse_bool_arg(&need()), false)),
@@ -363,6 +369,8 @@ fn run(
                     Command::Squelch(o, c) => client.set_squelch(ssrc, *o, *c)?,
                     Command::SnrSquelch(on) => client.set_snr_squelch(ssrc, *on)?,
                     Command::Gain(g) => client.set_gain(ssrc, *g)?,
+                    Command::RfGain(g) => client.set_rf_gain(ssrc, *g)?,
+                    Command::RfAtten(a) => client.set_rf_attenuation(ssrc, *a)?,
                     Command::Headroom(h) => client.set_headroom(ssrc, *h)?,
                     Command::Agc(on) => client.set_agc(ssrc, *on)?,
                     Command::Pll(on, sq) => client.set_pll(ssrc, *on, *sq)?,
@@ -509,6 +517,16 @@ fn interactive_loop(client: &mut ControlClient, mut ssrc: Option<u32>, args: &Ar
             "gain" => {
                 if let Some(v) = parts.get(1) {
                     client.set_gain(id, v.parse().unwrap_or(0.0))?;
+                }
+            }
+            "rfgain" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_rf_gain(id, v.parse().unwrap_or(0.0))?;
+                }
+            }
+            "rfatten" | "rf-atten" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_rf_attenuation(id, v.parse().unwrap_or(0.0))?;
                 }
             }
             "headroom" => {

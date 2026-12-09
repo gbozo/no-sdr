@@ -163,8 +163,9 @@ Set `hardware = rtlsdr` or `hardware = soapy`; Soapy arguments can be given as
   `fft-gen` tool measures the same sizes and writes `fft.log`.
 * Audio playback is delegated to a player (`monitor --exec 'aplay ...'`) or a
   WAV file instead of linking PortAudio.
-* RTCP/SAP background threads and the output queue/`maxdelay` pacing are not
-  implemented.
+* SAP announcements and the output queue/`maxdelay` pacing are not
+  implemented.  Optional RTCP SR/SDES reports are available with
+  `[global] rtcp = yes`.
 
 See [PORTING.md](PORTING.md) for a file-by-file map from the C sources.
 

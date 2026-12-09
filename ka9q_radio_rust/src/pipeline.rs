@@ -31,9 +31,10 @@ use crate::config::Dictionary;
 use crate::dsp::filter::{FilterInput, InputFrame, InputSpec, TimeBlock};
 use crate::frontend::Source;
 use crate::multicast::UdpSender;
+use crate::rtp::{gen_sdes, gen_sr, RtcpSenderReport, SdesType};
 use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
-use crate::util::gps_time_ns;
-use crate::{Error, Result, DEFAULT_STAT_PORT};
+use crate::util::{gps_time_ns, unix_ns_to_ntp, unix_time_ns};
+use crate::{Error, Result, DEFAULT_RTCP_PORT, DEFAULT_STAT_PORT};
 
 /// A raw interleaved uint8 IQ chunk for the background decoders.
 pub struct RawChunk {
@@ -367,11 +368,21 @@ pub fn spawn_channel(
     status_addr: SocketAddr,
     iface: Option<String>,
     source_cmd: Option<Sender<SourceCommand>>,
+    rtcp: bool,
+    hostname: Arc<String>,
     running: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let ssrc = runtime.ssrc;
     let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
     let global_status = UdpSender::new(status_addr, 0, true, iface.as_deref()).ok();
+    let rtcp_out = if rtcp {
+        runtime.cfg.dest.and_then(|mut d| {
+            d.set_port(DEFAULT_RTCP_PORT);
+            UdpSender::new(d, runtime.cfg.ttl, true, iface.as_deref()).ok()
+        })
+    } else {
+        None
+    };
     let stat_addr = {
         let mut a = status_addr;
         a.set_port(DEFAULT_STAT_PORT);
@@ -382,9 +393,17 @@ pub fn spawn_channel(
         .spawn(move || {
             let mut update_counter = 0i32;
             let mut last_dropped = 0u64;
+            let rtcp_start = gps_time_ns();
+            let mut last_rtcp = Instant::now();
             loop {
                 if !running.load(Ordering::Relaxed) {
                     break;
+                }
+                if let Some(out) = &rtcp_out {
+                    if last_rtcp.elapsed() >= Duration::from_secs(1) {
+                        last_rtcp = Instant::now();
+                        send_rtcp(out, &runtime, rtcp_start, hostname.as_str());
+                    }
                 }
                 // 1. Service commands.
                 let mut restart = false;
@@ -516,6 +535,26 @@ fn finish(ssrc: u32, event_tx: &Sender<ChannelEvent>) {
 
 fn fe_snapshot(frontend: &Arc<Mutex<FrontendStatus>>) -> FrontendStatus {
     frontend.lock().unwrap().clone()
+}
+
+/// Send a compound RTCP SR + SDES packet like rtcp.c.
+fn send_rtcp(out: &UdpSender, runtime: &ChannelRuntime, start_gps_ns: u64, hostname: &str) {
+    let sr = RtcpSenderReport {
+        ssrc: runtime.rtp.ssrc,
+        ntp_timestamp: unix_ns_to_ntp(unix_time_ns()),
+        rtp_timestamp: ((gps_time_ns().saturating_sub(start_gps_ns)) / 1_000_000_000) as u32,
+        packet_count: runtime.rtp.seq as u32,
+        byte_count: runtime.rtp.bytes as u32,
+    };
+    let mut packet = gen_sr(&sr, &[]);
+    let cname = format!("radio@{hostname}");
+    packet.extend_from_slice(&gen_sdes(&[
+        (runtime.rtp.ssrc, SdesType::Cname, &cname),
+        (runtime.rtp.ssrc, SdesType::Name, "KA9Q Radio Program"),
+        (runtime.rtp.ssrc, SdesType::Email, "karn@ka9q.net"),
+        (runtime.rtp.ssrc, SdesType::Tool, "KA9Q Radio Program"),
+    ]));
+    let _ = out.send(&packet);
 }
 
 fn send_source_command<F>(tx: &Option<Sender<SourceCommand>>, make: F)

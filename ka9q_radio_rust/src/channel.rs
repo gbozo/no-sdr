@@ -55,6 +55,13 @@ pub enum ChannelCommand {
     SetPllBw(f32),
     SetEnvelope(bool),
     SetThresholdExtend(bool),
+    SetResolutionBw(f32),
+    SetBinCount(i32),
+    SetCrossover(f32),
+    SetSpectrumWindow(crate::dsp::WindowType),
+    SetSpectrumShape(f32),
+    SetSpectrumAvg(i32),
+    SetSpectrumOverlap(f32),
     SetTone(f32),
     SetDeemphTc(f32),
     SetDeemphGainDb(f32),
@@ -241,6 +248,38 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
             StatusType::THRESH_EXTEND => {
                 poll_only = false;
                 cmds.push(ChannelCommand::SetThresholdExtend(t.as_bool()));
+            }
+            StatusType::RESOLUTION_BW => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetResolutionBw(t.as_f32().abs()));
+            }
+            StatusType::BIN_COUNT => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetBinCount(t.as_i32().max(0)));
+            }
+            StatusType::CROSSOVER => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetCrossover(t.as_f32().abs()));
+            }
+            StatusType::WINDOW_TYPE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSpectrumWindow(
+                    crate::dsp::WindowType::from_i32(t.as_i32()),
+                ));
+            }
+            StatusType::SPECTRUM_SHAPE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSpectrumShape(t.as_f32().abs()));
+            }
+            StatusType::SPECTRUM_AVG => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSpectrumAvg(t.as_i32().max(1)));
+            }
+            StatusType::SPECTRUM_OVERLAP => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSpectrumOverlap(
+                    t.as_f32().clamp(0.0, 0.95),
+                ));
             }
             StatusType::PL_TONE => {
                 poll_only = false;
@@ -740,44 +779,97 @@ impl ChannelRuntime {
         Ok(Some(block.samples))
     }
 
-    /// Encode and transmit one demodulated block.
+    /// Encode and transmit one demodulated block, splitting it into RTP
+    /// packets of at most `BYTES_PER_PKT` like audio.c's `send_output()`.
     pub fn send(&mut self, samples: &[f32], silent: bool) -> Result<()> {
         let Some(out) = &self.out else {
             return Ok(());
         };
-        let channels = self.demod_channels();
-        let frames = samples.len() / channels.max(1) as usize;
+        let channels = self.demod_channels().max(1) as usize;
+        let frames = samples.len() / channels;
         if frames == 0 {
             return Ok(());
         }
+        // RTP marker marks the first packet after a muted/silent period.
+        let mut marker = self.was_silent && !silent;
         let mut payload = Vec::new();
-        let mut timestamp_samples = frames as u32;
-        if self.opus.is_some() {
+        let mut opus = self.opus.take();
+        let mut sent_any = false;
+
+        if let Some(enc) = &mut opus {
             let mut pcm = if let Some(rs) = &mut self.resampler {
                 rs.process(samples)
             } else {
                 samples.to_vec()
             };
             if pcm.is_empty() {
-                pcm = vec![0.0; self.opus_channels as usize * 960];
+                pcm = vec![0.0; self.opus_channels.max(1) as usize * 960];
             }
-            let mut opus = self.opus.take().expect("opus encoder");
-            opus.encode(&mut pcm, &mut payload)?;
-            self.opus = Some(opus);
-            timestamp_samples = (pcm.len() / self.opus_channels.max(1) as usize) as u32;
+            let och = self.opus_channels.max(1) as usize;
+            let total = pcm.len() / och;
+            // Legal Opus frame sizes at 48 kHz, in samples.
+            const OPUS_FRAMES: [usize; 7] = [120, 240, 480, 960, 1920, 2880, 5760];
+            let mut pos = 0usize;
+            while pos < total {
+                let remaining = total - pos;
+                let chunk = OPUS_FRAMES
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&n| n <= remaining)
+                    .unwrap_or(remaining);
+                if chunk == 0 {
+                    break;
+                }
+                let end = (pos + chunk) * och;
+                enc.encode(&pcm[pos * och..end], &mut payload)?;
+                if !payload.is_empty() {
+                    self.rtp
+                        .packet(&payload, chunk as u32, marker, &mut self.data_packet);
+                    marker = false;
+                    if let Err(e) = out.send(&self.data_packet) {
+                        self.errors += 1;
+                    } else {
+                        self.packets += 1;
+                        sent_any = true;
+                    }
+                }
+                pos += chunk;
+            }
         } else {
-            encode_pcm(samples, self.cfg.encoding, &mut payload);
+            let encoding = self.cfg.encoding;
+            // BYTES_PER_PKT in audio.c is 1440.
+            let max_frames = match encoding {
+                Encoding::S16Le | Encoding::S16Be | Encoding::F16Le | Encoding::F16Be => {
+                    (1440 / (2 * channels)).max(1)
+                }
+                Encoding::F32Le | Encoding::F32Be => (1440 / (4 * channels)).max(1),
+                Encoding::MuLaw | Encoding::ALaw => (1440 / channels).max(1),
+                _ => frames.max(1),
+            };
+            let mut pos = 0usize;
+            while pos < frames {
+                let chunk = max_frames.min(frames - pos);
+                let start = pos * channels;
+                let end = (pos + chunk) * channels;
+                encode_pcm(&samples[start..end], encoding, &mut payload);
+                if !payload.is_empty() {
+                    self.rtp
+                        .packet(&payload, chunk as u32, marker, &mut self.data_packet);
+                    marker = false;
+                    if let Err(e) = out.send(&self.data_packet) {
+                        self.errors += 1;
+                    } else {
+                        self.packets += 1;
+                        sent_any = true;
+                    }
+                }
+                pos += chunk;
+            }
         }
-        // RTP marker marks the first packet after a muted/silent period.
-        let marker = self.was_silent && !silent;
+        self.opus = opus;
         self.was_silent = silent;
-        self.rtp
-            .packet(&payload, timestamp_samples, marker, &mut self.data_packet);
-        if let Err(e) = out.send(&self.data_packet) {
-            self.errors += 1;
-            return Err(Error::Io(e));
-        }
-        self.packets += 1;
+        let _ = sent_any;
         Ok(())
     }
 
@@ -1015,6 +1107,34 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetThresholdExtend(v) => {
                 self.cfg.threshold_extend = v;
+                return true;
+            }
+            ChannelCommand::SetResolutionBw(v) => {
+                self.cfg.spectrum_rbw = v;
+                return true;
+            }
+            ChannelCommand::SetBinCount(v) => {
+                self.cfg.spectrum_bin_count = v;
+                return true;
+            }
+            ChannelCommand::SetCrossover(v) => {
+                self.cfg.spectrum_crossover = v;
+                return true;
+            }
+            ChannelCommand::SetSpectrumWindow(v) => {
+                self.cfg.spectrum_window = v;
+                return true;
+            }
+            ChannelCommand::SetSpectrumShape(v) => {
+                self.cfg.spectrum_shape = v;
+                return true;
+            }
+            ChannelCommand::SetSpectrumAvg(v) => {
+                self.cfg.spectrum_avg = v.max(1);
+                return true;
+            }
+            ChannelCommand::SetSpectrumOverlap(v) => {
+                self.cfg.spectrum_overlap = v;
                 return true;
             }
             ChannelCommand::SetTone(v) => {
