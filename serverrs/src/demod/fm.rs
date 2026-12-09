@@ -947,6 +947,12 @@ impl Demodulator for FmStereoDemod {
         self.pilot_detected
     }
 
+    fn stereo_detected(&self) -> bool {
+        // Use the live blend, not just the pilot flag: a detected but very
+        // weak pilot still produces (almost) mono audio.
+        self.blend_factor > 0.01
+    }
+
     fn set_deemphasis(&mut self, us: f64) {
         self.deemph_tau = (us * 1e-6).clamp(10e-6, 200e-6);
         if self.sample_rate > 0.0 {
@@ -1027,6 +1033,7 @@ mod tests {
         assert_eq!(out.len(), (n / 5) * 2);
         assert!(d.pilot_detected(), "pilot not detected");
         assert!(d.is_stereo(), "stereo blend {}", d.blend_factor());
+        assert!(d.stereo_detected(), "stereo_detected false with pilot");
 
         // Check separation using Goertzel-like correlation on the last second
         // (integer number of cycles for both tones → orthogonal).

@@ -311,6 +311,12 @@ impl Demodulator for CquamDemod {
     fn set_agc_enabled(&mut self, enabled: bool) {
         self.agc.set_enabled(enabled);
     }
+
+    fn stereo_detected(&self) -> bool {
+        // C-QUAM has no blend; only report stereo while the 25 Hz pilot PLL
+        // is actually locked, otherwise L/R are decorrelated noise.
+        self.is_locked()
+    }
 }
 
 impl CquamDemod {
@@ -372,6 +378,7 @@ mod tests {
         }
         assert_eq!(out.len(), 2 * 150 * chunk);
         assert!(d.lock_level() > 0.5, "lock={}", d.lock_level());
+        assert!(d.stereo_detected(), "stereo_detected false while locked");
         assert!(out.iter().all(|x| x.is_finite()));
     }
 

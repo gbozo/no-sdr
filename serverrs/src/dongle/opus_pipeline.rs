@@ -271,12 +271,14 @@ impl OpusPipeline {
             }
         }
 
-        let demod_is_stereo = self.mode == "wfm" || self.mode == "am-stereo";
-        let demod_frames = if demod_is_stereo {
-            written / 2
-        } else {
-            written
-        };
+        // Stereo-capable modes always emit interleaved L/R from the
+        // demodulator. Whether we actually encode stereo depends on the live
+        // pilot/lock: a WFM channel with no 19 kHz pilot (or an unlocked
+        // C-QUAM carrier) must stay mono, otherwise the client sees 2ch and
+        // reports fake stereo plus decorrelated L/R noise.
+        let stereo_output = self.mode == "wfm" || self.mode == "am-stereo";
+        let stereo_locked = stereo_output && self.demodulator.stereo_detected();
+        let demod_frames = if stereo_output { written / 2 } else { written };
 
         // Stereo/mono encoder hysteresis.
         if !self.stereo_enabled {
@@ -287,7 +289,7 @@ impl OpusPipeline {
                 self.apply_encoder_channels(1);
             }
         } else {
-            let need_channels = if demod_is_stereo { 2 } else { 1 };
+            let need_channels = if stereo_locked { 2 } else { 1 };
             if need_channels != self.channels {
                 if self.pending_channels != need_channels {
                     self.pending_channels = need_channels;
@@ -311,7 +313,7 @@ impl OpusPipeline {
         // demodulator output directly; only an actual conversion uses scratch.
         // `rate_buf` is moved out while borrowed so the capture ring below can
         // still be written through `&mut self`.
-        let needs_convert = self.decim_factor != 1 || (demod_is_stereo && self.channels == 1);
+        let needs_convert = self.decim_factor != 1 || (stereo_output && self.channels == 1);
         let mut scratch = if needs_convert {
             Some(std::mem::take(&mut self.rate_buf))
         } else {
@@ -327,13 +329,13 @@ impl OpusPipeline {
             } else if self.decim_factor > 1 {
                 let out_frames = demod_frames / self.decim_factor;
                 buf.reserve(out_frames * self.channels);
-                if demod_is_stereo && self.channels == 2 {
+                if stereo_output && self.channels == 2 {
                     for i in 0..out_frames {
                         let src = i * self.decim_factor * 2;
                         buf.push(audio[src]);
                         buf.push(audio[src + 1]);
                     }
-                } else if demod_is_stereo && self.channels == 1 {
+                } else if stereo_output && self.channels == 1 {
                     for i in 0..out_frames {
                         let src = i * self.decim_factor * 2;
                         buf.push((audio[src] + audio[src + 1]) * 0.5);
@@ -373,7 +375,7 @@ impl OpusPipeline {
         // frequency fades in. This makes the join through the 60 ms encoder
         // look like a crossfade instead of a step.
         if !audio_for_opus.is_empty() {
-            let ch = if demod_is_stereo && self.channels == 2 {
+            let ch = if stereo_output && self.channels == 2 {
                 2
             } else {
                 1
@@ -420,7 +422,7 @@ impl OpusPipeline {
         self.capture_chans = self.channels;
         let cap = self.capture_cap;
         let mut pos = self.capture_pos;
-        if demod_is_stereo && self.channels == 2 {
+        if stereo_output && self.channels == 2 {
             let frames = out_len / 2;
             for i in 0..frames {
                 self.capture_ring[pos] = (audio_for_opus[i * 2] + audio_for_opus[i * 2 + 1]) * 0.5;
@@ -490,10 +492,15 @@ impl OpusPipeline {
             anyhow::anyhow!("opus_pipeline: demod init failed for mode {mode:?}: {e}")
         })?;
 
-        let mut new_channels = channels_for_mode(mode);
-        if !self.stereo_enabled {
-            new_channels = 1;
-        }
+        // A freshly built demodulator has no pilot lock yet, so start mono and
+        // let the hysteresis in `process` promote to stereo once the pilot is
+        // present. This avoids a brief fake-stereo flash on a mode change.
+        let new_channels =
+            if self.stereo_enabled && channels_for_mode(mode) == 2 && new_demod.stereo_detected() {
+                2
+            } else {
+                1
+            };
         if new_channels != self.channels {
             let bitrate = bitrate_for_quality(&self.quality, new_channels);
             if let Some(enc) = self.encoder.as_mut() {

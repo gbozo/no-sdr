@@ -58,6 +58,12 @@ pub trait Demodulator: Send {
     fn pilot_detected(&self) -> bool {
         false
     }
+    /// Whether the demodulator currently has a stereo signal (FM 19 kHz pilot
+    /// or C-QUAM 25 Hz pilot lock). Unlike `channels_for_mode`, this reflects
+    /// the live signal, so a stereo-capable mode with no pilot stays mono.
+    fn stereo_detected(&self) -> bool {
+        false
+    }
 }
 
 /// Polynomial approximation of `atan2(y, x)` matching the Go/TypeScript version.
