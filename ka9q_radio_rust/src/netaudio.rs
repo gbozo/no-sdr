@@ -13,13 +13,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::audio::{decode_pcm, OpusDecoder};
-use crate::multicast::{join_group, UdpReceiver};
+use crate::multicast::{join_group, join_ssm, set_multicast_all, UdpReceiver};
 use crate::rtp::{Encoding, PayloadInfo, PayloadMap, RtpHeader, RtpReceiver, RTP_MIN_SIZE};
 use crate::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
 use crate::{Error, Result, DEFAULT_STAT_PORT, PKTSIZE};
 
 #[derive(Debug, Clone)]
 pub struct AudioPacket {
+    pub source: SocketAddr,
     pub ssrc: u32,
     pub payload_type: u8,
     pub sequence: u16,
@@ -75,10 +76,33 @@ impl AudioStream {
         rate: u32,
         channels: u8,
     ) -> Result<Self> {
-        let recv = UdpReceiver::join(dest, iface)?;
+        Self::join_with_status_source(dest, status_group, None, iface, rate, channels)
+    }
+
+    /// Join a data stream and optional status group, optionally restricted to
+    /// a source address with kernel SSM.
+    pub fn join_with_status_source(
+        dest: SocketAddr,
+        status_group: Option<SocketAddr>,
+        source: Option<IpAddr>,
+        iface: Option<&str>,
+        rate: u32,
+        channels: u8,
+    ) -> Result<Self> {
+        let local = match dest {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), dest.port()),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), dest.port()),
+        };
+        let recv = UdpReceiver::bind_source(
+            local,
+            dest.ip().is_multicast().then_some(dest),
+            source,
+            iface,
+        )?;
+        let _ = set_multicast_all(recv.socket(), false);
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
         let status = if dest.port() != DEFAULT_STAT_PORT || status_group.is_some() {
-            open_status(dest, status_group, iface)
+            open_status(dest, status_group, source, iface)
         } else {
             None
         };
@@ -87,8 +111,9 @@ impl AudioStream {
 
     pub fn bind(local: SocketAddr, iface: Option<&str>, rate: u32, channels: u8) -> Result<Self> {
         let recv = UdpReceiver::bind(local, None, iface)?;
+        let _ = set_multicast_all(recv.socket(), false);
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
-        let status = open_status(local, None, iface);
+        let status = open_status(local, None, None, iface);
         Ok(Self::from_receiver(recv, status, rate, channels))
     }
 
@@ -183,7 +208,7 @@ impl AudioStream {
     /// Receive one RTP packet and decode it.  Returns `None` on timeout.
     pub fn recv(&mut self) -> Result<Option<AudioPacket>> {
         let mut buf = [0u8; PKTSIZE];
-        let (n, _src) = match self.recv.recv(&mut buf) {
+        let (n, src) = match self.recv.recv(&mut buf) {
             Ok(v) => v,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -272,6 +297,7 @@ impl AudioStream {
         // `rtp.drops` is cumulative, not a per-packet delta.
         self.drops = self.rtp.drops;
         Ok(Some(AudioPacket {
+            source: src,
             ssrc: h.ssrc,
             payload_type: h.payload_type,
             sequence: h.seq,
@@ -307,6 +333,7 @@ impl AudioStream {
 fn open_status(
     dest: SocketAddr,
     status_group: Option<SocketAddr>,
+    source: Option<IpAddr>,
     iface: Option<&str>,
 ) -> Option<UdpReceiver> {
     let local = match dest {
@@ -314,25 +341,43 @@ fn open_status(
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_STAT_PORT),
     };
     let recv = UdpReceiver::bind(local, None, iface).ok()?;
+    let _ = set_multicast_all(recv.socket(), false);
     // One socket can join both the channel's data group and the configured
     // status group, avoiding SO_REUSEPORT delivery ambiguity on port 5006.
     if dest.ip().is_multicast() {
-        let _ = join_group(
+        join_one(
             recv.socket(),
             SocketAddr::new(dest.ip(), DEFAULT_STAT_PORT),
+            source,
             iface,
         );
     }
     if let Some(group) = status_group {
         let group = SocketAddr::new(group.ip(), DEFAULT_STAT_PORT);
-        if group.ip().is_multicast() {
-            let _ = join_group(recv.socket(), group, iface);
-        }
+        join_one(recv.socket(), group, source, iface);
     }
     // Never let status polling stall the audio path.
     let _ = recv.set_read_timeout(Some(Duration::from_millis(1)));
     let _ = recv.socket().set_nonblocking(true);
     Some(recv)
+}
+
+fn join_one(
+    socket: &std::net::UdpSocket,
+    group: SocketAddr,
+    source: Option<IpAddr>,
+    iface: Option<&str>,
+) {
+    if !group.ip().is_multicast() {
+        return;
+    }
+    let ssm = match (group, source) {
+        (SocketAddr::V4(a), Some(IpAddr::V4(s))) => join_ssm(socket, *a.ip(), s, iface).is_ok(),
+        _ => false,
+    };
+    if !ssm {
+        let _ = join_group(socket, group, iface);
+    }
 }
 
 /// Remove RTP padding bytes from the end of a payload (RFC 3550 §5.1).

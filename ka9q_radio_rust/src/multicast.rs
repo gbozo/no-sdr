@@ -201,6 +201,34 @@ impl UdpReceiver {
     }
 }
 
+/// Disable Linux's `IP_MULTICAST_ALL` so a socket only receives multicast
+/// groups it has explicitly joined, instead of every group joined by any
+/// socket on the host.  No-op on non-Linux platforms.
+pub fn set_multicast_all<T: AsRawFd>(socket: &T, enabled: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let value: libc::c_int = enabled as libc::c_int;
+        let fd = socket.as_raw_fd();
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_ALL,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, enabled);
+    }
+    Ok(())
+}
+
 /// Set the multicast egress interface.
 pub fn set_multicast_interface(
     socket: &UdpSocket,

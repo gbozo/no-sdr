@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::modes::make_maddr;
-use ka9q_radio::multicast::{parse_dest, UdpReceiver, UdpSender};
+use ka9q_radio::multicast::{parse_dest, set_multicast_all, UdpReceiver, UdpSender};
 use ka9q_radio::status::{
-    decode_status, get_ssrc, ChannelStatus, Encoder, FrontendStatus, PacketType, StatusType,
+    decode_status, get_ssrc, ChannelStatus, Encoder, FrontendStatus, PacketType, StatusType, Tlv,
     TlvIter,
 };
-use ka9q_radio::util::gps_time_ns;
+use ka9q_radio::util::unix_time_ns;
 use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, GPS_EPOCH_UNIX, PKTSIZE};
 
 fn usage() {
@@ -33,10 +33,10 @@ fn usage() {
            -i, --interval SEC    poll interval (default 1; 0 = passive)\n\
            -o, --source NAME     only accept status from this source\n\
            -t, --stdin           decode one packet from stdin\n\
-           -n, --newline         accepted for C compatibility\n\
-           -R, --retries N       accepted for C compatibility\n\
+           -n, --newline         one TLV per line (otherwise compact)\n\
+           -R, --retries N       retry name resolution N times\n\
            -v, --verbose         diagnostics and poll events\n\
-           --raw                 dump each TLV instead of the summary line\n",
+           --raw                 dump TLVs instead of the summary line\n",
         ka9q_radio::VERSION
     );
 }
@@ -54,8 +54,8 @@ fn main() {
     let mut source = None;
     let mut verbose = 0u8;
     let mut stdin_mode = false;
-    let mut _newline = false;
-    let mut _retries = 0i32;
+    let mut newline = false;
+    let mut retries = 0i32;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -105,8 +105,8 @@ fn main() {
             "-c" | "--count" => count = need().parse().unwrap_or(2),
             "-i" | "--interval" => interval = need().parse::<f64>().unwrap_or(1.0).abs(),
             "-o" | "--source" => source = Some(need()),
-            "-n" | "--newline" => _newline = true,
-            "-R" | "--retries" => _retries = need().parse::<i32>().unwrap_or(0).abs(),
+            "-n" | "--newline" => newline = true,
+            "-R" | "--retries" => retries = need().parse::<i32>().unwrap_or(0).abs(),
             "-l" | "--locale" => {
                 let _ = need();
             }
@@ -135,7 +135,7 @@ fn main() {
         }
     }
     if stdin_mode {
-        decode_stdin();
+        decode_stdin(newline);
         return;
     }
     if all {
@@ -146,13 +146,25 @@ fn main() {
         interval = interval.min(1.0);
     }
     let spec = status.unwrap_or_else(|| "radiod.local".into());
-    let group = match parse_dest(&spec, DEFAULT_MCAST_PORT) {
-        Ok(g) => g,
-        Err(_) => SocketAddr::new(
+    let mut resolved = None;
+    for attempt in 0..=retries {
+        match parse_dest(&spec, DEFAULT_MCAST_PORT) {
+            Ok(g) => {
+                resolved = Some(g);
+                break;
+            }
+            Err(_) if attempt < retries => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break,
+        }
+    }
+    let group = resolved.unwrap_or_else(|| {
+        SocketAddr::new(
             std::net::Ipv4Addr::from(make_maddr(&spec)).into(),
             DEFAULT_MCAST_PORT,
-        ),
-    };
+        )
+    });
     let source_addr = source
         .as_deref()
         .and_then(|s| parse_dest(s, 0).ok().or_else(|| s.parse().ok()));
@@ -188,6 +200,7 @@ fn main() {
             .then(|| SocketAddr::new(group.ip(), port));
         match UdpReceiver::bind_source(local, join, source_ip, iface.as_deref()) {
             Ok(r) => {
+                let _ = set_multicast_all(r.socket(), false);
                 let _ = r.set_read_timeout(Some(timeout));
                 sockets.push(r);
             }
@@ -254,6 +267,7 @@ fn main() {
                     &buf[..n],
                     src,
                     raw,
+                    newline,
                     &mut seen,
                     count,
                     source_ip,
@@ -273,6 +287,7 @@ fn main() {
                         &buf[..n],
                         src,
                         raw,
+                        newline,
                         &mut seen,
                         count,
                         source_ip,
@@ -295,6 +310,7 @@ fn process_packet(
     buf: &[u8],
     src: SocketAddr,
     raw: bool,
+    newline: bool,
     seen: &mut i64,
     count: i64,
     source_ip: Option<IpAddr>,
@@ -328,9 +344,14 @@ fn process_packet(
             PacketType::Command => "CMD",
         })
         .unwrap_or("?");
-    println!("{} {} {}", format_gpstime(gps_time_ns() as i64), src, cr);
-    if raw {
-        print_tlvs(&buf[1..]);
+    let unix_ns = if ch.clocktime != 0 {
+        normalize_packet_time(ch.clocktime)
+    } else {
+        unix_time_ns() as i64
+    };
+    println!("{} {} {}", format_unix_time(unix_ns), src, cr);
+    if raw || newline {
+        print_tlvs(&buf[1..], newline);
     } else {
         println!(
             "  {} {:.6} MHz {} bw {:.0}..{:.0} out {} Hz {}",
@@ -366,7 +387,7 @@ fn send_poll(sender: &UdpSender, dests: &[SocketAddr], ssrc: u32, tag: u32) {
     }
 }
 
-fn decode_stdin() {
+fn decode_stdin(newline: bool) {
     let mut buf = vec![0u8; PKTSIZE];
     let n = std::io::stdin().read(&mut buf).unwrap_or(0);
     if n == 0 {
@@ -378,39 +399,167 @@ fn decode_stdin() {
         "CMD"
     };
     println!(" {cr}");
-    print_tlvs(&buf[1..n]);
+    print_tlvs(&buf[1..n], newline);
 }
 
-fn print_tlvs(data: &[u8]) {
+fn print_tlvs(data: &[u8], newline: bool) {
+    let mut compact = String::new();
     for t in TlvIter::new(data) {
         let name = StatusType::from_u8(t.ty)
             .map(|x| x.as_str().to_string())
             .unwrap_or_else(|| format!("type{}", t.ty));
-        let val = if t.value.len() <= 8 {
-            format!("{} ({} bytes)", t.as_u64(), t.value.len())
-        } else if let Some(s) = t.as_str() {
-            format!("{s:?}")
+        let val = StatusType::from_u8(t.ty)
+            .map(|ty| format_tlv_value(ty, &t))
+            .unwrap_or_else(|| default_tlv_value(&t));
+        if newline {
+            println!("  {:<22} {val}", name);
         } else {
-            format!("{} bytes", t.value.len())
-        };
-        println!("  {:<22} {val}", name);
+            compact.push_str(&format!(" {name}={val}"));
+        }
+    }
+    if !newline {
+        println!("{compact}");
     }
 }
 
-/// Format GPS nanoseconds as the C `format_gpstime()` string:
+fn format_tlv_value(ty: StatusType, t: &Tlv<'_>) -> String {
+    use StatusType::*;
+    if matches!(ty, DESCRIPTION | PRESET) {
+        return t
+            .as_str()
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_else(|| default_tlv_value(t));
+    }
+    if matches!(
+        ty,
+        STATUS_DEST_SOCKET | OUTPUT_DATA_DEST_SOCKET | OUTPUT_DATA_SOURCE_SOCKET
+    ) {
+        return t
+            .as_socket()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| default_tlv_value(t));
+    }
+    if matches!(
+        ty,
+        CALIBRATE
+            | FIRST_LO_FREQUENCY
+            | RADIO_FREQUENCY
+            | SECOND_LO_FREQUENCY
+            | SHIFT_FREQUENCY
+            | SWEEP_RATE
+            | SWEEP_DURATION
+            | SWEEP_PERIOD
+            | SWEEP_START
+    ) {
+        return format!("{:.6}", t.as_f64());
+    }
+    if matches!(
+        ty,
+        RF_GAIN
+            | RF_ATTEN
+            | RF_LEVEL_CAL
+            | IQ_IMBALANCE
+            | IQ_PHASE
+            | FE_LOW_EDGE
+            | FE_HIGH_EDGE
+            | IF_POWER
+            | NOISE_DENSITY
+            | BASEBAND_POWER
+            | KAISER_BETA
+            | LOW_EDGE
+            | HIGH_EDGE
+            | FREQ_OFFSET
+            | PLL_PHASE
+            | PLL_BW
+            | PLL_SNR
+            | AGC_HANGTIME
+            | AGC_THRESHOLD
+            | AGC_RECOVERY_RATE
+            | GAIN
+            | HEADROOM
+            | SQUELCH_OPEN
+            | SQUELCH_CLOSE
+            | FM_SNR
+            | PEAK_DEVIATION
+            | PL_TONE
+            | PL_DEVIATION
+            | DEEMPH_TC
+            | DEEMPH_GAIN
+            | OUTPUT_LEVEL
+            | RESOLUTION_BW
+            | CROSSOVER
+            | SPECTRUM_SHAPE
+            | NOISE_BW
+            | SPECTRUM_OVERLAP
+            | SPECTRUM_BASE
+            | SPECTRUM_STEP
+    ) {
+        return format!("{:.3}", t.as_f32());
+    }
+    if matches!(
+        ty,
+        FE_ISREAL
+            | DIRECT_CONVERSION
+            | RF_AGC
+            | PLL_ENABLE
+            | PLL_LOCK
+            | PLL_SQUARE
+            | ENVELOPE
+            | AGC_ENABLE
+            | INDEPENDENT_SIDEBAND
+            | SNR_SQUELCH
+            | THRESH_EXTEND
+            | OPUS_DTX
+            | LOCK
+    ) {
+        return format!("{}", t.as_bool());
+    }
+    if matches!(ty, BIN_DATA) {
+        return format!("{} floats", t.value.len() / 4);
+    }
+    if matches!(ty, BIN_BYTE_DATA) {
+        return format!("{} bytes", t.value.len());
+    }
+    default_tlv_value(t)
+}
+
+fn default_tlv_value(t: &Tlv<'_>) -> String {
+    if t.value.len() <= 8 {
+        format!("{} ({} bytes)", t.as_u64(), t.value.len())
+    } else if let Some(s) = t.as_str() {
+        format!("{s:?}")
+    } else {
+        format!("{} bytes", t.value.len())
+    }
+}
+
+/// Convert a packet GPS time to Unix nanoseconds, accepting both the Rust
+/// project convention (Unix + GPS epoch) and C radiod's GPS epoch offset.
+fn normalize_packet_time(gps_ns: i64) -> i64 {
+    let epoch = GPS_EPOCH_UNIX.saturating_mul(1_000_000_000);
+    let now = unix_time_ns() as i64;
+    let rust = gps_ns.saturating_sub(epoch);
+    let c = gps_ns.saturating_add(epoch).saturating_sub(18_000_000_000);
+    if (rust - now).abs() <= (c - now).abs() {
+        rust
+    } else {
+        c
+    }
+}
+
+/// Format Unix nanoseconds as the C `format_gpstime()` string:
 /// `Thu Dec 10 2026 00:30:00.123456 UTC`.
-fn format_gpstime(gps_ns: i64) -> String {
+fn format_unix_time(unix_ns: i64) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let unix_ns = gps_ns.saturating_sub(GPS_EPOCH_UNIX.saturating_mul(1_000_000_000));
     let secs = unix_ns.div_euclid(1_000_000_000);
     let usec = (unix_ns.rem_euclid(1_000_000_000) / 1000) as u32;
     let t = secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::gmtime_r(&t as *const libc::time_t, &mut tm) }.is_null() {
-        return format!("{gps_ns}");
+        return format!("{unix_ns}");
     }
     let wday = (tm.tm_wday.clamp(0, 6)) as usize;
     let mon = (tm.tm_mon.clamp(0, 11)) as usize;

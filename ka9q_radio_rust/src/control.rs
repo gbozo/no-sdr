@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Dictionary;
 use crate::modes::{make_maddr, ChannelConfig};
-use crate::multicast::{parse_dest, set_multicast_interface, UdpReceiver};
+use crate::multicast::{parse_dest, set_multicast_all, set_multicast_interface, UdpReceiver};
 use crate::rtp::Encoding;
 use crate::status::{
     decode_status, ChannelStatus, DemodType, Encoder, FrontendStatus, PacketType, StatusType,
@@ -73,6 +73,7 @@ impl ControlClient {
             source,
             iface,
         )?;
+        let _ = set_multicast_all(listen.socket(), false);
         listen.set_read_timeout(Some(Duration::from_millis(250)))?;
         let _ = set_multicast_interface(&cmd, group, iface);
         // The C tools resolve the status group with DEFAULT_STAT_PORT (5006),
@@ -96,6 +97,7 @@ impl ControlClient {
             UdpReceiver::bind_source(status_local, status_group, source, iface)
                 .ok()
                 .map(|r| {
+                    let _ = set_multicast_all(r.socket(), false);
                     let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
                     r
                 })

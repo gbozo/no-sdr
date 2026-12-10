@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::{parse_ssrc, ControlClient};
 use ka9q_radio::modes::make_maddr;
-use ka9q_radio::multicast::UdpReceiver;
+use ka9q_radio::multicast::{set_multicast_all, UdpReceiver};
 use ka9q_radio::status::{
     decode_status, ChannelStatus, DemodType, FrontendStatus, PacketType, StatusType,
 };
@@ -584,6 +584,7 @@ fn run_legacy(args: LegacyArgs) -> Result<(), String> {
     let mut sockets = vec![recv_ctl];
     sockets.extend(recv_chan);
     for r in &sockets {
+        let _ = set_multicast_all(r.socket(), false);
         let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
     }
     let mut out: Box<dyn Write> = match &args.csv {

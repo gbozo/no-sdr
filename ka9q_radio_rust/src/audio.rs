@@ -351,12 +351,34 @@ impl WavWriter {
         sample_rate: u32,
         center_hz: i64,
     ) -> io::Result<Self> {
+        Self::create_with_auxi_at(
+            path,
+            channels,
+            sample_rate,
+            center_hz,
+            unix_time_ns() as i64,
+        )
+    }
+
+    /// Like [`create_with_auxi`](Self::create_with_auxi) with an explicit
+    /// start time (Unix nanoseconds) so the filename and auxi chunk agree.
+    pub fn create_with_auxi_at(
+        path: impl AsRef<Path>,
+        channels: u16,
+        sample_rate: u32,
+        center_hz: i64,
+        start_unix_ns: i64,
+    ) -> io::Result<Self> {
         Self::create_inner(
             path,
             channels,
             sample_rate,
-            Some((center_hz, unix_time_ns() as i64)),
+            Some((center_hz, start_unix_ns)),
         )
+    }
+
+    pub fn data_bytes(&self) -> u64 {
+        self.data_bytes
     }
 
     fn create_inner(
