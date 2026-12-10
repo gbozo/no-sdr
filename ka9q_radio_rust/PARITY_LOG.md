@@ -97,6 +97,8 @@ Working rules for this pass:
 - `ee2780b` front-end read retry + status interval.
 - `e226d06` opus tool defaults, pcmcat latch, pipe mixing.
 - `8efa0b8` multicast TTL, status ports, dynamic groups.
+- `cec7bdc` Ogg gap padding + unicast polls.
+- `8b486be` real WFM mono, PT sync, in-place commands, ISB.
 
 ## Open items
 
@@ -104,8 +106,8 @@ Working rules for this pass:
    exposed via extension TLVs; full ISO databases, TMC decryption, RDS2/UCS-2
    and a standalone `rdsd` remain.
 2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
-   not used by the single-input filter, and `advertise`/`dns`/`static` have no
-   Avahi consumer.
+   not used by the single-input filter.  `advertise`/`dns`/`static` are wired
+   to the Avahi helper, with static mode requiring write access to /etc/avahi.
 3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump/opusd/opussend
    now cover the main C flows, including RTCP/SAP/Avahi, TTL defaults, pipe
    mixing, exact payloads and deterministic control selection. Remaining:
