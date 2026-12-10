@@ -13,7 +13,7 @@ programs:
 | `radiod` | Multichannel downconverter/demodulator daemon |
 | `control` | Tune/configure channels, interactive and one-shot |
 | `monitor` | Receive/record an audio RTP stream (WAV, stdout, or `--exec` player) |
-| `pcmrecord` | Record PCM/Opus RTP to WAV, raw stdout, or a child process |
+| `pcmrecord` | Record PCM/Opus RTP to WAV, Ogg Opus, raw stdout, or a child process |
 | `pcmcat` | Pipe an RTP PCM stream to stdout or a player |
 | `pcmsend` | Send a WAV file as PCM over RTP |
 | `opussend` | Send a WAV file as Opus over RTP |

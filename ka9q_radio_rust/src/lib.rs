@@ -26,6 +26,7 @@ pub mod frontend;
 pub mod modes;
 pub mod multicast;
 pub mod netaudio;
+pub mod oggopus;
 pub mod pipeline;
 pub mod radiod;
 pub mod rawdecoders;

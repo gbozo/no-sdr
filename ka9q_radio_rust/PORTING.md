@@ -46,7 +46,7 @@ tracks where each subsystem lives in the Rust port and what remains.
 |-----------|------|--------|
 | `control` | `src/bin/control.rs` | Tune, mode, filters, squelch, gain, encoding, interactive mode |
 | `monitor` | `src/bin/monitor.rs` | WAV/stdout/`--exec` player |
-| `pcmrecord` | `src/bin/pcmrecord.rs` | WAV/stdout/exec |
+| `pcmrecord` | `src/bin/pcmrecord.rs` | WAV/Ogg Opus/stdout/exec |
 | `pcmcat` | `src/bin/pcmcat.rs` | stdout/exec |
 | `pcmsend` | `src/bin/pcmsend.rs` | WAV → RTP |
 | `opussend` | `src/bin/opussend.rs` | WAV → Opus RTP |
@@ -62,6 +62,12 @@ tracks where each subsystem lives in the Rust port and what remains.
 | `jt-decoded`, `wd-record` | `src/bin/decoderd.rs` | Native FT8/FT4/FST4/Q65/JT65/JT9/WSPR/MSK144 decoding from PCM RTP; helper aliases are not needed |
 | `rdsd`, `stereod` | — | RDS/stereo DSP exists inside `radiod`; standalone daemons are not needed for the native path |
 | `pcmspawn` | covered by `pcmcat --exec` / `pcmrecord --exec` | Functional equivalent |
+
+`pcmrecord --ogg` muxes the exact RTP Opus payloads into Ogg Opus
+(`OpusHead`/`OpusTags`, 48 kHz granule positions, `.opus` names and
+segmentation).  Non-Opus streams still use the decoded-WAV path, which keeps
+the SDR Console `auxi` chunk.  A pre-skip of zero is used because a live
+capture starts mid-stream; some validators warn about a low pre-skip.
 
 ## Wire compatibility
 

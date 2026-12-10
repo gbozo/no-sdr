@@ -7,6 +7,9 @@
 //! channel count and encoding, so the receiver joins that group as well and
 //! updates its payload table whenever a beacon arrives.  This mirrors
 //! `process_status()`/`add_pt()` in the C `pcmrecord`/`monitor` tools.
+//!
+//! [`AudioStream::raw_payload`] keeps the exact RTP payloads (and skips Opus
+//! decoding) so `pcmrecord --ogg` can record a lossless Ogg Opus stream.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -28,8 +31,12 @@ pub struct AudioPacket {
     pub marker: bool,
     pub rate: u32,
     pub channels: u8,
+    pub encoding: Encoding,
     pub samples: Vec<f32>,
     pub payload_len: usize,
+    /// Exact RTP payload (padding stripped).  Only populated when
+    /// [`AudioStream::raw_payload`] is enabled; otherwise empty.
+    pub payload: Vec<u8>,
     /// Missing input samples before this packet, from an RTP timestamp jump.
     pub gap_samples: u32,
 }
@@ -47,6 +54,10 @@ pub struct AudioStream {
     pub rate: u32,
     pub channels: u8,
     pub encoding: Encoding,
+    /// Capture exact RTP payloads and skip Opus decoding (used by
+    /// `pcmrecord --ogg` so packets can be muxed losslessly).  PCM encodings
+    /// are still decoded so the WAV fallback keeps working.
+    pub raw_payload: bool,
     pub ssrc: u32,
     pub packets: u64,
     pub bytes: u64,
@@ -133,6 +144,7 @@ impl AudioStream {
             rate,
             channels,
             encoding: Encoding::S16Be,
+            raw_payload: false,
             ssrc: 0,
             packets: 0,
             bytes: 0,
@@ -147,6 +159,11 @@ impl AudioStream {
 
     pub fn socket(&self) -> &UdpReceiver {
         &self.recv
+    }
+
+    /// Enable or disable exact-payload capture mode.
+    pub fn set_raw_payload(&mut self, enabled: bool) {
+        self.raw_payload = enabled;
     }
 
     /// Update the payload mapping from a status beacon.
@@ -252,15 +269,37 @@ impl AudioStream {
         if encoding == Encoding::NoEncoding {
             encoding = self.encoding;
         }
-        if encoding == Encoding::Opus || encoding == Encoding::OpusVoip {
+        let opus = matches!(encoding, Encoding::Opus | Encoding::OpusVoip);
+        if opus {
             rate = 48_000;
-            channels = 2;
+            if self.raw_payload {
+                // The status beacon describes the stream mapping, so prefer
+                // it.  Without a beacon, the TOC byte is the authoritative
+                // mono/stereo indication; the payload table default for
+                // PT 111 is stereo even when radiod sends mono.
+                let beacon = self
+                    .status_channels
+                    .get(&h.ssrc)
+                    .map(|status| status.output_channels)
+                    .unwrap_or(0);
+                if (1..=2).contains(&beacon) {
+                    channels = beacon as u8;
+                } else if let Some(toc_channels) = crate::oggopus::opus_packet_channels(payload) {
+                    channels = toc_channels;
+                }
+            } else {
+                channels = 2;
+            }
         }
-        self.rate = rate;
-        self.channels = channels;
-        self.encoding = encoding;
         let mut samples = Vec::new();
+        let mut raw_payload = Vec::new();
+        let spp: u32;
         match encoding {
+            Encoding::Opus | Encoding::OpusVoip if self.raw_payload => {
+                // Leave the Opus packet untouched: the recorded Ogg file is
+                // bit-exact with the RTP payload.
+                spp = crate::oggopus::opus_packet_samples(payload).unwrap_or(0);
+            }
             Encoding::Opus | Encoding::OpusVoip => {
                 if self.decoder_key != (h.payload_type, rate, channels) {
                     match OpusDecoder::new(rate, channels) {
@@ -285,14 +324,27 @@ impl AudioStream {
                         channels = 2;
                     }
                 }
+                spp = if channels > 0 {
+                    (samples.len() / channels as usize) as u32
+                } else {
+                    0
+                };
             }
-            _ => decode_pcm(payload, encoding, &mut samples),
+            _ => {
+                decode_pcm(payload, encoding, &mut samples);
+                spp = if channels > 0 {
+                    (samples.len() / channels as usize) as u32
+                } else {
+                    0
+                };
+            }
         }
-        let spp = if channels > 0 {
-            (samples.len() / channels as usize) as u32
-        } else {
-            0
-        };
+        if self.raw_payload {
+            raw_payload.extend_from_slice(payload);
+        }
+        self.rate = rate;
+        self.channels = channels;
+        self.encoding = encoding;
         let ev = self.rtp.process(&h, payload.len(), spp);
         // `rtp.drops` is cumulative, not a per-packet delta.
         self.drops = self.rtp.drops;
@@ -305,8 +357,10 @@ impl AudioStream {
             marker: h.marker,
             rate,
             channels,
+            encoding,
             samples,
             payload_len: payload.len(),
+            payload: raw_payload,
             gap_samples: ev.samples_skipped,
         }))
     }
