@@ -574,6 +574,11 @@ pub fn spawn_channel(
                                 }
                                 restart = false;
                             }
+                            // Any command packet restarts the self-destruct timer.
+                            if runtime.cfg.lifetime_blocks > 0 {
+                                runtime.lifetime = runtime.cfg.lifetime_blocks;
+                            }
+                            runtime.status_packets += 1;
                             let status = {
                                 let fe = frontend.lock().unwrap();
                                 runtime.status(&fe)
@@ -587,7 +592,6 @@ pub fn spawn_channel(
                                 &stat_addr,
                                 global_status.as_ref(),
                             );
-                            runtime.status_packets += 1;
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -628,10 +632,12 @@ pub fn spawn_channel(
                     Ok(None) => {}
                     Err(e) => eprintln!("channel {ssrc:08x} process: {e}"),
                 }
-                // 3. Periodic status.
+                // 3. Periodic status.  update=0 disables it, and silent
+                // channels do not emit output-stream status.
                 update_counter += 1;
-                if update_counter >= runtime.update.max(1) {
+                if runtime.update > 0 && !runtime.silence && update_counter >= runtime.update {
                     update_counter = 0;
+                    runtime.status_packets += 1;
                     let status = runtime.status(&fe);
                     *status_shared.lock().unwrap() = status.clone();
                     send_status(
@@ -642,7 +648,6 @@ pub fn spawn_channel(
                         &stat_addr,
                         global_status.as_ref(),
                     );
-                    runtime.status_packets += 1;
                 }
                 // 4. Lifetime.
                 if runtime.lifetime > 0 {
@@ -783,23 +788,27 @@ fn send_status(
     global: Option<&UdpSender>,
 ) {
     let fe_packet = encode_channel_status(frontend, status);
-    // C sends channel status from the RTP data socket so consumers see one
-    // (source address, source port, ssrc) session.
-    let sender = runtime.out.as_ref().or(runtime.status_out.as_ref());
-    match reply {
-        Some(dst) => {
-            if let Some(s) = sender {
-                let _ = s.send_to(&fe_packet, &dst);
-            } else if let Some(s) = global {
-                let _ = s.send_to(&fe_packet, &dst);
-            }
+    let send_to = |addr: &SocketAddr| {
+        if let Some(s) = &runtime.out {
+            let _ = s.send_to(&fe_packet, addr);
+        } else if let Some(s) = &runtime.status_out {
+            let _ = s.send_to(&fe_packet, addr);
+        } else if let Some(s) = global {
+            let _ = s.send_to(&fe_packet, addr);
         }
-        None => {
-            if let Some(s) = sender {
-                let _ = s.send_to(&fe_packet, stat_addr);
-            } else if let Some(s) = global {
-                let _ = s.send_to(&fe_packet, stat_addr);
-            }
+    };
+    // Periodic channel status belongs on the channel's data group:5006.
+    // Poll replies go to the same group plus the global metadata group (and
+    // the requester, for clients that listen unicast).
+    if let Some(s) = &runtime.status_out {
+        send_to(&s.dest());
+    } else {
+        send_to(stat_addr);
+    }
+    if reply.is_some() {
+        send_to(stat_addr);
+        if let Some(dst) = reply {
+            send_to(&dst);
         }
     }
 }

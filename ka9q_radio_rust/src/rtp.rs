@@ -645,33 +645,41 @@ pub fn gen_rr(ssrc: u32, rrs: &[RtcpReceiverReport]) -> Vec<u8> {
 
 fn push_rr_body(out: &mut Vec<u8>, rr: &RtcpReceiverReport) {
     out.extend_from_slice(&rr.ssrc.to_be_bytes());
-    out.extend_from_slice(&(rr.lost_packets as u32).to_be_bytes());
+    // RTCP RR uses an 8-bit loss fraction followed by a 24-bit count.
+    out.push(rr.lost_fraction);
+    let lost = (rr.lost_packets as u32).to_be_bytes();
+    out.extend_from_slice(&lost[1..]);
     out.extend_from_slice(&rr.highest_seq.to_be_bytes());
     out.extend_from_slice(&rr.jitter.to_be_bytes());
     out.extend_from_slice(&rr.lsr.to_be_bytes());
     out.extend_from_slice(&rr.dlsr.to_be_bytes());
-    let _ = rr.lost_fraction;
 }
 
-/// Build an RTCP source-description packet.
+/// Build an RTCP source-description packet.  Items for the same SSRC are
+/// packed into one SDES chunk, as in rtcp.c.
 pub fn gen_sdes(items: &[(u32, SdesType, &str)]) -> Vec<u8> {
-    let sc = items.len().min(31) as u8;
     let mut body = Vec::new();
-    for (ssrc, ty, msg) in items.iter().take(31) {
+    let mut chunks = 0u8;
+    let mut i = 0;
+    while i < items.len() && chunks < 31 {
+        let ssrc = items[i].0;
         body.extend_from_slice(&ssrc.to_be_bytes());
-        body.push(*ty as u8);
-        body.push(msg.len().min(255) as u8);
-        body.extend_from_slice(&msg.as_bytes()[..msg.len().min(255)]);
-        // pad each item to a 32-bit boundary
+        while i < items.len() && items[i].0 == ssrc {
+            let (_, ty, msg) = items[i];
+            body.push(ty as u8);
+            body.push(msg.len().min(255) as u8);
+            body.extend_from_slice(&msg.as_bytes()[..msg.len().min(255)]);
+            i += 1;
+        }
+        body.push(0); // END item for this chunk
         while body.len() % 4 != 0 {
             body.push(0);
         }
+        chunks += 1;
     }
-    // END item and packet padding
-    body.extend_from_slice(&[0, 0, 0, 0]);
     let words = (body.len() / 4) as u16;
     let mut out = Vec::with_capacity(4 + body.len());
-    rtcp_header(&mut out, sc, RTCP_SDES, words.saturating_sub(1));
+    rtcp_header(&mut out, chunks, RTCP_SDES, words.saturating_sub(1));
     out.extend_from_slice(&body);
     out
 }
@@ -732,13 +740,13 @@ pub fn mulaw_to_float(u: u8) -> f32 {
 
 /// Convert a linear float sample in `[-1, 1]` to A-law.
 pub fn float_to_alaw(x: f32) -> u8 {
-    let mut sample = (x.clamp(-1.0, 1.0) * 32768.0) as i32;
-    let sign = if sample >= 0 { 0x80 } else { 0x00 };
+    let mut sample = (x.clamp(-1.0, 1.0) * 32768.0).round() as i32;
+    let sign = if sample < 0 { 0x80 } else { 0x00 };
     if sample < 0 {
-        sample = -sample - 1;
+        sample = -sample;
     }
-    if sample > 32767 {
-        sample = 32767;
+    if sample > 32635 {
+        sample = 32635;
     }
     if sample < 256 {
         (sign | (sample >> 4) as u8) ^ 0x55
@@ -765,7 +773,7 @@ pub fn alaw_to_float(a: u8) -> f32 {
     } else {
         ((mantissa << 4) + 0x108) << (exponent as i32 - 1)
     };
-    if sign == 0 {
+    if sign != 0 {
         sample = -sample;
     }
     sample as f32 / 32768.0
@@ -921,11 +929,38 @@ mod tests {
 
     #[test]
     fn alaw_roundtrip() {
+        assert_eq!(float_to_alaw(0.0), 0x55);
+        assert_eq!(float_to_alaw(0.1) & 0x80, 0);
+        assert_eq!(float_to_alaw(-0.1) & 0x80, 0x80);
         for x in [-0.9f32, -0.2, 0.0, 0.1, 0.7] {
             let a = float_to_alaw(x);
             let y = alaw_to_float(a);
             assert!((x - y).abs() < 0.05, "{x} -> {a} -> {y}");
         }
+    }
+
+    #[test]
+    fn rtcp_sdes_packs_one_chunk() {
+        let p = gen_sdes(&[
+            (0x1234_5678, SdesType::Cname, "radio@host"),
+            (0x1234_5678, SdesType::Name, "KA9Q Radio Program"),
+        ]);
+        assert_eq!(p[0] & 0x1f, 1);
+        assert_eq!(&p[4..8], &0x1234_5678u32.to_be_bytes());
+        assert_eq!(p.len() % 4, 0);
+    }
+
+    #[test]
+    fn rtcp_rr_has_loss_fraction_and_24bit_count() {
+        let rr = RtcpReceiverReport {
+            ssrc: 1,
+            lost_fraction: 7,
+            lost_packets: 0x010203,
+            ..Default::default()
+        };
+        let p = gen_rr(2, &[rr]);
+        assert_eq!(p[12], 7);
+        assert_eq!(&p[13..16], &[1, 2, 3]);
     }
 
     #[test]

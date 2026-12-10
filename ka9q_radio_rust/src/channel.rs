@@ -65,6 +65,11 @@ pub enum ChannelCommand {
     SetSpectrumAvg(i32),
     SetSpectrumOverlap(f32),
     SetTone(f32),
+    SetSweepRate(f64),
+    SetSweepDuration(f64),
+    SetSweepPeriod(f64),
+    SetSweepStart(f64),
+    SetIndependentSideband(bool),
     SetDeemphTc(f32),
     SetDeemphGainDb(f32),
     SetTtl(u8),
@@ -275,6 +280,26 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
                     t.as_f32().clamp(0.0, 0.95),
                 ));
             }
+            StatusType::SWEEP_RATE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSweepRate(t.as_f64()));
+            }
+            StatusType::SWEEP_DURATION => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSweepDuration(t.as_f64()));
+            }
+            StatusType::SWEEP_PERIOD => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSweepPeriod(t.as_f64()));
+            }
+            StatusType::SWEEP_START => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSweepStart(t.as_f64()));
+            }
+            StatusType::INDEPENDENT_SIDEBAND => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetIndependentSideband(t.as_bool()));
+            }
             StatusType::PL_TONE => {
                 poll_only = false;
                 cmds.push(ChannelCommand::SetTone(t.as_f32()));
@@ -373,18 +398,18 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
                     dtx: Some(t.as_bool()),
                 });
             }
-            _ => {}
+            _ => {
+                // Any non-poll TLV makes this a command packet, even if the
+                // Rust decoder does not implement it yet.
+                if !matches!(ty, StatusType::OUTPUT_SSRC | StatusType::COMMAND_TAG) {
+                    poll_only = false;
+                }
+            }
         }
     }
     // radio_status.c applies PRESET in a first pass so frequency/filter TLVs
     // in the same packet override the preset instead of being overwritten.
-    if let Some(i) = cmds
-        .iter()
-        .position(|c| matches!(c, ChannelCommand::SetPreset(_)))
-    {
-        let preset = cmds.remove(i);
-        cmds.insert(0, preset);
-    }
+    cmds.sort_by_key(|c| !matches!(c, ChannelCommand::SetPreset(_)));
     CommandPacket {
         source,
         ssrc,
@@ -727,6 +752,7 @@ impl ChannelRuntime {
 
     pub fn tune_to(&mut self, frontend_freq: f64, sweep: f64) {
         let offset = self.cfg.freq + sweep - frontend_freq;
+        self.cfg.second_lo = -offset;
         // Bin width is set by the *front-end* rate and shared FFT size, not by
         // the channel's output rate.
         if let Some((shift, fine)) =
@@ -743,7 +769,7 @@ impl ChannelRuntime {
     pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<Vec<f32>>> {
         self.input_samples = self.input_samples.wrapping_add(frame.block_len as u64);
         // A zero RF frequency mutes the channel (modes.c/linear.c/fm.c).
-        if self.cfg.freq == 0.0 {
+        if self.cfg.freq == 0.0 || self.cfg.demod == DemodType::Idle {
             self.output_power = 0.0;
             self.silence = true;
             return Ok(None);
@@ -920,7 +946,7 @@ impl ChannelRuntime {
             Encoding::Opus | Encoding::OpusVoip => ((rate as f32 * 0.12).round() as usize).max(1),
             _ => usize::MAX,
         };
-        let maxdelay = self.cfg.buffer.clamp(0, 4);
+        let maxdelay = self.cfg.buffer.clamp(0, 12);
         let mut marker = self.was_silent;
         let mut payload = Vec::new();
         let out = self.out.as_ref().unwrap();
@@ -1108,7 +1134,7 @@ impl ChannelRuntime {
             opus_application: self.cfg.opus_application,
             opus_fec: self.cfg.opus_fec,
             opus_dtx: self.cfg.opus_dtx,
-            maxdelay: self.cfg.buffer.clamp(0, 4) as i32,
+            maxdelay: self.cfg.buffer.clamp(0, 12) as i32,
             options: self.cfg.options,
             output_errors: self.errors,
             spectrum: self.spectrum.clone(),
@@ -1122,8 +1148,10 @@ impl ChannelRuntime {
         match cmd {
             ChannelCommand::SetFrequency(f) => self.cfg.freq = f.abs(),
             ChannelCommand::SetShift(f) => {
+                // radio_status.c moves the tuned frequency by the shift delta
+                // and keeps the post-demod NCO offset.
+                self.cfg.freq += f - self.cfg.shift;
                 self.cfg.shift = f;
-                // The post-demod shift NCO lives in the demodulator.
                 return true;
             }
             ChannelCommand::SetFirstLo(f) => {
@@ -1132,7 +1160,11 @@ impl ChannelRuntime {
             ChannelCommand::SetSamprate(s) => {
                 // WFM output is fixed by its filter bank; out-of-range rates
                 // are ignored, as modes.c does.
-                if self.cfg.demod == DemodType::Wfm || s as f64 > self.input_rate {
+                if matches!(
+                    self.cfg.demod,
+                    DemodType::Wfm | DemodType::Spectrum | DemodType::Spectrum2
+                ) || s as f64 > self.input_rate
+                {
                     return false;
                 }
                 self.cfg.samprate =
@@ -1171,18 +1203,25 @@ impl ChannelRuntime {
                 }
                 self.filter
                     .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+                if kaiser.is_some() {
+                    return true;
+                }
             }
             ChannelCommand::SetLowEdge(v) => {
-                self.cfg.low = v;
-                self.filter
-                    .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
-                return true;
+                if v.is_finite() && v <= self.cfg.high {
+                    self.cfg.low = v.max(-(self.audio_rate as f32) / 2.0);
+                    self.filter
+                        .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+                    return true;
+                }
             }
             ChannelCommand::SetHighEdge(v) => {
-                self.cfg.high = v;
-                self.filter
-                    .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
-                return true;
+                if v.is_finite() && v >= self.cfg.low {
+                    self.cfg.high = v.min(self.audio_rate as f32 / 2.0);
+                    self.filter
+                        .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+                    return true;
+                }
             }
             ChannelCommand::SetSquelch {
                 open_db,
@@ -1284,6 +1323,18 @@ impl ChannelRuntime {
                 self.cfg.tone_freq = v.abs();
                 return true;
             }
+            ChannelCommand::SetSweepRate(v) => self.cfg.sweep_rate = v,
+            ChannelCommand::SetSweepDuration(v) => self.cfg.sweep_duration = v.abs(),
+            ChannelCommand::SetSweepPeriod(v) => self.cfg.sweep_period = v.abs(),
+            ChannelCommand::SetSweepStart(v) => self.cfg.sweep_start = v,
+            ChannelCommand::SetIndependentSideband(v) => {
+                self.cfg.independent_sideband = v;
+                self.filter.isb = v;
+                if let Some(sec) = &mut self.filter2 {
+                    sec.output.isb = v;
+                }
+                return true;
+            }
             ChannelCommand::SetDeemphTc(v) => {
                 self.cfg.deemph_tc_us = v.abs();
                 return true;
@@ -1299,17 +1350,16 @@ impl ChannelRuntime {
                 }
             }
             ChannelCommand::SetMaxDelay(v) => {
-                self.cfg.buffer = v.clamp(0, 4);
+                self.cfg.buffer = v.clamp(0, 12);
             }
             ChannelCommand::SetFilter2(v) => {
                 self.cfg.filter2 = v.clamp(0, 10);
                 return true;
             }
             ChannelCommand::SetLifetime(v) => {
+                // lifetime <= 0 means no timeout in radio.c.
+                self.cfg.lifetime_blocks = v;
                 self.lifetime = v;
-                if v <= 0 {
-                    self.deleted = true;
-                }
             }
             ChannelCommand::SetUpdate(v) => self.update = v.abs(),
             ChannelCommand::SetOutputDest(sa) => {

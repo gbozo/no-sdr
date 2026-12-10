@@ -141,13 +141,12 @@ impl Dictionary {
             }
             return Ok(d);
         }
+        // radio.c only consults `<file>.d` when the primary file does not
+        // exist as a regular file.
+        if path.is_file() {
+            return Self::load(path);
+        }
         let dropin = PathBuf::from(format!("{}.d", path.display()));
-        // C also accepts a configuration directory with no primary file.
-        let mut d = match Self::load(path) {
-            Ok(d) => d,
-            Err(_) if dropin.is_dir() => Self::default(),
-            Err(e) => return Err(e),
-        };
         if dropin.is_dir() {
             let mut files: Vec<_> = fs::read_dir(&dropin)?
                 .filter_map(|e| e.ok())
@@ -155,12 +154,13 @@ impl Dictionary {
                 .filter(|p| p.extension().is_some_and(|x| x == "conf"))
                 .collect();
             files.sort();
+            let mut d = Self::default();
             for f in files {
-                let sub = Self::load(&f)?;
-                d.merge(sub);
+                d.merge(Self::load(&f)?);
             }
+            return Ok(d);
         }
-        Ok(d)
+        Self::load(path)
     }
 
     pub fn merge(&mut self, other: Dictionary) {

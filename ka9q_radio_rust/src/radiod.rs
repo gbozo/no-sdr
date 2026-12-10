@@ -128,6 +128,7 @@ impl Radiod {
 
         let preset_path = dict
             .get("global", "mode-file")
+            .or_else(|| dict.get("global", "presets-file"))
             .or_else(|| dict.get("global", "presets"))
             .map(PathBuf::from);
         let preset_table = Arc::new(load_presets(preset_path.as_deref()));
