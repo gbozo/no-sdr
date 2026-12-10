@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 
 use crate::{Error, Result};
 
+/// Maximum number of files read from a `radiod@name.conf.d` directory
+/// (C `N_SUBFILES`).  Extra files are ignored, as in radio.c.
+pub const N_SUBFILES: usize = 100;
+
 /// One section's key/value pairs, preserving insertion order.
 #[derive(Debug, Clone, Default)]
 pub struct Section {
@@ -129,17 +133,7 @@ impl Dictionary {
     pub fn load_with_dropins(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if path.is_dir() {
-            let mut files: Vec<_> = fs::read_dir(path)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
-                .collect();
-            files.sort();
-            let mut d = Self::default();
-            for f in files {
-                d.merge(Self::load(&f)?);
-            }
-            return Ok(d);
+            return Self::load_conf_dir(path);
         }
         // radio.c only consults `<file>.d` when the primary file does not
         // exist as a regular file.
@@ -148,19 +142,36 @@ impl Dictionary {
         }
         let dropin = PathBuf::from(format!("{}.d", path.display()));
         if dropin.is_dir() {
-            let mut files: Vec<_> = fs::read_dir(&dropin)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
-                .collect();
-            files.sort();
-            let mut d = Self::default();
-            for f in files {
-                d.merge(Self::load(&f)?);
-            }
-            return Ok(d);
+            return Self::load_conf_dir(&dropin);
         }
         Self::load(path)
+    }
+
+    /// Merge the regular `*.conf` files in a directory in name order.
+    ///
+    /// radio.c sorts the directory entries before concatenating them, skips
+    /// anything that is not a regular `.conf` file, stops after
+    /// [`N_SUBFILES`](crate::config::N_SUBFILES) files and treats an empty
+    /// directory as a fatal configuration error.
+    fn load_conf_dir(dir: &Path) -> Result<Self> {
+        let mut files: Vec<PathBuf> = fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            return Err(Error::config(format!(
+                "{}: empty config directory",
+                dir.display()
+            )));
+        }
+        files.truncate(N_SUBFILES);
+        let mut d = Self::default();
+        for f in files {
+            d.merge(Self::load(&f)?);
+        }
+        Ok(d)
     }
 
     pub fn merge(&mut self, other: Dictionary) {
@@ -328,27 +339,66 @@ impl Dictionary {
         self.get_double(sec2, key, self.get_double(sec1, key, default))
     }
 
-    /// Warn (to stderr) about keys that are not in the supplied whitelist.
-    /// Returns the number of unknown keys.
-    pub fn validate_section(&self, section: &str, valid: &[&str]) -> usize {
+    /// List keys in `section` that are not in the supplied whitelist.
+    ///
+    /// This mirrors `config_validate_section()` in config.c: an unknown key is
+    /// a *warning* (the C program prints it and keeps going), and a close
+    /// match within an edit distance of two is offered as a suggestion.
+    pub fn unknown_keys(&self, section: &str, valid: &[&str]) -> Vec<UnknownKey> {
         let Some(sec) = self.section(section) else {
-            return 0;
+            return Vec::new();
         };
-        let mut bad = 0;
+        let mut bad = Vec::new();
         for key in sec.keys() {
             let lower = key.to_ascii_lowercase();
             if !valid.iter().any(|v| v.eq_ignore_ascii_case(&lower)) {
-                bad += 1;
-                let hint = nearest(&lower, valid);
-                match hint {
-                    Some(h) => {
-                        eprintln!("Unknown config entry [{section}] {key}; did you mean {h}?")
-                    }
-                    None => eprintln!("Unknown config entry [{section}] {key}"),
-                }
+                bad.push(UnknownKey {
+                    section: sec.name.clone(),
+                    key: key.to_string(),
+                    suggestion: nearest(&lower, valid).map(str::to_string),
+                });
             }
         }
         bad
+    }
+
+    /// Warn (to stderr) about keys that are not in the supplied whitelist.
+    /// Returns the number of unknown keys.
+    pub fn validate_section(&self, section: &str, valid: &[&str]) -> usize {
+        let bad = self.unknown_keys(section, valid);
+        for issue in &bad {
+            eprintln!("{issue}");
+        }
+        bad.len()
+    }
+}
+
+/// One unrecognised configuration key, as reported by
+/// [`Dictionary::unknown_keys`].
+///
+/// These are warnings, never fatal: the C `config_validate_section()` returns
+/// a count and radiod continues running with the offending key ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownKey {
+    /// Section name as written in the file.
+    pub section: String,
+    /// Key name as written in the file.
+    pub key: String,
+    /// Closest valid key within an edit distance of two, if any.
+    pub suggestion: Option<String>,
+}
+
+impl fmt::Display for UnknownKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.suggestion {
+            // Same wording as config.c's config_validate_section().
+            Some(s) => write!(
+                f,
+                "[{}] key \"{}\": did you mean \"{}\"?",
+                self.section, self.key, s
+            ),
+            None => write!(f, "[{}] key \"{}\" not found", self.section, self.key),
+        }
     }
 }
 
@@ -605,5 +655,123 @@ mod tests {
         assert_eq!(parse_number("14,074,000"), Some(14_074_000.0));
         // parse_frequency treats ',' as a radix marker, not a decimal point.
         assert_eq!(parse_number("14,074"), Some(14_074.0));
+    }
+
+    #[test]
+    fn duplicate_keys_are_last_wins_like_iniparser() {
+        let d = Dictionary::parse("[s]\ngain = 10\ngain = 20\nGAIN = 30\n").unwrap();
+        assert_eq!(d.get_int("s", "gain", 0), 30);
+        // The key is still stored once, under its first spelling.
+        assert_eq!(d.section("s").unwrap().keys().count(), 1);
+
+        // Repeating a section header merges into the same section.
+        let d = Dictionary::parse("[s]\na = 1\n[t]\nb = 2\n[s]\na = 3\nc = 4\n").unwrap();
+        assert_eq!(d.section("s").unwrap().get_int("a", 0), 3);
+        assert_eq!(d.section("s").unwrap().get_int("c", 0), 4);
+        assert_eq!(d.section("t").unwrap().get_int("b", 0), 2);
+        assert_eq!(d.section("s").unwrap().keys().count(), 2);
+        let named = d
+            .section_names()
+            .filter(|s| !s.eq_ignore_ascii_case("global"))
+            .count();
+        assert_eq!(named, 2);
+    }
+
+    #[test]
+    fn merge_is_last_wins_per_key() {
+        let mut d = Dictionary::parse("[s]\na = 1\nb = 2\n").unwrap();
+        d.merge(Dictionary::parse("[s]\nb = 3\n").unwrap());
+        assert_eq!(d.get_int("s", "a", 0), 1);
+        assert_eq!(d.get_int("s", "b", 0), 3);
+    }
+
+    #[test]
+    fn second_section_precedence_helpers_match_c() {
+        // config2_getstring() looks in the second table/section first.
+        let d = Dictionary::parse("[sec1]\nkey = one\n[sec2]\nkey = two\n").unwrap();
+        assert_eq!(d.get2_string("sec1", "sec2", "only1", "def"), "def");
+        assert_eq!(d.get2_string("sec1", "sec2", "key", "def"), "two");
+        assert_eq!(d.get2_int("sec1", "sec2", "key", 0), 0);
+    }
+
+    #[test]
+    fn unknown_keys_are_warnings_with_suggestions() {
+        let d = Dictionary::parse("[global]\nsamprte = 24000\ntotally-bogus = 1\n").unwrap();
+        let issues = d.unknown_keys("global", &["samprate", "hardware"]);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].key, "samprte");
+        assert_eq!(issues[0].suggestion.as_deref(), Some("samprate"));
+        assert_eq!(
+            issues[0].to_string(),
+            "[global] key \"samprte\": did you mean \"samprate\"?"
+        );
+        assert_eq!(issues[1].suggestion, None);
+        assert_eq!(
+            issues[1].to_string(),
+            "[global] key \"totally-bogus\" not found"
+        );
+        // Validation is advisory; the dictionary is unchanged.
+        assert_eq!(d.get_string("global", "samprte", ""), "24000");
+        assert!(d.unknown_keys("missing", &["x"]).is_empty());
+    }
+
+    #[test]
+    fn dropin_directory_merges_conf_files_in_order() {
+        let dir = temp_dir("dropin-order");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("20-second.conf"), "[global]\noverlap = 7\n").unwrap();
+        fs::write(dir.join("10-first.conf"), "[global]\ngain = 5\n").unwrap();
+        // Non-.conf files and subdirectories are ignored.
+        fs::write(dir.join("notes.txt"), "ignored").unwrap();
+        fs::create_dir_all(dir.join("sub.conf")).unwrap();
+
+        let d = Dictionary::load_with_dropins(&dir).unwrap();
+        assert_eq!(d.get_int("global", "gain", 0), 5);
+        assert_eq!(d.get_int("global", "overlap", 0), 7);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn existing_file_wins_over_dropin_directory() {
+        let dir = temp_dir("file-vs-dropin");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("radiod.conf");
+        fs::write(&file, "[global]\ngain = 1\n").unwrap();
+        let dropin = dir.join("radiod.conf.d");
+        fs::create_dir_all(&dropin).unwrap();
+        fs::write(dropin.join("01-x.conf"), "[global]\ngain = 9\n").unwrap();
+
+        let d = Dictionary::load_with_dropins(&file).unwrap();
+        assert_eq!(d.get_int("global", "gain", 0), 1);
+
+        // Without the primary file, the .d directory is used.
+        fs::remove_file(&file).unwrap();
+        let d = Dictionary::load_with_dropins(&file).unwrap();
+        assert_eq!(d.get_int("global", "gain", 0), 9);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn empty_config_directory_is_fatal() {
+        let dir = temp_dir("empty-dir");
+        fs::create_dir_all(&dir).unwrap();
+        let err = Dictionary::load_with_dropins(&dir).unwrap_err();
+        assert!(err.to_string().contains("empty config directory"));
+        remove_dir(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "ka9q-radio-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    fn remove_dir(p: &Path) {
+        let _ = fs::remove_dir_all(p);
     }
 }
