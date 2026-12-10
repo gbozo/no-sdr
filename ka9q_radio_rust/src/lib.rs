@@ -30,6 +30,7 @@ pub mod oggopus;
 pub mod pipeline;
 pub mod radiod;
 pub mod rawdecoders;
+pub mod record;
 pub mod rtp;
 pub mod status;
 pub mod util;

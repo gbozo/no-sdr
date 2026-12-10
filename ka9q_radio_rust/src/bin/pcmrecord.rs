@@ -1,13 +1,15 @@
 //! `pcmrecord` — record RTP PCM/Opus streams to WAV, raw or Ogg Opus files.
 //!
-//! Opus streams can be muxed losslessly into Ogg Opus (`--ogg`) using the
-//! exact RTP payloads; otherwise they are decoded to 16-bit PCM.  PCM streams
-//! are written as 16-bit WAV, or headerless S16LE with `--raw`.  Recording
+//! Opus streams are muxed losslessly into Ogg Opus by default (as in the C
+//! tool) using the exact RTP payloads; `--wav` forces the decoded 16-bit PCM
+//! fallback and `--raw` selects headerless output.  PCM streams are written
+//! as 16-bit WAV, or — with `--raw` — as the exact RTP payload bytes for the
+//! advertised encoding (float, mu-law, A-law, S16BE/S16LE, ...).  Recording
 //! files use the C pcmrecord naming convention (SSRC, UTC timestamp, optional
 //! K1JT mode, optional `ssrc/year/month/day` subdirectories), support
-//! duration/size segmentation, per-SSRC sessions, idle timeouts and an
-//! SDR Console `auxi` chunk carrying the center frequency and start/stop
-//! times.
+//! duration/size segmentation, `--pad`/`--reset` period alignment, per-SSRC
+//! sessions, idle timeouts and an SDR Console `auxi` chunk carrying the
+//! center frequency and start/stop times.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -22,8 +24,12 @@ use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream};
 use ka9q_radio::oggopus::{opus_packet_samples, OggOpusOptions, OggOpusWriter};
+use ka9q_radio::record::{
+    choose_format, exec_substitute, payload_frame_bytes, payload_frames, segment_plan,
+    sender_time_ns, ExecVars, RecordFormat,
+};
 use ka9q_radio::rtp::Encoding;
-use ka9q_radio::util::{f32_to_i16_sat, format_socket, unix_time_ns};
+use ka9q_radio::util::{f32_to_i16_sat, format_socket};
 
 struct Options {
     data: Option<String>,
@@ -43,6 +49,7 @@ struct Options {
     source_ip: Option<IpAddr>,
     raw: bool,
     ogg: bool,
+    wav: bool,
     subdirs: bool,
     jt: bool,
     prefix_source: bool,
@@ -72,10 +79,13 @@ fn usage() {
            --center HZ           override auxi center frequency\n\
            --directory DIR       recordings directory (default .)\n\
            -o, --output FILE     exact output file (single stream)\n\
-           --stdout, --catmode   raw S16LE to stdout\n\
-           -e, --exec CMD        pipe raw S16LE to a command\n\
-           -r, --raw             write headerless S16LE instead of WAV\n\
-           --ogg                 write Ogg Opus for Opus streams (WAV otherwise)\n\
+           --stdout, --catmode   stream the payload (Ogg for Opus) to stdout\n\
+           -e, --exec CMD        pipe the stream to a shell command ($d $h $k\n\
+                                 $m $c $r $s $f and $$ are substituted)\n\
+           -r, --raw             headerless exact RTP payload instead of WAV\n\
+                                 (ignored for Opus unless --wav is given)\n\
+           --ogg                 Ogg Opus for Opus streams (default)\n\
+           --wav, --no-ogg       force decoded WAV for Opus streams\n\
            -L, --length SEC      segment files by duration\n\
            -x, --max-length SEC  synonym for --length\n\
            --max-size BYTES      segment files by data size\n\
@@ -85,8 +95,8 @@ fn usage() {
            -p, --prefix-source   prefix file names with source ip:port\n\
            --subdirs             use SSRC/year/month/day subdirectories\n\
            -4, -8, -w            FT4/FT8/WSPR presets (--jt + length)\n\
-           -P, --pad             accepted for C compatibility\n\
-           -R, --reset           accepted for C compatibility\n\
+           -P, --pad             align the first file to a length boundary\n\
+           -R, --reset           align later files to the length boundary\n\
            -f, --flush           flush output frequently\n\
            --reacquire           accepted for C compatibility\n\
            --duration SEC        stop after SEC\n\
@@ -165,6 +175,7 @@ fn main() {
         source_ip: None,
         raw: false,
         ogg: false,
+        wav: false,
         subdirs: false,
         jt: false,
         prefix_source: false,
@@ -217,6 +228,7 @@ fn main() {
             "-e" | "--exec" => opts.exec = Some(take_arg(&mut it, &a)),
             "-r" | "--raw" => opts.raw = true,
             "--ogg" | "--ogg-opus" => opts.ogg = true,
+            "--wav" | "--no-ogg" => opts.wav = true,
             "-L" | "--length" | "-x" | "--max-length" => {
                 let v = take_number(&mut it, &a).abs();
                 if v > 0.0 {
@@ -295,12 +307,8 @@ fn main() {
         eprintln!("pcmrecord: --jt supersedes --subdirs");
         opts.subdirs = false;
     }
-    if opts.ogg && opts.raw {
-        eprintln!("pcmrecord: --ogg and --raw are mutually exclusive");
-        exit(2);
-    }
-    if opts.ogg && (opts.to_stdout || opts.exec.is_some()) {
-        eprintln!("pcmrecord: --ogg cannot be used with --stdout or --exec");
+    if opts.ogg && opts.wav {
+        eprintln!("pcmrecord: --ogg and --wav are mutually exclusive");
         exit(2);
     }
     let Some(spec) = opts.data.clone() else {
@@ -344,11 +352,11 @@ fn main() {
     };
     let start = Instant::now();
     let mut packets = 0u64;
-    if opts.ogg {
-        // Exact RTP payloads are needed for the Ogg muxer; non-Opus streams
-        // are still decoded by AudioStream so the WAV fallback is unchanged.
-        stream.set_raw_payload(true);
-    }
+    // Exact RTP payloads are needed for Ogg muxing and for `--raw`; PCM
+    // streams are still decoded by AudioStream so the WAV fallback is
+    // unchanged.  Decode Opus only when a WAV fallback is possible.
+    stream.set_raw_payload(true);
+    stream.set_decode_opus_in_raw(opts.wav);
     if opts.to_stdout || opts.exec.is_some() {
         run_cat(&mut stream, &opts, start, &mut packets);
     } else {
@@ -373,6 +381,7 @@ struct Session {
     rate: u32,
     channels: u8,
     encoding: Encoding,
+    format: RecordFormat,
     center_hz: i64,
     freq_hz: f64,
     demod: String,
@@ -383,6 +392,14 @@ struct Session {
     start_ns: i64,
     segment: u32,
     seg_frames: u64,
+    /// Sample budget left in this segment for `--pad`/`--reset` alignment.
+    remaining_frames: Option<u64>,
+    /// The first file is the only one whose start is padded.
+    no_offset: bool,
+    /// End of the most recently written audio, in Unix nanoseconds.  Used to
+    /// align the next segment to a `--length` period.
+    last_sender_ns: i64,
+    raw_warned: bool,
     last_active: Instant,
 }
 
@@ -391,6 +408,7 @@ impl Session {
         pkt: &AudioPacket,
         opts: &Options,
         status: Option<&ka9q_radio::status::ChannelStatus>,
+        sender_ns: i64,
     ) -> Self {
         let freq_hz = status.map(|s| s.tune_freq).unwrap_or(0.0);
         let demod = status
@@ -404,6 +422,7 @@ impl Session {
             rate: pkt.rate.max(1),
             channels: pkt.channels.max(1),
             encoding: pkt.encoding,
+            format: choose_format(pkt.encoding, opts.raw, opts.ogg, opts.wav),
             center_hz,
             freq_hz,
             demod,
@@ -411,9 +430,13 @@ impl Session {
             source: pkt.source,
             sink: None,
             path: PathBuf::new(),
-            start_ns: unix_time_ns() as i64,
+            start_ns: sender_ns,
             segment: 0,
             seg_frames: 0,
+            remaining_frames: None,
+            no_offset: false,
+            last_sender_ns: sender_ns,
+            raw_warned: false,
             last_active: Instant::now(),
         }
     }
@@ -423,12 +446,27 @@ impl Session {
     }
 
     fn open(&mut self, opts: &Options) -> io::Result<()> {
-        let ext = if opts.raw {
-            "raw"
-        } else if opts.ogg && self.is_opus() {
-            "opus"
-        } else {
-            "wav"
+        // `--pad` back-dates the first file to the start of the current
+        // period and writes leading silence; `--reset` sizes later files so
+        // their end lands on a period boundary.
+        let plan = segment_plan(
+            self.last_sender_ns,
+            opts.length.unwrap_or(0.0),
+            self.rate.max(1),
+            opts.pad,
+            opts.reset,
+            !self.no_offset,
+        );
+        self.start_ns = plan.file_time_ns;
+        self.remaining_frames = plan.limit_frames;
+        if self.format == RecordFormat::Ogg && opts.raw && !self.raw_warned {
+            eprintln!("pcmrecord: --raw ignored on Ogg Opus streams");
+            self.raw_warned = true;
+        }
+        let ext = match self.format {
+            RecordFormat::Raw => "raw",
+            RecordFormat::Ogg => "opus",
+            RecordFormat::Wav => "wav",
         };
         let path = build_path(
             opts,
@@ -443,101 +481,116 @@ impl Session {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let sink = if opts.raw {
-            FileSink::Raw {
+        let sink = match self.format {
+            RecordFormat::Raw => FileSink::Raw {
                 file: File::create(&path)?,
                 bytes: 0,
-            }
-        } else if opts.ogg && self.is_opus() {
-            let mut options =
-                OggOpusOptions::new(ogg_serial(self.ssrc, self.segment), self.channels);
-            options
-                .comments
-                .push(format!("KA9Q_SSRC={:08x}", self.ssrc));
-            if self.center_hz > 0 {
+            },
+            RecordFormat::Ogg => {
+                let mut options =
+                    OggOpusOptions::new(ogg_serial(self.ssrc, self.segment), self.channels);
                 options
                     .comments
-                    .push(format!("KA9Q_CENTER_HZ={}", self.center_hz));
+                    .push(format!("KA9Q_SSRC={:08x}", self.ssrc));
+                if self.center_hz > 0 {
+                    options
+                        .comments
+                        .push(format!("KA9Q_CENTER_HZ={}", self.center_hz));
+                }
+                if !self.demod.is_empty() {
+                    options.comments.push(format!("KA9Q_DEMOD={}", self.demod));
+                }
+                FileSink::Ogg {
+                    writer: OggOpusWriter::new(File::create(&path)?, options)?,
+                }
             }
-            if !self.demod.is_empty() {
-                options.comments.push(format!("KA9Q_DEMOD={}", self.demod));
-            }
-            FileSink::Ogg {
-                writer: OggOpusWriter::new(File::create(&path)?, options)?,
-            }
-        } else {
-            FileSink::Wav(WavWriter::create_with_auxi_at(
+            RecordFormat::Wav => FileSink::Wav(WavWriter::create_with_auxi_at(
                 &path,
                 self.channels as u16,
                 self.rate,
                 self.center_hz,
                 self.start_ns,
-            )?)
+            )?),
         };
         if opts.verbose > 0 {
+            let mut extra = String::new();
+            if plan.pad_frames > 0 {
+                extra = format!(" pad {} frames", plan.pad_frames);
+            }
             eprintln!(
-                "pcmrecord: writing {} ({} ssrc {:08x} {:.6} MHz {})",
+                "pcmrecord: writing {} ({} ssrc {:08x} {:.6} MHz {}{})",
                 path.display(),
                 self.description,
                 self.ssrc,
                 self.freq_hz / 1e6,
-                self.demod
+                self.demod,
+                extra
             );
         } else {
             eprintln!("pcmrecord: writing {}", path.display());
         }
         self.path = path;
         self.sink = Some(sink);
+        if plan.pad_frames > 0 {
+            self.write_leading_silence(plan.pad_frames)?;
+        }
+        self.no_offset = true;
         Ok(())
     }
 
-    fn write(&mut self, pkt: &AudioPacket, opts: &Options) -> io::Result<()> {
+    fn write(&mut self, pkt: &AudioPacket, opts: &Options, sender_ns: i64) -> io::Result<()> {
         if self.sink.is_none() {
+            self.last_sender_ns = sender_ns;
             self.open(opts)?;
         }
-        let ogg = matches!(self.sink, Some(FileSink::Ogg { .. }));
         let packet_opus = matches!(pkt.encoding, Encoding::Opus | Encoding::OpusVoip);
-        if opts.ogg && packet_opus != self.is_opus() {
+        if packet_opus != self.is_opus() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "stream encoding changed during recording",
             ));
         }
-        if ogg {
-            // The RTP payload is a complete Opus packet.  RTP timestamp gaps
-            // cannot be represented without re-encoding silence, so a gap is
-            // simply absent from the Ogg timeline.
-            if let Some(spp) = opus_packet_samples(&pkt.payload) {
-                if let Some(sink) = &mut self.sink {
-                    sink.write_opus(&pkt.payload, spp)?;
+        // `written` includes gap padding; `advance` excludes it because the
+        // packet's RTP timestamp already reflects the skipped samples.
+        let (written, advance) = match self.format {
+            RecordFormat::Ogg => {
+                // The RTP payload is a complete Opus packet.  RTP timestamp
+                // gaps cannot be represented without re-encoding silence, so
+                // a gap is simply absent from the Ogg timeline.
+                match opus_packet_samples(&pkt.payload) {
+                    Some(spp) => {
+                        if let Some(sink) = &mut self.sink {
+                            sink.write_opus(&pkt.payload, spp)?;
+                        }
+                        (spp as u64, spp as u64)
+                    }
+                    None => (0, 0),
                 }
-                self.seg_frames += spp as u64;
             }
-        } else {
-            let channels = self.channels.max(1) as usize;
-            let rate = self.rate.max(1);
-            if pkt.gap_samples > 0 {
-                let silence = gap_silence(pkt.gap_samples, self.channels, rate);
-                if let Some(sink) = &mut self.sink {
-                    sink.write_f32(&silence)?;
-                }
-                self.seg_frames += (silence.len() / channels) as u64;
+            RecordFormat::Raw if self.is_opus() => {
+                // `--wav --raw` on an Opus stream: headerless decoded S16LE.
+                self.write_samples(pkt)?
             }
-            if let Some(sink) = &mut self.sink {
-                sink.write_f32(&pkt.samples)?;
-            }
-            self.seg_frames += (pkt.samples.len() / channels) as u64;
-        }
+            RecordFormat::Raw => self.write_exact_payload(pkt)?,
+            RecordFormat::Wav => self.write_samples(pkt)?,
+        };
+        self.seg_frames += written;
+        self.remaining_frames = self.remaining_frames.map(|r| r.saturating_sub(written));
         self.last_active = Instant::now();
         if let Some(center) = opts.center_override {
             self.set_center(center);
         }
-        let rate = self.rate.max(1);
-        let max_frames = opts
-            .length
-            .map(|sec| (sec * rate as f64).round() as u64)
-            .filter(|v| *v > 0);
-        let too_long = max_frames.map_or(false, |m| self.seg_frames >= m);
+        self.last_sender_ns = sender_ns
+            .saturating_add((advance as i128 * 1_000_000_000 / self.rate.max(1) as i128) as i64);
+
+        let too_long = self.remaining_frames == Some(0)
+            || (self.remaining_frames.is_none() && {
+                let max_frames = opts
+                    .length
+                    .map(|sec| (sec * self.rate.max(1) as f64).round() as u64)
+                    .filter(|v| *v > 0);
+                max_frames.map_or(false, |m| self.seg_frames >= m)
+            });
         let too_big = opts.max_size.map_or(false, |m| {
             self.sink.as_ref().map_or(0, |s| s.data_bytes()) >= m
         });
@@ -547,11 +600,126 @@ impl Session {
         Ok(())
     }
 
+    /// Write decoded PCM (WAV fallback, or Opus with `--wav --raw`),
+    /// including RTP timestamp gap silence.  Returns
+    /// `(frames written, timestamp frames)`.
+    fn write_samples(&mut self, pkt: &AudioPacket) -> io::Result<(u64, u64)> {
+        let channels = self.channels.max(1) as usize;
+        let rate = self.rate.max(1);
+        let mut frames = 0u64;
+        if pkt.gap_samples > 0 {
+            let silence = gap_silence(pkt.gap_samples, self.channels, rate);
+            if let Some(sink) = &mut self.sink {
+                sink.write_f32(&silence)?;
+            }
+            frames += (silence.len() / channels) as u64;
+        }
+        let data_frames = (pkt.samples.len() / channels) as u64;
+        if let Some(sink) = &mut self.sink {
+            sink.write_f32(&pkt.samples)?;
+        }
+        frames += data_frames;
+        Ok((frames, data_frames))
+    }
+
+    /// Write the exact RTP payload bytes for the advertised encoding.  This
+    /// is what makes `--raw` useful for float, mu-law, A-law and big-endian
+    /// S16 streams instead of silently normalizing everything to S16LE.
+    /// Returns `(frames written, timestamp frames)`.
+    fn write_exact_payload(&mut self, pkt: &AudioPacket) -> io::Result<(u64, u64)> {
+        let channels = self.channels.max(1);
+        let frame_bytes = payload_frame_bytes(pkt.encoding, channels);
+        let mut frames = 0u64;
+        let mut data_frames = 0u64;
+        let mut budget = self.remaining_frames.unwrap_or(u64::MAX);
+        if pkt.gap_samples > 0 {
+            if let Some(fb) = frame_bytes {
+                let gap = (pkt.gap_samples.min(self.rate.max(1)) as u64).min(budget);
+                if gap > 0 {
+                    if let Some(sink) = &mut self.sink {
+                        sink.write_zeros(gap * fb as u64)?;
+                    }
+                    frames += gap;
+                    budget = budget.saturating_sub(gap);
+                }
+            }
+        }
+        if let Some(fb) = frame_bytes {
+            let total = payload_frames(pkt.payload.len(), pkt.encoding, channels);
+            let allowed = total.min(budget);
+            let bytes = (allowed * fb as u64) as usize;
+            if bytes > 0 {
+                if let Some(sink) = &mut self.sink {
+                    sink.write_payload(&pkt.payload[..bytes])?;
+                }
+                frames += allowed;
+                data_frames = allowed;
+            }
+        } else if !pkt.payload.is_empty() {
+            // Compressed/non-PCM payload: copy it verbatim without trying to
+            // account for frames.
+            if let Some(sink) = &mut self.sink {
+                sink.write_payload(&pkt.payload)?;
+            }
+        }
+        Ok((frames, data_frames))
+    }
+
+    /// Emit zero padding at the start of a `--pad` file.
+    fn write_leading_silence(&mut self, frames: u64) -> io::Result<()> {
+        if frames == 0 {
+            return Ok(());
+        }
+        match self.format {
+            RecordFormat::Ogg => {
+                // Ogg Opus has no PCM silence; emit standard silence packets
+                // so the file still starts at the period boundary.
+                let mut left = frames;
+                for (samples, packet) in [
+                    (960u32, &[0xf8u8, 0xff, 0xfe][..]),
+                    (480, &[0xf0, 0xff, 0xfe][..]),
+                    (240, &[0xe8, 0xff, 0xfe][..]),
+                    (120, &[0xe0, 0xff, 0xfe][..]),
+                ] {
+                    while left >= samples as u64 {
+                        if let Some(sink) = &mut self.sink {
+                            sink.write_opus(packet, samples)?;
+                        }
+                        left -= samples as u64;
+                    }
+                }
+            }
+            RecordFormat::Wav => {
+                let channels = self.channels.max(1) as usize;
+                let mut left = frames;
+                const CHUNK: u64 = 4096;
+                while left > 0 {
+                    let n = left.min(CHUNK) as usize;
+                    let zeros = vec![0.0f32; n * channels];
+                    if let Some(sink) = &mut self.sink {
+                        sink.write_f32(&zeros)?;
+                    }
+                    left -= n as u64;
+                }
+            }
+            RecordFormat::Raw => {
+                let fb =
+                    payload_frame_bytes(self.encoding, self.channels.max(1)).unwrap_or(0) as u64;
+                if fb > 0 {
+                    if let Some(sink) = &mut self.sink {
+                        sink.write_zeros(frames * fb)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn rotate(&mut self, opts: &Options) -> io::Result<()> {
         self.close_segment(false, opts)?;
         self.segment = self.segment.wrapping_add(1);
-        self.start_ns = unix_time_ns() as i64;
         self.seg_frames = 0;
+        self.remaining_frames = None;
         self.open(opts)
     }
 
@@ -569,6 +737,7 @@ impl Session {
             }
         }
         self.seg_frames = 0;
+        self.remaining_frames = None;
         Ok(())
     }
 
@@ -620,8 +789,9 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                     continue;
                 }
                 let description = stream.frontend.description.clone();
+                let sender_ns = sender_time_ns(&pkt, status.as_ref());
                 let session = sessions.entry(pkt.ssrc).or_insert_with(|| {
-                    let mut s = Session::new(&pkt, opts, status.as_ref());
+                    let mut s = Session::new(&pkt, opts, status.as_ref(), sender_ns);
                     s.description = description.clone();
                     s
                 });
@@ -635,7 +805,7 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                     .or_else(|| status.as_ref().map(|s| s.tune_freq.round() as i64))
                     .unwrap_or(session.center_hz);
                 session.set_center(center);
-                if let Err(e) = session.write(&pkt, opts) {
+                if let Err(e) = session.write(&pkt, opts, sender_ns) {
                     eprintln!("pcmrecord: ssrc {:08x}: {e}", pkt.ssrc);
                     sessions.remove(&pkt.ssrc);
                     continue;
@@ -701,13 +871,10 @@ fn run_cat(stream: &mut AudioStream, opts: &Options, start: Instant, packets: &m
                     None => latched = Some(pkt.ssrc),
                     _ => {}
                 }
-                if pkt.gap_samples > 0 {
-                    let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
-                    if !cat.write(&silence) {
-                        break;
-                    }
-                }
-                if !cat.write(&pkt.samples) {
+                let status = stream.status_channels.get(&pkt.ssrc).cloned();
+                let vars =
+                    ExecVars::from_packet(&pkt, status.as_ref(), &stream.frontend.description);
+                if !cat.write_packet(&pkt, opts, &vars) {
                     break;
                 }
                 last_active = Instant::now();
@@ -745,21 +912,54 @@ enum FileSink {
 impl FileSink {
     fn write_f32(&mut self, samples: &[f32]) -> io::Result<()> {
         match self {
-            FileSink::Wav(w) => w.write_f32(samples),
+            FileSink::Wav(w) => return w.write_f32(samples),
+            FileSink::Ogg { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Ogg sink accepts Opus packets, not PCM samples",
+                ))
+            }
+            FileSink::Raw { .. } => {}
+        }
+        let mut tmp = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            tmp.extend_from_slice(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
+        }
+        self.write_payload(&tmp)
+    }
+
+    /// Write exact RTP payload bytes (used by `--raw`).
+    fn write_payload(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
             FileSink::Raw { file, bytes } => {
-                let mut tmp = Vec::with_capacity(samples.len() * 2);
-                for &s in samples {
-                    tmp.extend_from_slice(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
-                }
-                file.write_all(&tmp)?;
-                *bytes += tmp.len() as u64;
+                file.write_all(data)?;
+                *bytes += data.len() as u64;
                 Ok(())
             }
-            FileSink::Ogg { .. } => Err(io::Error::new(
+            _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Ogg sink accepts Opus packets, not PCM samples",
+                "exact payloads require a raw sink",
             )),
         }
+    }
+
+    /// Write N zero bytes, for RTP timestamp gaps and `--pad`.
+    fn write_zeros(&mut self, bytes: u64) -> io::Result<()> {
+        let FileSink::Raw { file, bytes: count } = self else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "zero padding requires a raw sink",
+            ));
+        };
+        const CHUNK: [u8; 4096] = [0u8; 4096];
+        let mut left = bytes;
+        while left > 0 {
+            let n = left.min(CHUNK.len() as u64) as usize;
+            file.write_all(&CHUNK[..n])?;
+            *count += n as u64;
+            left -= n as u64;
+        }
+        Ok(())
     }
 
     fn write_opus(&mut self, packet: &[u8], samples: u32) -> io::Result<()> {
@@ -799,59 +999,172 @@ impl FileSink {
     }
 }
 
-enum CatSink {
-    Stdout,
-    Child(Child),
+/// Output for `--stdout`/`--exec`.  `Raw` is used for PCM (exact payload or
+/// decoded S16LE with `--wav`) and `Ogg` for Opus streams.
+enum CatOut {
+    Raw(Box<dyn Write>),
+    Ogg(OggOpusWriter<Box<dyn Write>>),
+}
+
+struct CatSink {
+    exec: Option<String>,
+    child: Option<Child>,
+    out: Option<CatOut>,
+    format: Option<RecordFormat>,
+    started: bool,
 }
 
 impl CatSink {
     fn new(opts: &Options) -> Self {
-        if let Some(cmd) = &opts.exec {
-            let mut parts = cmd.split_whitespace();
-            let prog = parts.next().unwrap_or("aplay");
-            match Command::new(prog).args(parts).stdin(Stdio::piped()).spawn() {
-                Ok(c) => return CatSink::Child(c),
+        Self {
+            exec: opts.exec.clone(),
+            child: None,
+            out: None,
+            format: None,
+            started: false,
+        }
+    }
+
+    /// Spawn the `--exec` command (with C substitutions) or select stdout,
+    /// then create the container for the first packet's encoding.
+    fn start(&mut self, pkt: &AudioPacket, opts: &Options, vars: &ExecVars) -> bool {
+        let format = choose_format(pkt.encoding, opts.raw, opts.ogg, opts.wav);
+        if format == RecordFormat::Ogg && opts.raw {
+            eprintln!("pcmrecord: --raw ignored on Ogg Opus streams");
+        }
+        self.format = Some(format);
+        let writer: Box<dyn Write> = if let Some(command) = &self.exec {
+            let command = exec_substitute(command, vars);
+            if opts.verbose > 0 {
+                eprintln!("pcmrecord: ssrc {}: executing {command}", pkt.ssrc);
+            }
+            match Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .stdin(Stdio::piped())
+                .spawn()
+            {
+                Ok(mut c) => {
+                    let Some(stdin) = c.stdin.take() else {
+                        eprintln!("pcmrecord: {command}: no stdin");
+                        exit(1);
+                    };
+                    self.child = Some(c);
+                    Box::new(stdin)
+                }
                 Err(e) => {
-                    eprintln!("pcmrecord: {cmd}: {e}");
+                    eprintln!("pcmrecord: {command}: {e}");
                     exit(1);
                 }
             }
-        }
-        CatSink::Stdout
+        } else {
+            Box::new(io::stdout())
+        };
+        self.out = Some(match format {
+            RecordFormat::Ogg => {
+                let mut options = OggOpusOptions::new(ogg_serial(pkt.ssrc, 0), pkt.channels.max(1));
+                options.input_rate = vars.rate;
+                if !vars.description.is_empty() {
+                    options
+                        .comments
+                        .push(format!("KA9Q_DESCRIPTION={}", vars.description));
+                }
+                match OggOpusWriter::new(writer, options) {
+                    Ok(w) => CatOut::Ogg(w),
+                    Err(e) => {
+                        eprintln!("pcmrecord: Ogg Opus: {e}");
+                        return false;
+                    }
+                }
+            }
+            _ => CatOut::Raw(writer),
+        });
+        self.started = true;
+        true
     }
 
-    fn write(&mut self, samples: &[f32]) -> bool {
-        let write = |out: &mut dyn Write| -> bool {
-            for &s in samples {
-                if out
-                    .write_all(&f32_to_i16_sat(s * 32768.0).to_le_bytes())
-                    .is_err()
-                {
+    fn write_packet(&mut self, pkt: &AudioPacket, opts: &Options, vars: &ExecVars) -> bool {
+        if !self.started && !self.start(pkt, opts, vars) {
+            return false;
+        }
+        let format = self.format.unwrap_or(RecordFormat::Wav);
+        match format {
+            RecordFormat::Ogg => {
+                let Some(spp) = opus_packet_samples(&pkt.payload) else {
+                    return true;
+                };
+                let Some(CatOut::Ogg(w)) = &mut self.out else {
+                    return false;
+                };
+                if w.write_packet(&pkt.payload, spp).is_err() {
                     return false;
                 }
-            }
-            // Pipes and stdout are consumed in real time; always flush.
-            let _ = out.flush();
-            true
-        };
-        match self {
-            CatSink::Stdout => {
-                let mut out = io::stdout().lock();
-                write(&mut out)
-            }
-            CatSink::Child(c) => {
-                if let Some(stdin) = &mut c.stdin {
-                    write(stdin)
-                } else {
-                    true
+                if opts.flush && w.flush().is_err() {
+                    return false;
                 }
+                true
+            }
+            RecordFormat::Raw if matches!(pkt.encoding, Encoding::Opus | Encoding::OpusVoip) => {
+                // `--wav --raw`: headerless decoded S16LE.
+                let mut samples = Vec::new();
+                if pkt.gap_samples > 0 {
+                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1)));
+                }
+                samples.extend_from_slice(&pkt.samples);
+                self.write_s16le(&samples)
+            }
+            RecordFormat::Raw => {
+                let Some(CatOut::Raw(w)) = &mut self.out else {
+                    return false;
+                };
+                let frame_bytes = payload_frame_bytes(pkt.encoding, pkt.channels.max(1));
+                if let Some(fb) = frame_bytes {
+                    if pkt.gap_samples > 0 {
+                        let zeros = vec![0u8; pkt.gap_samples.min(pkt.rate.max(1)) as usize * fb];
+                        if w.write_all(&zeros).is_err() {
+                            return false;
+                        }
+                    }
+                }
+                if w.write_all(&pkt.payload).is_err() {
+                    return false;
+                }
+                w.flush().is_ok()
+            }
+            RecordFormat::Wav => {
+                let mut samples = Vec::new();
+                if pkt.gap_samples > 0 {
+                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1)));
+                }
+                samples.extend_from_slice(&pkt.samples);
+                self.write_s16le(&samples)
             }
         }
+    }
+
+    fn write_s16le(&mut self, samples: &[f32]) -> bool {
+        let Some(CatOut::Raw(w)) = &mut self.out else {
+            return false;
+        };
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            bytes.extend_from_slice(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
+        }
+        if w.write_all(&bytes).is_err() {
+            return false;
+        }
+        // Pipes and stdout are consumed in real time; always flush.
+        w.flush().is_ok()
     }
 
     fn finish(mut self) {
-        if let CatSink::Child(c) = &mut self {
-            drop(c.stdin.take());
+        if let Some(CatOut::Ogg(w)) = self.out.take() {
+            let _ = w.finish();
+        } else {
+            drop(self.out.take());
+        }
+        // Dropping the writer closes the child's stdin before we wait.
+        if let Some(mut c) = self.child.take() {
             let _ = c.wait();
         }
     }
@@ -902,9 +1215,8 @@ fn build_path(
     if opts.prefix_source {
         name = format!("{}_{}", format_socket(&source), name);
     }
-    if segment > 0 {
-        name.push_str(&format!("-{segment}"));
-    }
+    // C relies on the per-segment timestamp in the name; `unique_path`
+    // appends a digit only if two segments land in the same tenth-second.
     let mut dir = opts.directory.clone();
     if opts.subdirs {
         dir = dir

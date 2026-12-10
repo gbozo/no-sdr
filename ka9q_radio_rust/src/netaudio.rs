@@ -8,8 +8,10 @@
 //! updates its payload table whenever a beacon arrives.  This mirrors
 //! `process_status()`/`add_pt()` in the C `pcmrecord`/`monitor` tools.
 //!
-//! [`AudioStream::raw_payload`] keeps the exact RTP payloads (and skips Opus
-//! decoding) so `pcmrecord --ogg` can record a lossless Ogg Opus stream.
+//! [`AudioStream::raw_payload`] keeps the exact RTP payloads so `pcmrecord`
+//! can record a lossless Ogg Opus stream or write the advertised encoding
+//! verbatim with `--raw`.  Opus decoding can be kept on with
+//! [`AudioStream::set_decode_opus_in_raw`] when a WAV fallback is needed.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -54,10 +56,14 @@ pub struct AudioStream {
     pub rate: u32,
     pub channels: u8,
     pub encoding: Encoding,
-    /// Capture exact RTP payloads and skip Opus decoding (used by
-    /// `pcmrecord --ogg` so packets can be muxed losslessly).  PCM encodings
-    /// are still decoded so the WAV fallback keeps working.
+    /// Capture exact RTP payloads (used by `pcmrecord` so packets can be
+    /// muxed losslessly or written as-is).  PCM encodings are still decoded
+    /// so the WAV fallback keeps working.
     pub raw_payload: bool,
+    /// Decode Opus packets even when [`raw_payload`](Self::raw_payload) is
+    /// set.  `pcmrecord --wav` needs the decoded PCM as a fallback; an
+    /// Ogg-only recording can leave this off to save CPU.
+    pub decode_opus_in_raw: bool,
     pub ssrc: u32,
     pub packets: u64,
     pub bytes: u64,
@@ -145,6 +151,7 @@ impl AudioStream {
             channels,
             encoding: Encoding::S16Be,
             raw_payload: false,
+            decode_opus_in_raw: true,
             ssrc: 0,
             packets: 0,
             bytes: 0,
@@ -164,6 +171,12 @@ impl AudioStream {
     /// Enable or disable exact-payload capture mode.
     pub fn set_raw_payload(&mut self, enabled: bool) {
         self.raw_payload = enabled;
+    }
+
+    /// Keep decoding Opus packets while exact-payload capture is enabled.
+    /// Disable this for a pure Ogg Opus copy.
+    pub fn set_decode_opus_in_raw(&mut self, enabled: bool) {
+        self.decode_opus_in_raw = enabled;
     }
 
     /// Update the payload mapping from a status beacon.
@@ -295,7 +308,7 @@ impl AudioStream {
         let mut raw_payload = Vec::new();
         let spp: u32;
         match encoding {
-            Encoding::Opus | Encoding::OpusVoip if self.raw_payload => {
+            Encoding::Opus | Encoding::OpusVoip if self.raw_payload && !self.decode_opus_in_raw => {
                 // Leave the Opus packet untouched: the recorded Ogg file is
                 // bit-exact with the RTP payload.
                 spp = crate::oggopus::opus_packet_samples(payload).unwrap_or(0);
