@@ -81,6 +81,7 @@ Working rules for this pass:
 - `0f2f529` filter2 Kaiser beta.
 - `46d6ff4` control maxdelay/update options.
 - `c0e2894` RDS TMC events/locations/system info.
+- `c62d4c6` foreground decode persistence + AFSK bandpass.
 
 ## Open items
 
@@ -101,8 +102,8 @@ Working rules for this pass:
 5. Packetd now follows per-SSRC sessions, status-driven input joins and rate
    changes; RTCP/SAP/Avahi and name/TOS options remain.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
-   full reorder/resequence queues are not.  AFSK has no analytic bandpass and
-   native decoder results are not persisted to SQLite.
+   full reorder/resequence queues are not.  AFSK uses an equivalent 600-3000 Hz
+   bandpass, and native decoder results now persist to SQLite.
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
    averaging clamps and full-span groups; it still reconstructs history from
    overlap-save blocks rather than a front-end raw-A/D ring.
