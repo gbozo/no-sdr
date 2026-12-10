@@ -95,6 +95,8 @@ Working rules for this pass:
 - `ad19e03` live cfg, Opus rebuilds, RDS status TLVs.
 - `f2292e1` wideband spectrum output channels.
 - `ee2780b` front-end read retry + status interval.
+- `e226d06` opus tool defaults, pcmcat latch, pipe mixing.
+- `8efa0b8` multicast TTL, status ports, dynamic groups.
 
 ## Open items
 
@@ -104,11 +106,11 @@ Working rules for this pass:
 2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
    not used by the single-input filter, and `advertise`/`dns`/`static` have no
    Avahi consumer.
-3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump now cover the main
-   C flows, including packetd RTCP RR/BYE/SAP/Avahi, monitor format rotation,
-   pcmcat exact payloads, control real delete/deterministic selection, and
-   metadump locale/TLV formatting. Remaining: F16 WAV uses C's nonstandard
-   format and locale grouping is approximate.
+3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump/opusd/opussend
+   now cover the main C flows, including RTCP/SAP/Avahi, TTL defaults, pipe
+   mixing, exact payloads and deterministic control selection. Remaining:
+   F16 WAV uses C's nonstandard format, locale grouping is approximate, and
+   monitor pipe mixing is packet-arrival driven rather than PortAudio-clocked.
 4. Front-end backends: Soapy rate snapping/per-element gain and scale_AD are
    in; SDRplay/Airspy HF+/ELAD remain attenuator-only, and Airspy real-ADC
    absolute IF-power accounting differs by 3 dB.  `if_power_max` has no C TLV.
@@ -124,5 +126,6 @@ Working rules for this pass:
    overlap-save blocks rather than a front-end raw-A/D ring.
 8. Real-input filter bin selection, RTP epoch, static startup LO, C control
    port 5006, fresh poll responses, raw tool payloads, squelch-tail/poll
-   cadence, DNS gating and Avahi publication now match C.
+   cadence, DNS gating, Avahi, TTL-0 loopback and IGMP output joins now match C.
+   A dedicated metadata socket for split data/status interfaces is still absent.
 9. Tests: expand parity-focused coverage for config expansion and tools.
