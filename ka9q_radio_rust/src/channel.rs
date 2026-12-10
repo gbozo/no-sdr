@@ -641,7 +641,35 @@ impl ChannelRuntime {
         let opus_rate = 48_000;
         let opus_channels = 2u8;
         let opus = if matches!(cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
-            Some(OpusEncoder::default_for(opus_rate, opus_channels)?)
+            // Apply the configured OPUS_* settings, as audio.c setup_opus().
+            use opus::{Application, Bandwidth, Signal};
+            let app = match cfg.opus_application {
+                2048 => Application::Voip,
+                2051 => Application::LowDelay,
+                _ => Application::Audio,
+            };
+            let bw = match cfg.opus_bandwidth {
+                1101 => Bandwidth::Narrowband,
+                1102 => Bandwidth::Mediumband,
+                1103 => Bandwidth::Wideband,
+                1104 => Bandwidth::Superwideband,
+                _ => Bandwidth::Fullband,
+            };
+            let sig = match cfg.opus_signal {
+                3001 => Signal::Voice,
+                3002 => Signal::Music,
+                _ => Signal::Auto,
+            };
+            Some(OpusEncoder::new(
+                opus_rate,
+                opus_channels,
+                app,
+                cfg.opus_bitrate,
+                bw,
+                sig,
+                cfg.opus_fec > 0,
+                cfg.opus_dtx,
+            )?)
         } else {
             None
         };
@@ -989,6 +1017,9 @@ impl ChannelRuntime {
                 } else {
                     self.packets += 1;
                 }
+            } else {
+                // DTX suppresses the packet but not the RTP clock.
+                self.rtp.timestamp = self.rtp.timestamp.wrapping_add(chunk as u32);
             }
             self.queue_age = 0;
         }
