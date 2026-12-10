@@ -128,6 +128,11 @@ const PTY_NAMES: [&str; 32] = [
     "Alarm",
 ];
 
+/// Programme type name for a PTY code, using the same table as the decoder.
+pub fn pty_name(code: u8) -> &'static str {
+    PTY_NAMES.get(code as usize).copied().unwrap_or("None")
+}
+
 /// Frequency band used by an alternative-frequency code (EN 50067 3.2.1.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AfBand {
@@ -293,7 +298,7 @@ pub struct RdsData {
 
 impl RdsData {
     pub fn pty_name(&self) -> &'static str {
-        PTY_NAMES.get(self.pty as usize).copied().unwrap_or("None")
+        pty_name(self.pty)
     }
 
     /// Alternative-frequency channel codes in transmission order.

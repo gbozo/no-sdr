@@ -217,6 +217,21 @@ status_types! {
     SWEEP_DURATION = 119,
     SWEEP_PERIOD = 120,
     SWEEP_START = 121,
+    // --- Rust-port extension TLVs (C radiod stops at SWEEP_START) ---------
+    // Unknown TLV types are ignored by the C decoder and by older Rust
+    // receivers, so these are wire-compatible extensions.  They let status
+    // beacons carry the RDS decoder state that wfm.c currently only prints.
+    RDS_PI = 122,
+    RDS_PTY = 123,
+    RDS_FLAGS = 124,
+    RDS_PS = 125,
+    RDS_RT = 126,
+    RDS_DI = 127,
+    RDS_ECC = 128,
+    RDS_LANGUAGE = 129,
+    RDS_GROUPS = 130,
+    RDS_CLOCK = 131,
+    RDS_AF = 132,
 }
 
 /// Demodulator kinds (`enum demod_type`).
@@ -645,6 +660,118 @@ impl Default for FrontendStatus {
     }
 }
 
+/// RDS clock (group 4A) carried in an [`RdsStatus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdsClockStatus {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    /// Local-time offset from UTC in half hours (`+1` = UTC+00:30).
+    pub offset_half_hours: i8,
+}
+
+impl RdsClockStatus {
+    /// Fixed 7-byte wire form used by [`StatusType::RDS_CLOCK`].
+    fn to_bytes(self) -> [u8; 7] {
+        let [y0, y1] = (self.year as i16).to_be_bytes();
+        [
+            y0,
+            y1,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.offset_half_hours as u8,
+        ]
+    }
+
+    pub fn from_bytes(value: &[u8]) -> Option<Self> {
+        if value.len() < 7 {
+            return None;
+        }
+        Some(Self {
+            year: i16::from_be_bytes([value[0], value[1]]) as i32,
+            month: value[2],
+            day: value[3],
+            hour: value[4],
+            minute: value[5],
+            offset_half_hours: value[6] as i8,
+        })
+    }
+}
+
+/// RDS decoder state exposed as the [`RDS_PI`](StatusType::RDS_PI) ..
+/// [`RDS_CLOCK`](StatusType::RDS_CLOCK) extension TLV set.
+///
+/// `wfm.c` decodes RDS but leaves it to a caller to print; the Rust port
+/// decodes a much richer [`crate::demod::rds::RdsData`] and would otherwise
+/// discard it.  Beacons carry the broadcast-relevant core so `control`,
+/// `metadump` and monitoring tools can show the station identity without a
+/// new side channel.  The type codes sit above the C `SWEEP_START` value and
+/// are ignored by decoders that do not know them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RdsStatus {
+    pub pi: u16,
+    pub pty: u8,
+    pub tp: bool,
+    pub ta: bool,
+    pub ms: bool,
+    pub synced: bool,
+    /// Decoder identification bits d3..d0 mapped to bits 3..0.
+    pub di: u8,
+    pub ecc: Option<u8>,
+    pub language: Option<u8>,
+    pub ps: String,
+    pub rt: String,
+    /// Alternative frequencies in kHz, deduplicated and in list order.
+    pub af: Vec<u32>,
+    /// Completed RDS groups seen by the decoder.
+    pub groups: u64,
+    pub clock: Option<RdsClockStatus>,
+}
+
+impl RdsStatus {
+    /// Project the full decoder state onto the fields that fit in a status
+    /// beacon.
+    pub fn from_rds(data: &crate::demod::rds::RdsData) -> Self {
+        Self {
+            pi: data.pi,
+            pty: data.pty,
+            tp: data.tp,
+            ta: data.ta,
+            ms: data.ms,
+            synced: data.synced,
+            di: data.di,
+            ecc: data.ecc,
+            language: data.language,
+            ps: data.ps.clone(),
+            rt: data.rt.clone(),
+            af: data.af_frequencies_khz(),
+            groups: data.groups,
+            clock: data.clock.map(|c| RdsClockStatus {
+                year: c.year,
+                month: c.month,
+                day: c.day,
+                hour: c.hour,
+                minute: c.minute,
+                offset_half_hours: c.offset_half_hours,
+            }),
+        }
+    }
+
+    pub fn pty_name(&self) -> &'static str {
+        crate::demod::rds::pty_name(self.pty)
+    }
+
+    /// True once the decoder has seen any usable RDS group.  A channel that
+    /// merely has the RDS decoder attached should not emit a beacon TLV.
+    pub fn is_reportable(&self) -> bool {
+        self.synced || self.groups > 0 || self.pi != 0
+    }
+}
+
 /// Channel state decoded from a status beacon.
 #[derive(Debug, Clone)]
 pub struct ChannelStatus {
@@ -724,6 +851,8 @@ pub struct ChannelStatus {
     pub output_errors: u64,
     pub tp1: f32,
     pub tp2: f32,
+    /// RDS state for WFM channels (extension TLVs, see [`RdsStatus`]).
+    pub rds: Option<RdsStatus>,
     pub spectrum: SpectrumStatus,
     pub bin_bytes: Vec<u8>,
 }
@@ -822,6 +951,7 @@ impl Default for ChannelStatus {
             output_errors: 0,
             tp1: f32::NAN,
             tp2: f32::NAN,
+            rds: None,
             spectrum: SpectrumStatus::default(),
             bin_bytes: Vec::new(),
         }
@@ -888,7 +1018,14 @@ impl ChannelStatus {
                 StatusType::OUTPUT_ERRORS => self.output_errors = t.as_u64(),
                 StatusType::MAXDELAY => self.maxdelay = t.as_i32(),
                 StatusType::NOISE_DENSITY => self.n0 = dB2power(t.as_f32()),
-                StatusType::DEMOD_TYPE => self.demod_type = DemodType::from_i32(t.as_i32()),
+                StatusType::DEMOD_TYPE => {
+                    self.demod_type = DemodType::from_i32(t.as_i32());
+                    // RDS only exists for WFM; clear a stale snapshot when a
+                    // reused ChannelStatus sees a different demodulator.
+                    if self.demod_type != DemodType::Wfm {
+                        self.rds = None;
+                    }
+                }
                 StatusType::PRESET => {
                     self.preset = t.as_string_lossy().into_owned();
                 }
@@ -966,6 +1103,53 @@ impl ChannelStatus {
                     }
                 }
                 StatusType::BIN_BYTE_DATA => self.bin_bytes = t.value.to_vec(),
+                StatusType::RDS_PI => {
+                    self.rds.get_or_insert_with(Default::default).pi = t.as_u32() as u16;
+                }
+                StatusType::RDS_PTY => {
+                    self.rds.get_or_insert_with(Default::default).pty = t.as_u8();
+                }
+                StatusType::RDS_FLAGS => {
+                    let rds = self.rds.get_or_insert_with(Default::default);
+                    let flags = t.as_u8();
+                    rds.tp = flags & 0x01 != 0;
+                    rds.ta = flags & 0x02 != 0;
+                    rds.ms = flags & 0x04 != 0;
+                    rds.synced = flags & 0x08 != 0;
+                }
+                StatusType::RDS_PS => {
+                    self.rds.get_or_insert_with(Default::default).ps =
+                        t.as_string_lossy().into_owned();
+                }
+                StatusType::RDS_RT => {
+                    self.rds.get_or_insert_with(Default::default).rt =
+                        t.as_string_lossy().into_owned();
+                }
+                StatusType::RDS_DI => {
+                    self.rds.get_or_insert_with(Default::default).di = t.as_u8();
+                }
+                StatusType::RDS_ECC => {
+                    self.rds.get_or_insert_with(Default::default).ecc = Some(t.as_u8());
+                }
+                StatusType::RDS_LANGUAGE => {
+                    self.rds.get_or_insert_with(Default::default).language = Some(t.as_u8());
+                }
+                StatusType::RDS_GROUPS => {
+                    self.rds.get_or_insert_with(Default::default).groups = t.as_u64();
+                }
+                StatusType::RDS_AF => {
+                    let rds = self.rds.get_or_insert_with(Default::default);
+                    rds.af = t
+                        .value
+                        .chunks_exact(4)
+                        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                }
+                StatusType::RDS_CLOCK => {
+                    if let Some(clock) = RdsClockStatus::from_bytes(t.value) {
+                        self.rds.get_or_insert_with(Default::default).clock = Some(clock);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1265,6 +1449,51 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
     }
     // C sends these after the mode-specific section, even for spectrum.
     e.int64(StatusType::OUTPUT_METADATA_PACKETS, ch.metadata_packets);
+    // Rust extension: RDS decoder state (codes above the C SWEEP_START).
+    if let Some(rds) = &ch.rds {
+        if rds.is_reportable() {
+            e.int32(StatusType::RDS_PI, rds.pi as u32);
+            e.byte(StatusType::RDS_PTY, rds.pty);
+            let mut flags = 0u8;
+            if rds.tp {
+                flags |= 0x01;
+            }
+            if rds.ta {
+                flags |= 0x02;
+            }
+            if rds.ms {
+                flags |= 0x04;
+            }
+            if rds.synced {
+                flags |= 0x08;
+            }
+            e.byte(StatusType::RDS_FLAGS, flags);
+            if !rds.ps.is_empty() {
+                e.string(StatusType::RDS_PS, &rds.ps);
+            }
+            if !rds.rt.is_empty() {
+                e.string(StatusType::RDS_RT, &rds.rt);
+            }
+            e.byte(StatusType::RDS_DI, rds.di);
+            if let Some(ecc) = rds.ecc {
+                e.byte(StatusType::RDS_ECC, ecc);
+            }
+            if let Some(language) = rds.language {
+                e.byte(StatusType::RDS_LANGUAGE, language);
+            }
+            e.int64(StatusType::RDS_GROUPS, rds.groups);
+            if !rds.af.is_empty() {
+                let mut af = Vec::with_capacity(rds.af.len() * 4);
+                for khz in &rds.af {
+                    af.extend_from_slice(&khz.to_be_bytes());
+                }
+                e.raw(StatusType::RDS_AF, &af);
+            }
+            if let Some(clock) = rds.clock {
+                e.raw(StatusType::RDS_CLOCK, &clock.to_bytes());
+            }
+        }
+    }
     if !ch.tp1.is_nan() {
         e.float(StatusType::TP1, ch.tp1);
     }
@@ -1279,7 +1508,7 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
 
 /// Human-readable one-line summary used by `metadump` and logs.
 pub fn summarize(frontend: &FrontendStatus, ch: &ChannelStatus) -> String {
-    format!(
+    let mut out = format!(
         "{} ssrc={:08x} {:.6} MHz {} bw={:.1}..{:.1} Hz out={} Hz {}",
         frontend.description,
         ch.ssrc,
@@ -1289,7 +1518,18 @@ pub fn summarize(frontend: &FrontendStatus, ch: &ChannelStatus) -> String {
         ch.filter_high,
         ch.output_samprate,
         ch.output_encoding.name(),
-    )
+    );
+    if let Some(rds) = &ch.rds {
+        if rds.is_reportable() {
+            out.push_str(&format!(
+                " rds PI={:04X} PTY={} PS=\"{}\"",
+                rds.pi,
+                rds.pty_name(),
+                rds.ps
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1801,5 +2041,71 @@ mod tests {
         e.int(StatusType::MAXDELAY, 1);
         assert!(!is_poll(&e.buf));
         assert!(is_poll(&[]));
+    }
+
+    /// RDS is exposed as extension TLVs above the C SWEEP_START code; the
+    /// channel status encoder/decoder must round-trip it without disturbing
+    /// the standard TLVs.
+    #[test]
+    fn rds_extension_tlvs_round_trip() {
+        let mut ch = ChannelStatus {
+            ssrc: 0x1234_5678,
+            demod_type: DemodType::Wfm,
+            output_samprate: 48_000,
+            output_channels: 2,
+            ..Default::default()
+        };
+        ch.rds = Some(RdsStatus {
+            pi: 0x4321,
+            pty: 10,
+            tp: true,
+            ta: false,
+            ms: true,
+            synced: true,
+            di: 0b1010,
+            ecc: Some(0xe1),
+            language: Some(5),
+            ps: "TESTFM".into(),
+            rt: "Hello RDS".into(),
+            af: vec![87_600, 107_900],
+            groups: 1234,
+            clock: Some(RdsClockStatus {
+                year: 2026,
+                month: 12,
+                day: 10,
+                hour: 23,
+                minute: 45,
+                offset_half_hours: 2,
+            }),
+        });
+        let bytes = encode_channel_status(&FrontendStatus::default(), &ch);
+        // The extension codes must be present but outside the C range.
+        assert!(bytes.contains(&(StatusType::RDS_PI as u8)));
+        assert!((StatusType::RDS_PI as u8) > (StatusType::SWEEP_START as u8));
+
+        let mut got = ChannelStatus::default();
+        decode_status(&bytes, &mut FrontendStatus::default(), &mut got).unwrap();
+        assert_eq!(got.rds, ch.rds);
+        assert_eq!(got.demod_type, DemodType::Wfm);
+        assert_eq!(got.ssrc, 0x1234_5678);
+    }
+
+    /// A WFM status without RDS TLVs (for example from the C radiod) clears
+    /// a previously decoded snapshot only when the demodulator changes; the
+    /// beacon itself remains fully backward compatible.
+    #[test]
+    fn rds_state_is_ignored_for_non_wfm_demods() {
+        let mut got = ChannelStatus {
+            rds: Some(RdsStatus {
+                pi: 0x1111,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut e = Encoder::new();
+        e.byte(StatusType::DEMOD_TYPE, DemodType::Fm as i32 as u8);
+        e.eol();
+        decode_status(&e.finish(), &mut FrontendStatus::default(), &mut got).unwrap();
+        assert!(got.rds.is_none());
     }
 }

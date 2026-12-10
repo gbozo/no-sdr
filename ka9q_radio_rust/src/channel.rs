@@ -15,7 +15,9 @@ use crate::dsp::noise::estimate_noise_density_shifted;
 use crate::modes::{ChannelConfig, WFM_COMPOSITE_SAMPRATE, WFM_OUTPUT_SAMPRATE};
 use crate::multicast::UdpSender;
 use crate::rtp::{Encoding, RtpSender};
-use crate::status::{ChannelStatus, DemodType, FrontendStatus, SpectrumStatus, StatusType};
+use crate::status::{
+    ChannelStatus, DemodType, FrontendStatus, RdsStatus, SpectrumStatus, StatusType,
+};
 use crate::util::{gps_time_ns, power2dB};
 use crate::Result;
 use crossbeam_channel::{Receiver, Sender};
@@ -503,6 +505,72 @@ pub enum FrameOutput {
     Flush,
 }
 
+/// Build the Opus encoder and resampler for a demodulator output channel
+/// count.
+///
+/// This mirrors `setup_opus()` in `audio.c`: the encoder is created for the
+/// current `output.channels`, and when WFM's pilot detector changes the
+/// output between mono and stereo the encoder has to be recreated (an Opus
+/// encoder cannot change channel count in place).  The resampler converts the
+/// demodulator's native rate to Opus's 48 kHz; it carries the same channel
+/// count as the encoder.
+fn build_opus_encoder(
+    cfg: &ChannelConfig,
+    audio_rate: u32,
+    channels: u8,
+) -> Result<(Option<OpusEncoder>, Option<LinearResampler>, u32, u8)> {
+    let opus_rate = 48_000;
+    let opus_channels = channels.clamp(1, 2);
+    if !matches!(cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
+        return Ok((None, None, opus_rate, opus_channels));
+    }
+    #[cfg(feature = "opus")]
+    let opus = {
+        // Apply the configured OPUS_* settings, as audio.c setup_opus().
+        use opus::{Application, Bandwidth, Signal};
+        let app = match cfg.opus_application {
+            2048 => Application::Voip,
+            2051 => Application::LowDelay,
+            _ => Application::Audio,
+        };
+        let bw = match cfg.opus_bandwidth {
+            1101 => Bandwidth::Narrowband,
+            1102 => Bandwidth::Mediumband,
+            1103 => Bandwidth::Wideband,
+            1104 => Bandwidth::Superwideband,
+            _ => Bandwidth::Fullband,
+        };
+        let sig = match cfg.opus_signal {
+            3001 => Signal::Voice,
+            3002 => Signal::Music,
+            _ => Signal::Auto,
+        };
+        OpusEncoder::new(
+            opus_rate,
+            opus_channels,
+            app,
+            cfg.opus_bitrate,
+            bw,
+            sig,
+            cfg.opus_fec > 0,
+            cfg.opus_dtx,
+        )?
+    };
+    #[cfg(not(feature = "opus"))]
+    let opus = OpusEncoder::default_for(opus_rate, opus_channels)?;
+    let resampler = if audio_rate != opus_rate {
+        Some(LinearResampler::new(
+            audio_rate,
+            opus_rate,
+            opus_channels as usize,
+            opus_channels as usize,
+        ))
+    } else {
+        None
+    };
+    Ok((Some(opus), resampler, opus_rate, opus_channels))
+}
+
 /// Runtime state of one demodulator channel.
 pub struct ChannelRuntime {
     pub cfg: ChannelConfig,
@@ -691,59 +759,8 @@ impl ChannelRuntime {
                 // Fall back to 16-bit mono at the audio rate.
                 122
             };
-        let opus_rate = 48_000;
-        let opus_channels = cfg.channels.clamp(1, 2);
-        let opus = if matches!(cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
-            #[cfg(feature = "opus")]
-            {
-                // Apply the configured OPUS_* settings, as audio.c setup_opus().
-                use opus::{Application, Bandwidth, Signal};
-                let app = match cfg.opus_application {
-                    2048 => Application::Voip,
-                    2051 => Application::LowDelay,
-                    _ => Application::Audio,
-                };
-                let bw = match cfg.opus_bandwidth {
-                    1101 => Bandwidth::Narrowband,
-                    1102 => Bandwidth::Mediumband,
-                    1103 => Bandwidth::Wideband,
-                    1104 => Bandwidth::Superwideband,
-                    _ => Bandwidth::Fullband,
-                };
-                let sig = match cfg.opus_signal {
-                    3001 => Signal::Voice,
-                    3002 => Signal::Music,
-                    _ => Signal::Auto,
-                };
-                Some(OpusEncoder::new(
-                    opus_rate,
-                    opus_channels,
-                    app,
-                    cfg.opus_bitrate,
-                    bw,
-                    sig,
-                    cfg.opus_fec > 0,
-                    cfg.opus_dtx,
-                )?)
-            }
-            #[cfg(not(feature = "opus"))]
-            {
-                Some(OpusEncoder::default_for(opus_rate, opus_channels)?)
-            }
-        } else {
-            None
-        };
-        let resampler =
-            if opus.is_some() && (audio_rate != opus_rate || cfg.channels != opus_channels) {
-                Some(LinearResampler::new(
-                    audio_rate,
-                    opus_rate,
-                    cfg.channels.max(1) as usize,
-                    opus_channels as usize,
-                ))
-            } else {
-                None
-            };
+        let (opus, resampler, opus_rate, opus_channels) =
+            build_opus_encoder(&cfg, audio_rate, cfg.channels)?;
         let dest = cfg.dest;
         let mut out = None;
         let mut status_out = None;
@@ -980,16 +997,16 @@ impl ChannelRuntime {
         }
         let stats = self.demod.stats();
         if stats.output_channels != 0 && stats.output_channels != self.output_channels {
-            self.output_channels = stats.output_channels;
-            // C flushes the pending packet queue on a channel-count change.
-            self.out_queue.clear();
-            self.queue_age = 0;
-            if let Some(pt) = crate::rtp::PayloadMap::new().find_or_alloc(
-                self.audio_rate,
-                self.output_channels,
-                self.cfg.encoding,
-            ) {
-                self.payload_type = pt;
+            let channels = stats.output_channels.clamp(1, 2);
+            // wfm.c flushes the pending queue, reallocates the payload type
+            // and lets setup_opus() rebuild the encoder for the new channel
+            // count.  Do the same so Opus never keeps encoding stereo data
+            // into a stale mono configuration (or vice versa).
+            if let Err(e) = self.rebuild_output_encoder(channels) {
+                self.errors += 1;
+                eprintln!("channel {:08x} encoder rebuild: {e}", self.ssrc);
+            } else {
+                self.output_channels = channels;
             }
         }
         self.output_power = stats.output_power;
@@ -1022,6 +1039,38 @@ impl ChannelRuntime {
         self.samples += (block.samples.len() / block.channels as usize) as u64;
         self.silence = block.silent;
         Ok(Some(FrameOutput::Audio(block.samples)))
+    }
+
+    /// Rebuild the encoder chain for a new demodulator output channel count.
+    ///
+    /// `wfm.c` does this inline whenever the pilot detector flips between
+    /// mono and stereo: it flushes queued audio at the old channel count,
+    /// reallocates the RTP payload type, and `setup_opus()` recreates the
+    /// encoder because libopus encoders are fixed at their creation channel
+    /// count.  Pending audio is flushed first so the RTP timestamp keeps
+    /// advancing past every sample that was already queued.
+    fn rebuild_output_encoder(&mut self, channels: u8) -> Result<()> {
+        self.flush()?;
+        // Drop any sub-frame remainder the encoder could not emit.
+        self.out_queue.clear();
+        self.queue_age = 0;
+        let (opus, resampler, opus_rate, opus_channels) =
+            build_opus_encoder(&self.cfg, self.audio_rate, channels)?;
+        self.opus = opus;
+        self.resampler = resampler;
+        self.opus_rate = opus_rate;
+        self.opus_channels = opus_channels;
+        let rate = if self.opus.is_some() {
+            self.opus_rate
+        } else {
+            self.audio_rate
+        };
+        if let Some(pt) =
+            crate::rtp::PayloadMap::new().find_or_alloc(rate, channels, self.cfg.encoding)
+        {
+            self.payload_type = pt;
+        }
+        Ok(())
     }
 
     /// Encode and transmit one demodulated block.  This follows
@@ -1340,6 +1389,13 @@ impl ChannelRuntime {
             maxdelay: self.cfg.buffer.clamp(0, 12) as i32,
             options: self.cfg.options,
             output_errors: self.errors,
+            rds: match &self.demod {
+                Demod::Wfm(w) => w
+                    .rds_data()
+                    .filter(|d| d.groups > 0 || d.synced || d.pi != 0)
+                    .map(RdsStatus::from_rds),
+                _ => None,
+            },
             spectrum: self.spectrum.clone(),
             bin_bytes: self.bin_bytes.clone(),
             ..Default::default()
@@ -1559,6 +1615,9 @@ impl ChannelRuntime {
             ChannelCommand::SetTtl(v) => {
                 self.cfg.ttl = v;
                 if let Some(out) = &mut self.out {
+                    let _ = out.set_ttl(v);
+                }
+                if let Some(out) = &mut self.status_out {
                     let _ = out.set_ttl(v);
                 }
             }
@@ -1848,6 +1907,61 @@ mod stream_tests {
         assert_eq!(status.status_interval, 0);
         let packet = crate::status::encode_channel_status(&fe, &status);
         assert!(packet.len() > 8);
+    }
+
+    /// wfm.c recreates the Opus encoder when the pilot detector changes the
+    /// output channel count; the Rust runtime must do the same, including the
+    /// status beacon's channel count and the packet queue geometry.
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_encoder_rebuilds_for_wfm_channel_change() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Wfm;
+        cfg.channels = 2;
+        cfg.encoding = Encoding::Opus;
+        let mut rt = runtime_with(cfg);
+        assert_eq!(rt.opus_channels, 2);
+        assert_eq!(rt.queue_channels(), 2);
+        assert!(rt.opus.is_some());
+        // WFM audio is already at Opus's 48 kHz, so no resampler is needed.
+        assert!(rt.resampler.is_none());
+
+        rt.rebuild_output_encoder(1).unwrap();
+        assert_eq!(rt.opus_channels, 1);
+        assert_eq!(rt.queue_channels(), 1);
+        assert!(rt.opus.is_some());
+        assert!(rt.resampler.is_none());
+
+        let fe = FrontendStatus {
+            samprate: 24_000.0,
+            frequency: 10_000_000.0,
+            ..Default::default()
+        };
+        let status = rt.status(&fe);
+        assert_eq!(status.output_channels, 1);
+        assert_eq!(status.output_samprate, 48_000);
+
+        rt.rebuild_output_encoder(2).unwrap();
+        assert_eq!(rt.opus_channels, 2);
+        assert_eq!(rt.status(&fe).output_channels, 2);
+    }
+
+    /// A 12 kHz linear channel resamples to 48 kHz for Opus at the same
+    /// channel count as the encoder, and follows a channel-count change.
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_resampler_tracks_channel_count() {
+        let mut cfg = ChannelConfig::default();
+        cfg.encoding = Encoding::Opus;
+        let mut rt = runtime_with(cfg);
+        assert!(rt.resampler.is_some());
+        // 120 mono frames at 12 kHz -> 480 mono frames at 48 kHz.
+        let out = rt.resampler.as_mut().unwrap().process(&vec![0.0; 120]);
+        assert_eq!(out.len(), 480);
+
+        rt.rebuild_output_encoder(2).unwrap();
+        let out = rt.resampler.as_mut().unwrap().process(&vec![0.0; 120 * 2]);
+        assert_eq!(out.len(), 480 * 2);
     }
 }
 

@@ -364,14 +364,23 @@ fn process_packet(
     print!("{} {} {}", format_unix_time(unix_ns), src, cr);
     if summary {
         println!(
-            " {} {:.6} MHz {} bw {:.0}..{:.0} out {} Hz {}",
+            " {} {:.6} MHz {} bw {:.0}..{:.0} out {} Hz {}{}",
             frontend.description,
             ch.tune_freq / 1e6,
             ch.demod_type.name(),
             ch.filter_low,
             ch.filter_high,
             ch.output_samprate,
-            ch.output_encoding.name()
+            ch.output_encoding.name(),
+            match &ch.rds {
+                Some(rds) if rds.is_reportable() => format!(
+                    " rds PI={:04X} {} PS=\"{}\"",
+                    rds.pi,
+                    rds.pty_name(),
+                    rds.ps
+                ),
+                _ => String::new(),
+            }
         );
     } else {
         print!("{}", format_metadata(&buf[1..], newline, number_format));

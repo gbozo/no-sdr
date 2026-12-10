@@ -531,6 +531,52 @@ pub fn format_tlv(ty_code: u8, t: &Tlv<'_>, nf: &NumberFormat) -> String {
             nf.decimal(t.as_f32() as f64, 1, false)
         ),
         LIFETIME => format!("lifetime {} frames", t.as_i32()),
+        RDS_PI => format!("RDS PI {:04X}", t.as_u32()),
+        RDS_PTY => format!(
+            "RDS PTY {} ({})",
+            t.as_u8(),
+            crate::demod::rds::pty_name(t.as_u8())
+        ),
+        RDS_FLAGS => {
+            let f = t.as_u8();
+            format!(
+                "RDS flags{}{}{}{}",
+                if f & 0x01 != 0 { " TP" } else { "" },
+                if f & 0x02 != 0 { " TA" } else { "" },
+                if f & 0x04 != 0 { " MS" } else { "" },
+                if f & 0x08 != 0 {
+                    " synced"
+                } else {
+                    " unsynced"
+                },
+            )
+        }
+        RDS_PS => format!("RDS PS \"{}\"", t.as_string_lossy()),
+        RDS_RT => format!("RDS RT \"{}\"", t.as_string_lossy()),
+        RDS_DI => format!("RDS DI 0x{:x}", t.as_u8()),
+        RDS_ECC => format!("RDS ECC 0x{:02X}", t.as_u8()),
+        RDS_LANGUAGE => format!("RDS language {}", t.as_u8()),
+        RDS_GROUPS => format!("RDS groups {}", nf.uint(t.as_u64())),
+        RDS_AF => {
+            let list: Vec<String> = t
+                .value
+                .chunks_exact(4)
+                .map(|c| {
+                    format!(
+                        "{:.1}",
+                        u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 / 1000.0
+                    )
+                })
+                .collect();
+            format!("RDS AF {}", list.join(","))
+        }
+        RDS_CLOCK => match crate::status::RdsClockStatus::from_bytes(t.value) {
+            Some(c) => format!(
+                "RDS clock {:04}-{:02}-{:02} {:02}:{:02} UTC{:+}",
+                c.year, c.month, c.day, c.hour, c.minute, c.offset_half_hours
+            ),
+            None => format!("RDS clock ({} bytes)", t.value.len()),
+        },
         _ => format!("unknown type {ty_code} length {}", t.value.len()),
     }
 }

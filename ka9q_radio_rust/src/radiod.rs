@@ -66,7 +66,10 @@ pub struct ChannelInfo {
 
 struct ChannelHandle {
     ssrc: u32,
-    cfg: ChannelConfig,
+    /// Live configuration snapshot shared with the channel worker, so tune /
+    /// filter / list queries and retune decisions see post-command values
+    /// instead of the configuration captured at creation time.
+    cfg: Arc<Mutex<ChannelConfig>>,
     /// The runtime is created in `Radiod::new` (so configuration errors are
     /// reported early) and moved into its worker thread by `run()`.
     runtime: Option<ChannelRuntime>,
@@ -162,6 +165,7 @@ pub struct Radiod {
     template: ChannelConfig,
     status_addr: SocketAddr,
     status_sender: Option<UdpSender>,
+    metadata_ttl: u8,
     cmd_rx: Option<Receiver<CommandPacket>>,
     polls: PollScheduler,
     finish_rx: Receiver<ChannelEvent>,
@@ -278,8 +282,18 @@ impl Radiod {
             SocketAddr::new(ip.into(), DEFAULT_STAT_PORT)
         };
         frontend.metadata_dest = Some(status_addr);
-        let status_sender =
-            UdpSender::new(status_addr, 0, true, frontend_cfg.iface.as_deref()).ok();
+        // control.c uses DEFAULT_MCAST_TTL = 1 for the metadata/control
+        // socket: TTL 0 only reaches the local host, so remote `control`
+        // and `metadump` never see front-end or channel beacons.  Allow an
+        // explicit [global] status-ttl override, but never accept 0.
+        let metadata_ttl = metadata_ttl(&dict);
+        let status_sender = UdpSender::new(
+            status_addr,
+            metadata_ttl,
+            true,
+            frontend_cfg.iface.as_deref(),
+        )
+        .ok();
 
         // Build the template from [global] settings, including the global preset.
         let mut template = ChannelConfig::default();
@@ -350,6 +364,7 @@ impl Radiod {
             template,
             status_addr,
             status_sender,
+            metadata_ttl,
             cmd_rx: None,
             polls: PollScheduler::default(),
             finish_rx,
@@ -546,7 +561,7 @@ impl Radiod {
             rt.set_decoder_persistence(persistence);
         }
         let status = Arc::new(Mutex::new(rt.status(&fe)));
-        let cfg = rt.cfg.clone();
+        let cfg = Arc::new(Mutex::new(rt.cfg.clone()));
         self.channels.push(ChannelHandle {
             ssrc,
             cfg,
@@ -615,11 +630,14 @@ impl Radiod {
     pub fn channels(&self) -> Vec<ChannelInfo> {
         self.channels
             .iter()
-            .map(|c| ChannelInfo {
-                ssrc: c.ssrc,
-                name: c.cfg.name.clone(),
-                freq: c.cfg.freq,
-                demod: c.cfg.demod,
+            .map(|c| {
+                let cfg = c.cfg.lock().unwrap();
+                ChannelInfo {
+                    ssrc: c.ssrc,
+                    name: cfg.name.clone(),
+                    freq: cfg.freq,
+                    demod: cfg.demod,
+                }
             })
             .collect()
     }
@@ -636,7 +654,7 @@ impl Radiod {
             .dict
             .get_string("global", "status", "radiod")
             .to_string();
-        let control_txt = vec!["TTL=0".to_string()];
+        let control_txt = vec![format!("TTL={}", self.metadata_ttl)];
         let control = AvahiService {
             name: &control_name,
             service_type: KA9Q_CTL_SERVICE,
@@ -649,21 +667,22 @@ impl Radiod {
             ads.push(a);
         }
         for ch in &self.channels {
-            if !ch.cfg.advertise {
+            let cfg = ch.cfg.lock().unwrap().clone();
+            if !cfg.advertise {
                 continue;
             }
-            let Some(dest) = ch.cfg.dest else { continue };
+            let Some(dest) = cfg.dest else { continue };
             let service_type = if matches!(
-                ch.cfg.encoding,
+                cfg.encoding,
                 crate::rtp::Encoding::Opus | crate::rtp::Encoding::OpusVoip
             ) {
                 "_opus._udp"
             } else {
                 KA9Q_RADIO_SERVICE
             };
-            let txt = vec![format!("TTL={}", ch.cfg.ttl)];
+            let txt = vec![format!("TTL={}", cfg.ttl)];
             let service = AvahiService {
-                name: &ch.cfg.name,
+                name: &cfg.name,
                 service_type,
                 port: dest.port(),
                 dns_name: &dns_name,
@@ -756,7 +775,10 @@ impl Radiod {
                 .channels
                 .iter()
                 .find(|c| c.ssrc == ssrc)
-                .map(|c| (c.cfg.low, c.cfg.high))
+                .map(|c| {
+                    let cfg = c.cfg.lock().unwrap();
+                    (cfg.low, cfg.high)
+                })
                 .unwrap_or((-5000.0, 5000.0));
             // Retune only when the requested channel would fall outside the
             // front-end passband, like set_freq() in radio.c.
@@ -860,7 +882,7 @@ impl Radiod {
             runtime.set_decoder_persistence(persistence);
         }
         let status = Arc::new(Mutex::new(runtime.status(&fe)));
-        let cfg = runtime.cfg.clone();
+        let cfg = Arc::new(Mutex::new(runtime.cfg.clone()));
         self.channels.push(ChannelHandle {
             ssrc,
             cfg,
@@ -894,7 +916,9 @@ impl Radiod {
             rx,
             self.finish_tx.clone(),
             self.channels[index].status.clone(),
+            self.channels[index].cfg.clone(),
             self.status_addr,
+            self.metadata_ttl,
             self.iface.clone(),
             self.source_cmd_tx.clone(),
             self.rtcp,
@@ -961,11 +985,18 @@ impl Radiod {
         if !self.frontend.lock().unwrap().lock {
             let half = source.sample_rate() * self.frontend_cfg.if_fraction as f64;
             let current = self.frontend.lock().unwrap().frequency;
-            if let Some(ch) = self.channels.iter().find(|c| {
-                c.cfg.freq + (c.cfg.high as f64) > current + half
-                    || c.cfg.freq + (c.cfg.low as f64) < current - half
-            }) {
-                if let Ok(actual) = source.tune(ch.cfg.freq) {
+            let mut retune = None;
+            for c in &self.channels {
+                let cfg = c.cfg.lock().unwrap();
+                if cfg.freq + (cfg.high as f64) > current + half
+                    || cfg.freq + (cfg.low as f64) < current - half
+                {
+                    retune = Some(cfg.freq);
+                    break;
+                }
+            }
+            if let Some(freq) = retune {
+                if let Ok(actual) = source.tune(freq) {
                     self.frontend.lock().unwrap().frequency = actual;
                 }
             }
@@ -1132,7 +1163,10 @@ impl Radiod {
     pub fn list_channels(&self) -> Vec<(u32, String, f64, DemodType)> {
         self.channels
             .iter()
-            .map(|c| (c.ssrc, c.cfg.name.clone(), c.cfg.freq, c.cfg.demod))
+            .map(|c| {
+                let cfg = c.cfg.lock().unwrap();
+                (c.ssrc, cfg.name.clone(), cfg.freq, cfg.demod)
+            })
             .collect()
     }
 }
@@ -1342,10 +1376,38 @@ mod tests {
         // raster tone1 applies to the raster frequencies
         assert!((freqs[1].1 - 88.5).abs() < 1e-6);
     }
+
+    /// control.c's metadata TTL is 1 (LAN-only); TTL 0 would keep beacons on
+    /// the local host where remote `control`/`metadump` never see them.
+    #[test]
+    fn metadata_ttl_defaults_to_one_and_rejects_zero() {
+        let base = Dictionary::parse("[global]\n").unwrap();
+        assert_eq!(metadata_ttl(&base), 1);
+        let zero = Dictionary::parse("[global]\nstatus-ttl = 0\n").unwrap();
+        assert_eq!(metadata_ttl(&zero), 1);
+        let custom = Dictionary::parse("[global]\nstatus-ttl = 7\n").unwrap();
+        assert_eq!(metadata_ttl(&custom), 7);
+        let global = Dictionary::parse("[global]\nttl = 3\n").unwrap();
+        assert_eq!(metadata_ttl(&global), 3);
+        // status-ttl wins over the channel output TTL.
+        let both = Dictionary::parse("[global]\nttl = 3\nstatus-ttl = 2\n").unwrap();
+        assert_eq!(metadata_ttl(&both), 2);
+    }
 }
 
 fn dict_path(dict: &Dictionary, key: &str) -> Option<std::path::PathBuf> {
     dict.get("global", key).map(std::path::PathBuf::from)
+}
+
+fn metadata_ttl(dict: &Dictionary) -> u8 {
+    // `status-ttl` is the explicit metadata override; otherwise honour the
+    // global output TTL.  Both are clamped away from 0 because TTL 0 keeps
+    // beacons on the local host.
+    dict.get("global", "status-ttl")
+        .or_else(|| dict.get("global", "ttl"))
+        .and_then(parse_number)
+        .map(|v| v.clamp(1.0, 255.0) as u8)
+        .unwrap_or(1)
 }
 
 fn radiod_rtcp_enabled(dict: &Dictionary) -> bool {

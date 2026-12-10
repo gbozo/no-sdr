@@ -10,7 +10,7 @@
 
 use num_complex::Complex32;
 
-use super::rds::RdsDecoder;
+use super::rds::{RdsData, RdsDecoder};
 use super::{DemodBlock, DemodStats};
 use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::modes::{ChannelConfig, WFM_OUTPUT_SAMPRATE};
@@ -313,6 +313,11 @@ impl WfmDemod {
         self.rds.as_mut()
     }
 
+    /// Read-only view of the decoded RDS state, for status beacons.
+    pub fn rds_data(&self) -> Option<&RdsData> {
+        self.rds.as_ref().map(|r| r.data())
+    }
+
     /// Update the tuned frequency used to classify RDS AF Method B pairs.
     pub fn set_tuned_frequency_hz(&mut self, hz: f64) {
         if let Some(r) = &mut self.rds {
@@ -451,5 +456,11 @@ mod tests {
         assert_eq!(data.pi, 0x1234);
         assert_eq!(data.ps, "TESTFM");
         assert_eq!(data.pty, 10);
+        // The status projection exposes the same decoded fields.
+        let status = crate::status::RdsStatus::from_rds(d.rds_data().expect("RDS data"));
+        assert_eq!(status.pi, 0x1234);
+        assert_eq!(status.ps, "TESTFM");
+        assert_eq!(status.pty, 10);
+        assert!(status.synced);
     }
 }

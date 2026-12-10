@@ -455,7 +455,9 @@ pub fn spawn_channel(
     cmd_rx: Receiver<ChannelRequest>,
     event_tx: Sender<ChannelEvent>,
     status_shared: Arc<Mutex<ChannelStatus>>,
+    cfg_shared: Arc<Mutex<crate::modes::ChannelConfig>>,
     status_addr: SocketAddr,
+    metadata_ttl: u8,
     iface: Option<String>,
     source_cmd: Option<Sender<SourceCommand>>,
     rtcp: bool,
@@ -467,17 +469,21 @@ pub fn spawn_channel(
 ) -> JoinHandle<()> {
     let ssrc = runtime.ssrc;
     let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
-    let global_status = UdpSender::new(status_addr, 0, true, iface.as_deref()).ok();
-    let rtcp_out = if rtcp {
-        runtime.cfg.dest.and_then(|mut d| {
-            d.set_port(DEFAULT_RTCP_PORT);
-            UdpSender::new(d, runtime.cfg.ttl, true, iface.as_deref()).ok()
+    let global_status = UdpSender::new(status_addr, metadata_ttl, true, iface.as_deref()).ok();
+    let mut rtcp_out = if rtcp {
+        runtime.cfg.dest.and_then(|d| {
+            UdpSender::new(rtcp_destination(d), runtime.cfg.ttl, true, iface.as_deref()).ok()
         })
     } else {
         None
     };
+    // Track the output destination/TTL that the current RTCP/SAP sockets were
+    // created for.  OUTPUT_DATA_DEST_SOCKET changes cfg.dest and rebuilds the
+    // data sockets inside ChannelRuntime, so these side channels must follow.
+    let mut rtcp_dest = runtime.cfg.dest;
+    let mut rtcp_ttl = runtime.cfg.ttl;
     // sap.mcast.net:9875
-    let sap_out = if sap {
+    let mut sap_out = if sap {
         match UdpSender::new(sap_destination(), runtime.cfg.ttl, true, iface.as_deref()) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -488,6 +494,7 @@ pub fn spawn_channel(
     } else {
         None
     };
+    let mut sap_ttl = runtime.cfg.ttl;
     let stat_addr = {
         let mut a = status_addr;
         a.set_port(DEFAULT_STAT_PORT);
@@ -593,6 +600,25 @@ pub fn spawn_channel(
                             return finish(ssrc, &event_tx);
                         }
                     }
+                }
+                // Publish the post-command configuration so radiod's channel
+                // list, retune decisions and Avahi records stay current.
+                *cfg_shared.lock().unwrap() = runtime.cfg.clone();
+                // OUTPUT_DATA_DEST_SOCKET (or a TTL command) rebuilds the
+                // data sockets inside ChannelRuntime; the RTCP and SAP side
+                // channels were created from the old destination and must be
+                // recreated too.
+                if rtcp && (runtime.cfg.dest != rtcp_dest || runtime.cfg.ttl != rtcp_ttl) {
+                    rtcp_dest = runtime.cfg.dest;
+                    rtcp_ttl = runtime.cfg.ttl;
+                    rtcp_out = rtcp_dest.and_then(|d| {
+                        UdpSender::new(rtcp_destination(d), rtcp_ttl, true, iface.as_deref()).ok()
+                    });
+                }
+                if sap && runtime.cfg.ttl != sap_ttl {
+                    sap_ttl = runtime.cfg.ttl;
+                    sap_out =
+                        UdpSender::new(sap_destination(), sap_ttl, true, iface.as_deref()).ok();
                 }
                 if runtime.deleted {
                     break;
@@ -803,6 +829,47 @@ where
     }
 }
 
+/// RTCP always uses the channel's data destination on port 5005
+/// (`chan->output.rtcp_dest_socket`).
+fn rtcp_destination(mut dest: SocketAddr) -> SocketAddr {
+    dest.set_port(DEFAULT_RTCP_PORT);
+    dest
+}
+
+/// Destinations for one status packet, deduplicated in send order.
+///
+/// A poll reply can name the channel's own status group or the global
+/// metadata group explicitly; sending twice to the same address wastes
+/// bandwidth and makes clients see duplicate status packets.
+fn status_destinations(
+    status_out: Option<SocketAddr>,
+    stat_addr: SocketAddr,
+    reply: Option<SocketAddr>,
+    global_only: bool,
+) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    let mut push = |addr: SocketAddr| {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    };
+    if global_only {
+        push(stat_addr);
+        return out;
+    }
+    // Periodic channel status belongs on the channel's data group:5006.
+    push(status_out.unwrap_or(stat_addr));
+    // Poll replies go to the same group plus the global metadata group and
+    // the requester (for clients that listen unicast).
+    if reply.is_some() {
+        push(stat_addr);
+        if let Some(dst) = reply {
+            push(dst);
+        }
+    }
+    out
+}
+
 fn send_status(
     runtime: &ChannelRuntime,
     frontend: &FrontendStatus,
@@ -813,33 +880,14 @@ fn send_status(
     global_only: bool,
 ) {
     let fe_packet = encode_channel_status(frontend, status);
-    let send_to = |addr: &SocketAddr| {
+    let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
+    for addr in status_destinations(status_dest, *stat_addr, reply, global_only) {
         if let Some(s) = &runtime.out {
-            let _ = s.send_to(&fe_packet, addr);
+            let _ = s.send_to(&fe_packet, &addr);
         } else if let Some(s) = &runtime.status_out {
-            let _ = s.send_to(&fe_packet, addr);
+            let _ = s.send_to(&fe_packet, &addr);
         } else if let Some(s) = global {
-            let _ = s.send_to(&fe_packet, addr);
-        }
-    };
-    // A staggered all-channel poll only answers on the global metadata group,
-    // exactly like radio.c `response()`'s `global_timer` branch.
-    if global_only {
-        send_to(stat_addr);
-        return;
-    }
-    // Periodic channel status belongs on the channel's data group:5006.
-    // Poll replies go to the same group plus the global metadata group (and
-    // the requester, for clients that listen unicast).
-    if let Some(s) = &runtime.status_out {
-        send_to(&s.dest());
-    } else {
-        send_to(stat_addr);
-    }
-    if reply.is_some() {
-        send_to(stat_addr);
-        if let Some(dst) = reply {
-            send_to(&dst);
+            let _ = s.send_to(&fe_packet, &addr);
         }
     }
 }
@@ -949,5 +997,36 @@ mod tests {
         let first = cursor.next_timeout(Duration::from_millis(10)).unwrap();
         assert_eq!(first.jobnum, 4);
         assert!(cursor.dropped >= 4);
+    }
+
+    #[test]
+    fn rtcp_uses_the_data_destination_on_port_5005() {
+        let dest: SocketAddr = "239.1.2.3:5004".parse().unwrap();
+        assert_eq!(
+            rtcp_destination(dest),
+            "239.1.2.3:5005".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    /// A poll reply that names the channel's own status group must not make
+    /// `send_status` transmit the same packet twice.
+    #[test]
+    fn poll_reply_destinations_are_deduplicated() {
+        let status: SocketAddr = "239.1.2.3:5006".parse().unwrap();
+        let global: SocketAddr = "239.0.0.1:5006".parse().unwrap();
+        assert_eq!(
+            status_destinations(Some(status), global, Some(status), false),
+            vec![status, global]
+        );
+        assert_eq!(
+            status_destinations(Some(status), global, None, false),
+            vec![status]
+        );
+        // The requester may also be the global group.
+        assert_eq!(
+            status_destinations(Some(global), global, Some(global), false),
+            vec![global]
+        );
+        assert_eq!(status_destinations(None, global, None, true), vec![global]);
     }
 }

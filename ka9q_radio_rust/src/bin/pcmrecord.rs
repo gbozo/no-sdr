@@ -25,7 +25,7 @@ use std::time::Instant;
 use ka9q_radio::audio::{WavSampleFormat, WavWriter};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
-use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream};
+use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
 use ka9q_radio::oggopus::{opus_packet_samples, OggOpusOptions, OggOpusWriter};
 use ka9q_radio::record::{
     choose_format, exec_substitute, payload_frame_bytes, payload_frames, segment_plan,
@@ -636,10 +636,9 @@ impl Session {
     /// `(frames written, timestamp frames)`.
     fn write_samples(&mut self, pkt: &AudioPacket) -> io::Result<(u64, u64)> {
         let channels = self.channels.max(1) as usize;
-        let rate = self.rate.max(1);
         let mut frames = 0u64;
         if pkt.gap_samples > 0 {
-            let silence = gap_silence(pkt.gap_samples, self.channels, rate);
+            let silence = gap_silence(pkt.gap_samples, self.channels, MAX_GAP_FRAMES);
             if let Some(sink) = &mut self.sink {
                 sink.write_f32(&silence)?;
             }
@@ -665,7 +664,7 @@ impl Session {
         let mut budget = self.remaining_frames.unwrap_or(u64::MAX);
         if pkt.gap_samples > 0 {
             if let Some(fb) = frame_bytes {
-                let gap = (pkt.gap_samples.min(self.rate.max(1)) as u64).min(budget);
+                let gap = (pkt.gap_samples.min(MAX_GAP_FRAMES) as u64).min(budget);
                 if gap > 0 {
                     if let Some(sink) = &mut self.sink {
                         sink.write_zeros(gap * fb as u64)?;
@@ -1150,7 +1149,7 @@ impl CatSink {
                 // `--wav --raw`: headerless decoded S16LE.
                 let mut samples = Vec::new();
                 if pkt.gap_samples > 0 {
-                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1)));
+                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES));
                 }
                 samples.extend_from_slice(&pkt.samples);
                 self.write_s16le(&samples)
@@ -1162,7 +1161,7 @@ impl CatSink {
                 let frame_bytes = payload_frame_bytes(pkt.encoding, pkt.channels.max(1));
                 if let Some(fb) = frame_bytes {
                     if pkt.gap_samples > 0 {
-                        let zeros = vec![0u8; pkt.gap_samples.min(pkt.rate.max(1)) as usize * fb];
+                        let zeros = vec![0u8; pkt.gap_samples.min(MAX_GAP_FRAMES) as usize * fb];
                         if w.write_all(&zeros).is_err() {
                             return false;
                         }
@@ -1176,7 +1175,7 @@ impl CatSink {
             RecordFormat::Wav => {
                 let mut samples = Vec::new();
                 if pkt.gap_samples > 0 {
-                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1)));
+                    samples.extend(gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES));
                 }
                 samples.extend_from_slice(&pkt.samples);
                 self.write_s16le(&samples)
