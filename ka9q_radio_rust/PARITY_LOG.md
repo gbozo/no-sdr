@@ -80,12 +80,13 @@ Working rules for this pass:
 - `df7875c` HDLC/AFSK/decoder/packetd parity.
 - `0f2f529` filter2 Kaiser beta.
 - `46d6ff4` control maxdelay/update options.
+- `c0e2894` RDS TMC events/locations/system info.
 
 ## Open items
 
-1. RDS: EON variants, ODA routing, AF Method B/region tables, RT+ slicing
-   and basic TMC are in; event/location tables, TMC encryption, RDS2/UCS-2
-   and wire/standalone `rdsd` remain.
+1. RDS: EON/ODA/AF/RT+ and TMC event/location/system-info subsets are in;
+   full ISO event/location databases, TMC decryption, RDS2/UCS-2 and
+   wire/standalone `rdsd` remain.
 2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
    not used by the single-input filter, and `advertise`/`dns`/`static` have no
    Avahi consumer.
