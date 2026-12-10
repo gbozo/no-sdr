@@ -6,15 +6,18 @@
 //! searches for the four-block group sync words using the RDS (26,16) BCH
 //! syndrome.  Once synced it extracts PI, PTY, TP, PS, RadioText,
 //! alternative frequencies (including AF Method B regional pairs and the
-//! LF/MF code tables), decoder identification bits, the 4A clock group and
-//! the 3A Open Data Application registry.
+//! region-1/3 9 kHz and region-2 10 kHz LF/MF code tables), decoder
+//! identification bits, the 4A clock group and the 3A Open Data Application
+//! registry.  AF lists and ODA registrations persist across group cycles and
+//! expire when they are no longer refreshed.  RadioText Plus (RT+) tags are
+//! decoded from their ODA group.
 //!
 //! Group sync follows the block offset words rather than assuming a group
 //! always starts at block A.  Every block is checked individually, short
 //! error bursts are corrected, and bad blocks are carried as missing so a
 //! single corrupt block does not throw away the surrounding group.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use num_complex::Complex32;
@@ -34,8 +37,18 @@ const MAX_BLOCK_ERRORS: u32 = 3;
 const MAX_BURST: usize = 2;
 /// Longest alternative-frequency list the standard allows.
 const MAX_AF_CODES: usize = 25;
+/// AF list cycles an entry may miss before it is dropped.
+const AF_EXPIRY_CYCLES: u64 = 3;
+/// Fallback AF age in RDS groups (about three minutes at 11.4 groups/s).
+/// This also expires entries from lists that are never repeated.
+const AF_EXPIRY_GROUPS: u64 = 2_000;
+/// ODA registrations older than this many RDS groups are considered stale
+/// (about seven minutes at 11.4 groups/s).
+const ODA_EXPIRY_GROUPS: u64 = 5_000;
 /// Group type code for 3A (applications identification for ODA).
 const GROUP_3A: u8 = 6;
+/// Open Data Application identification for RadioText Plus (RT+).
+pub const ODA_RT_PLUS: u16 = 0x4bd7;
 
 /// Generator polynomial x^10 + x^8 + x^7 + x^5 + x^4 + x^3 + 1.
 const POLY: u32 = 0x5B9;
@@ -81,17 +94,37 @@ const PTY_NAMES: [&str; 32] = [
 ];
 
 /// Frequency band used by an alternative-frequency code (EN 50067 3.2.1.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AfBand {
     /// FM band, AF codes 1..=204 (87.6..=107.9 MHz).
     #[default]
     Fm,
-    /// LF/MF bands, AF codes 1..=135 after an LF/MF marker (code 250).
+    /// LF/MF bands, AF codes 1..=135 after an LF/MF marker (code 250),
+    /// using the ITU region-1/3 9 kHz raster.
     LfMf,
+    /// LF/MF bands using the ITU region-2 10 kHz raster: MF codes 17..=133
+    /// (540..=1700 kHz).  The region-2 table has no LF codes.
+    LfMfRegion2,
+}
+
+/// Region used to interpret new LF/MF alternative-frequency codes.
+///
+/// The AF code table for LF/MF depends on the ITU region.  Regions 1 and 3
+/// (Europe, Africa, Asia and Oceania) use a 9 kHz raster; region 2 (the
+/// Americas) uses a 10 kHz raster.  Already-captured [`AfCode`] entries keep
+/// the table they were received with, so changing the region never
+/// reinterprets an existing list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfRegion {
+    /// ITU regions 1 and 3: 9 kHz LF/MF raster (EN 50067 Table 3).
+    #[default]
+    Region1,
+    /// ITU region 2: 10 kHz MF raster, codes 17..=133 (NRSC-4 Table 12b).
+    Region2,
 }
 
 /// One alternative-frequency code together with the band it was coded in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AfCode {
     pub code: u8,
     pub band: AfBand,
@@ -108,6 +141,11 @@ impl AfCode {
             // MF: code 16 = 531 kHz, code 135 = 1602 kHz, 9 kHz spacing.
             AfBand::LfMf if (16..=135).contains(&self.code) => {
                 Some(522 + 9 * (self.code as u32 - 15))
+            }
+            // Region 2: code 17 = 540 kHz, code 133 = 1700 kHz, 10 kHz
+            // spacing.  LF codes and 16/134/135 are unassigned there.
+            AfBand::LfMfRegion2 if (17..=133).contains(&self.code) => {
+                Some(370 + 10 * self.code as u32)
             }
             _ => None,
         }
@@ -168,9 +206,12 @@ pub struct RdsData {
     pub rt: String,
     /// Alternative-frequency codes in transmission order, with the band
     /// taken from an LF/MF marker when present.  Method B lists keep their
-    /// repeated tuned frequency so the pairs can be reconstructed; use
-    /// [`RdsData::af_codes`], [`RdsData::af_frequencies_mhz`] or
-    /// [`RdsData::af_alternatives`] for deduplicated views.
+    /// repeated tuned frequency so the pairs can be reconstructed.  Entries
+    /// persist across list cycles and are kept at the end of the list until
+    /// they expire; [`RdsData::af_count`] gives the length of the current
+    /// Method B list.  Use [`RdsData::af_codes`],
+    /// [`RdsData::af_frequencies_mhz`] or [`RdsData::af_alternatives`] for
+    /// deduplicated views.
     pub af: Vec<AfCode>,
     /// True once an AF Method B list header (AF count or LF/MF marker) is seen.
     pub af_method_b: bool,
@@ -178,6 +219,9 @@ pub struct RdsData {
     pub af_count: Option<u8>,
     /// True when the AF Method B list says LF/MF frequencies follow.
     pub af_lf_mf: bool,
+    /// Region used to decode newly received LF/MF AF codes.  Existing
+    /// entries keep the band they were captured with.
+    pub af_region: AfRegion,
     /// Decoder identification bits, d3..d0 mapped to bits 3..0.
     pub di: u8,
     /// Extended country code from group 1A slow labelling variant 0.
@@ -192,6 +236,9 @@ pub struct RdsData {
     pub eon: Vec<EonEntry>,
     /// Open Data Application registrations from group 3A.
     pub oda: Vec<OdaEntry>,
+    /// Latest RadioText Plus (RT+) tags from an ODA group registered to
+    /// [`ODA_RT_PLUS`].
+    pub rt_plus: Option<RtPlus>,
     pub synced: bool,
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
@@ -319,12 +366,19 @@ impl RdsData {
     }
 
     fn af_pairs_around(&self, tuned: AfCode) -> Vec<AfPair> {
-        if !self.af_method_b || self.af.len() < 3 || self.af.len() % 2 == 0 {
+        // Stale Method-B entries are kept at the end of the list until they
+        // expire; only the advertised count belongs to the current list.
+        let len = self
+            .af_count
+            .map(|count| count as usize)
+            .unwrap_or(self.af.len())
+            .min(self.af.len());
+        if !self.af_method_b || len < 3 || len % 2 == 0 {
             return Vec::new();
         }
-        let mut pairs = Vec::with_capacity(self.af.len() / 2);
+        let mut pairs = Vec::with_capacity(len / 2);
         let mut i = 1;
-        while i + 1 < self.af.len() {
+        while i + 1 < len {
             let first = self.af[i];
             let second = self.af[i + 1];
             let alternative = if first == tuned {
@@ -441,6 +495,11 @@ impl OdaEntry {
     pub fn last_payload(&self) -> Option<&OdaPayload> {
         self.last_data.as_ref()
     }
+
+    /// True when this registration assigns the group to RadioText Plus.
+    pub fn is_rt_plus(&self) -> bool {
+        self.app_id == ODA_RT_PLUS
+    }
 }
 
 /// Generic view of the application data carried by an ODA-assigned group.
@@ -490,6 +549,75 @@ impl OdaPayload {
                 | self.block_d.unwrap_or(0) as u64
         }
     }
+
+    /// Decode this payload as a RadioText Plus application group.
+    ///
+    /// RT+ (ODA [`ODA_RT_PLUS`]) only uses version-A groups.  Its 37 bits,
+    /// from the most significant, are: item toggle, item running, content
+    /// type 1, start marker 1, length marker 1, content type 2, start marker
+    /// 2 and a 5-bit length marker 2.  Content type 0 is the RT+ "dummy"
+    /// class and is reported as no tag.
+    pub fn rt_plus(&self) -> Option<RtPlus> {
+        if self.version_b || !self.is_complete() {
+            return None;
+        }
+        let bits = self.bits();
+        let tag = |content_type: u64, start: u64, length: u64| {
+            (content_type != 0).then(|| RtPlusTag {
+                content_type: content_type as u8,
+                start: start as u8,
+                length: length as u8,
+            })
+        };
+        Some(RtPlus {
+            item_toggle: bits & (1 << 36) != 0,
+            item_running: bits & (1 << 35) != 0,
+            tags: [
+                tag(
+                    (bits >> 29) & 0x3f,
+                    (bits >> 23) & 0x3f,
+                    (bits >> 17) & 0x3f,
+                ),
+                tag((bits >> 11) & 0x3f, (bits >> 5) & 0x3f, bits & 0x1f),
+            ],
+        })
+    }
+}
+
+/// One RadioText Plus tag: a content type plus the start and length markers
+/// pointing into the current RadioText message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtPlusTag {
+    /// RT+ content type (1 = item title, 2 = item artist, ...).
+    pub content_type: u8,
+    /// Zero-based character position of the first tagged character.
+    pub start: u8,
+    /// Additional length marker; the element spans `length + 1` characters.
+    pub length: u8,
+}
+
+impl RtPlusTag {
+    /// Number of RadioText characters covered by this tag.
+    pub fn char_count(self) -> u8 {
+        self.length.saturating_add(1)
+    }
+
+    /// Character range `start..start + char_count` within RadioText.
+    pub fn range(self) -> std::ops::Range<usize> {
+        let start = self.start as usize;
+        start..start + self.char_count() as usize
+    }
+}
+
+/// RadioText Plus (RT+) tagging information from one ODA group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtPlus {
+    /// Toggles when a new programme item starts.
+    pub item_toggle: bool,
+    /// True while an item is running.
+    pub item_running: bool,
+    /// Up to two tags; a dummy (content type 0) entry is `None`.
+    pub tags: [Option<RtPlusTag>; 2],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -744,6 +872,17 @@ struct Pipeline {
     ptyn_buf: [u8; 8],
     ptyn_ab: Option<bool>,
     eon: HashMap<u16, EonState>,
+    /// Current Method-B AF cycle entries, in transmission order.
+    af_pending: Vec<AfCode>,
+    /// Per-code time base for AF expiry (RDS group counter and list cycle).
+    af_seen_group: HashMap<AfCode, u64>,
+    af_seen_cycle: HashMap<AfCode, u64>,
+    /// Codes announced in the current AF list cycle.
+    af_cycle_codes: HashSet<AfCode>,
+    af_cycle: u64,
+    af_cycle_open: bool,
+    /// Last 3A registration for each ODA group, in RDS groups.
+    oda_last_group: HashMap<u8, u64>,
     missing_pi: u8,
 }
 
@@ -771,6 +910,13 @@ impl Pipeline {
             ptyn_buf: [b' '; 8],
             ptyn_ab: None,
             eon: HashMap::new(),
+            af_pending: Vec::new(),
+            af_seen_group: HashMap::new(),
+            af_seen_cycle: HashMap::new(),
+            af_cycle_codes: HashSet::new(),
+            af_cycle: 0,
+            af_cycle_open: false,
+            oda_last_group: HashMap::new(),
             missing_pi: 0,
         }
     }
@@ -817,7 +963,7 @@ impl Pipeline {
         self.data.rt.clear();
         self.data.ta = false;
         self.data.ms = false;
-        self.data.af.clear();
+        self.clear_af();
         self.data.af_method_b = false;
         self.data.af_count = None;
         self.data.af_lf_mf = false;
@@ -828,6 +974,8 @@ impl Pipeline {
         self.data.ptyn.clear();
         self.data.eon.clear();
         self.data.oda.clear();
+        self.oda_last_group.clear();
+        self.data.rt_plus = None;
         self.data.clock = None;
         self.missing_pi = 0;
     }
@@ -836,7 +984,119 @@ impl Pipeline {
         self.data.tuned_frequency_mhz = mhz.filter(|mhz| mhz.is_finite() && *mhz > 0.0);
     }
 
+    fn set_af_region(&mut self, region: AfRegion) {
+        self.data.af_region = region;
+    }
+
+    /// Drop AF entries no longer being announced, then forget the bookkeeping
+    /// for codes that are gone.  AF entries survive list cycles that omit them
+    /// for up to [`AF_EXPIRY_CYCLES`] cycles (and [`AF_EXPIRY_GROUPS`] RDS
+    /// groups when a list is never repeated).
+    fn prune_af(&mut self) {
+        let group = self.group_count;
+        let cycle = self.af_cycle;
+        {
+            let seen_group = &self.af_seen_group;
+            let seen_cycle = &self.af_seen_cycle;
+            self.data.af.retain(|code| {
+                let fresh_group = seen_group
+                    .get(code)
+                    .map_or(true, |&at| group.saturating_sub(at) < AF_EXPIRY_GROUPS);
+                let fresh_cycle = seen_cycle
+                    .get(code)
+                    .map_or(true, |&at| cycle.saturating_sub(at) < AF_EXPIRY_CYCLES);
+                fresh_group && fresh_cycle
+            });
+        }
+        let present: HashSet<AfCode> = self.data.af.iter().copied().collect();
+        self.af_seen_group.retain(|code, _| present.contains(code));
+        self.af_seen_cycle.retain(|code, _| present.contains(code));
+        let live: HashSet<AfCode> = self
+            .af_pending
+            .iter()
+            .chain(self.data.af.iter())
+            .copied()
+            .collect();
+        self.af_cycle_codes.retain(|code| live.contains(code));
+    }
+
+    /// Drop ODA registrations that have not been refreshed in time.
+    fn prune_oda(&mut self) {
+        let group = self.group_count;
+        let seen = &self.oda_last_group;
+        self.data.oda.retain(|entry| {
+            seen.get(&entry.group)
+                .map_or(true, |&at| group.saturating_sub(at) < ODA_EXPIRY_GROUPS)
+        });
+        let present: HashSet<u8> = self.data.oda.iter().map(|entry| entry.group).collect();
+        self.oda_last_group
+            .retain(|group, _| present.contains(group));
+        self.clear_rt_plus_if_unregistered();
+    }
+
+    fn prune_stale(&mut self) {
+        self.prune_af();
+        self.prune_oda();
+    }
+
+    fn clear_af(&mut self) {
+        self.data.af.clear();
+        self.af_pending.clear();
+        self.af_seen_group.clear();
+        self.af_seen_cycle.clear();
+        self.af_cycle_codes.clear();
+        self.af_cycle = 0;
+        self.af_cycle_open = false;
+    }
+
+    fn mark_af_seen(&mut self, code: AfCode) {
+        let group = self.group_count;
+        let cycle = self.af_cycle;
+        self.af_seen_group.insert(code, group);
+        self.af_seen_cycle.insert(code, cycle);
+        self.af_cycle_codes.insert(code);
+    }
+
+    /// Merge the current Method-B cycle into the visible list, keeping older
+    /// entries that have not expired yet.
+    fn publish_af(&mut self) {
+        if self.af_pending.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.af_pending.len() + self.data.af.len());
+        merged.extend(self.af_pending.iter().copied());
+        for code in &self.data.af {
+            if !merged.contains(code) {
+                merged.push(*code);
+            }
+        }
+        self.data.af = merged;
+    }
+
+    /// Start a new AF list cycle.  The previous Method-B cycle is published
+    /// first so entries from it remain valid until they expire.
+    fn begin_af_cycle(&mut self) {
+        self.publish_af();
+        self.af_cycle = self.af_cycle.saturating_add(1);
+        self.af_cycle_codes.clear();
+        self.af_pending.clear();
+        self.af_cycle_open = true;
+        self.prune_af();
+    }
+
+    fn rt_plus_registered(&self) -> bool {
+        self.data.oda.iter().any(|entry| entry.is_rt_plus())
+    }
+
+    fn clear_rt_plus_if_unregistered(&mut self) {
+        if !self.rt_plus_registered() {
+            self.data.rt_plus = None;
+        }
+    }
+
     fn parse_group(&mut self, blocks: [Option<u16>; 4]) {
+        // Age out stale AF entries and ODA registrations once per group.
+        self.prune_stale();
         let [a, b, c, d] = blocks;
 
         let b = match b {
@@ -942,53 +1202,78 @@ impl Pipeline {
         match code {
             1..=204 => {
                 let band = if self.data.af_lf_mf {
-                    AfBand::LfMf
+                    match self.data.af_region {
+                        AfRegion::Region1 => AfBand::LfMf,
+                        AfRegion::Region2 => AfBand::LfMfRegion2,
+                    }
                 } else {
                     AfBand::Fm
                 };
                 let af = AfCode { code, band };
                 if af.frequency_khz().is_none() {
+                    // Unassigned in the selected region's table.
                     return;
                 }
                 if self.data.af_method_b {
                     // A Method B list repeats the tuned frequency in every
                     // pair, so keep transmission order (and duplicates) up
                     // to the advertised count.
+                    if !self.af_cycle_open {
+                        self.begin_af_cycle();
+                    }
                     let limit = self
                         .data
                         .af_count
                         .unwrap_or(MAX_AF_CODES as u8)
                         .min(MAX_AF_CODES as u8) as usize;
-                    if self.data.af.len() < limit {
+                    if self.af_pending.len() < limit {
+                        self.af_pending.push(af);
+                        self.mark_af_seen(af);
+                        self.publish_af();
+                        if self.data.af_count == Some(self.af_pending.len() as u8) {
+                            self.af_cycle_open = false;
+                        }
+                    }
+                } else {
+                    // Method A has no header.  A repeat of the list's first
+                    // entry marks the start of the next cycle; entries are
+                    // deduplicated and persist until they expire.
+                    if self.data.af.first() == Some(&af) && self.af_cycle_codes.contains(&af) {
+                        self.begin_af_cycle();
+                    }
+                    self.mark_af_seen(af);
+                    if self.data.af.len() < MAX_AF_CODES && !self.data.af.contains(&af) {
                         self.data.af.push(af);
                     }
-                } else if self.data.af.len() < MAX_AF_CODES && !self.data.af.contains(&af) {
-                    self.data.af.push(af);
                 }
             }
             205 => {} // filler
             224 => {
                 // No AF exists.
-                self.data.af.clear();
+                self.clear_af();
                 self.data.af_method_b = false;
                 self.data.af_count = Some(0);
                 self.data.af_lf_mf = false;
             }
             225..=249 => {
-                // AF Method B header: the list starts over and the count
-                // includes the tuned frequency.
-                self.data.af.clear();
+                // AF Method B header: a new cycle starts and the count
+                // includes the tuned frequency.  Older entries are published
+                // first and expire if the new list does not repeat them.
+                self.begin_af_cycle();
                 self.data.af_method_b = true;
                 self.data.af_count = Some(code - 224);
                 self.data.af_lf_mf = false;
             }
             250 => {
                 // LF/MF frequencies follow.  When the marker starts a list it
-                // replaces any previous one; when it follows an AF-count
-                // header the header's limit still applies.  Codes already in
-                // the list keep their FM interpretation.
-                if !self.data.af_method_b {
-                    self.data.af.clear();
+                // begins a new cycle; when it follows an AF-count header the
+                // header's limit still applies.  Codes already in the list
+                // keep their band and table.
+                let restart = !self.data.af_method_b
+                    || !self.af_cycle_open
+                    || (self.data.af_count.is_none() && !self.af_pending.is_empty());
+                if restart {
+                    self.begin_af_cycle();
                     self.data.af_count = None;
                 }
                 self.data.af_method_b = true;
@@ -999,13 +1284,22 @@ impl Pipeline {
     }
 
     fn parse_group3a(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
-        let (c, d) = match (c, d) {
-            (Some(c), Some(d)) => (c, d),
-            _ => return,
+        // Block D carries the application id and is required; a missing block
+        // C only means the application message is not refreshed.
+        let d = match d {
+            Some(d) => d,
+            None => return,
         };
         let group = (b & 0x1f) as u8;
         // 3A is the registry itself and cannot be reassigned to an ODA.
         if group == GROUP_3A {
+            return;
+        }
+        if d == 0 {
+            // Application 0 means the group is not assigned to an ODA.
+            self.data.oda.retain(|entry| entry.group != group);
+            self.oda_last_group.remove(&group);
+            self.clear_rt_plus_if_unregistered();
             return;
         }
         if let Some(entry) = self.data.oda.iter_mut().find(|entry| entry.group == group) {
@@ -1015,16 +1309,20 @@ impl Pipeline {
                 entry.last_data = None;
             }
             entry.app_id = d;
-            entry.message = c;
+            if let Some(c) = c {
+                entry.message = c;
+            }
         } else {
             self.data.oda.push(OdaEntry {
                 group,
                 app_id: d,
-                message: c,
+                message: c.unwrap_or(0),
                 last_data: None,
             });
             self.data.oda.sort_by_key(|entry| entry.group);
         }
+        self.oda_last_group.insert(group, self.group_count);
+        self.clear_rt_plus_if_unregistered();
     }
 
     fn capture_oda_data(
@@ -1035,6 +1333,8 @@ impl Pipeline {
         d: Option<u16>,
         version_b: bool,
     ) {
+        let mut is_rt_plus = false;
+        let mut rt_plus = None;
         if let Some(entry) = self.data.oda.iter_mut().find(|entry| entry.group == group) {
             entry.last_data = Some(OdaPayload {
                 block_b: b,
@@ -1043,6 +1343,18 @@ impl Pipeline {
                 block_d: d,
                 version_b,
             });
+            if entry.is_rt_plus() {
+                is_rt_plus = true;
+                rt_plus = entry
+                    .last_data
+                    .as_ref()
+                    .and_then(|payload| payload.rt_plus());
+            }
+        }
+        if is_rt_plus {
+            // A new RT+ group replaces the previous tags even when it could
+            // not be decoded (for example an incomplete version-B group).
+            self.data.rt_plus = rt_plus;
         }
     }
 
@@ -1383,11 +1695,17 @@ impl RdsDecoder {
             .pipelines
             .first()
             .and_then(|p| p.data.tuned_frequency_mhz);
+        let region = self
+            .pipelines
+            .first()
+            .map(|p| p.data.af_region)
+            .unwrap_or_default();
         for p in &mut self.pipelines {
             let phase = p.phase;
             let skip_first = p.skip_first;
             *p = Pipeline::with_parity(phase, skip_first);
             p.data.tuned_frequency_mhz = tuned;
+            p.data.af_region = region;
         }
     }
 
@@ -1398,6 +1716,20 @@ impl RdsDecoder {
         for p in &mut self.pipelines {
             p.set_tuned_frequency_mhz(mhz);
         }
+    }
+
+    /// Select the ITU region used to interpret newly received LF/MF AF codes.
+    /// The default is [`AfRegion::Region1`] (9 kHz, Europe/Africa/Asia); use
+    /// [`AfRegion::Region2`] for the Americas 10 kHz MF table.
+    pub fn set_af_region(&mut self, region: AfRegion) {
+        for p in &mut self.pipelines {
+            p.set_af_region(region);
+        }
+    }
+
+    /// Region currently used for new LF/MF AF codes.
+    pub fn af_region(&self) -> AfRegion {
+        self.data().af_region
     }
 
     /// Feed one real MPX sample and the coherent 57 kHz carrier (the pilot
@@ -1757,6 +2089,47 @@ mod tests {
             AfCode {
                 code: 0,
                 band: AfBand::Fm
+            }
+            .frequency_khz(),
+            None
+        );
+        // ITU region 2 MF table (10 kHz): 17..=133 -> 540..=1700 kHz.
+        assert_eq!(
+            AfCode {
+                code: 17,
+                band: AfBand::LfMfRegion2
+            }
+            .frequency_khz(),
+            Some(540)
+        );
+        assert_eq!(
+            AfCode {
+                code: 18,
+                band: AfBand::LfMfRegion2
+            }
+            .frequency_khz(),
+            Some(550)
+        );
+        assert_eq!(
+            AfCode {
+                code: 133,
+                band: AfBand::LfMfRegion2
+            }
+            .frequency_khz(),
+            Some(1700)
+        );
+        assert_eq!(
+            AfCode {
+                code: 16,
+                band: AfBand::LfMfRegion2
+            }
+            .frequency_khz(),
+            None
+        );
+        assert_eq!(
+            AfCode {
+                code: 134,
+                band: AfBand::LfMfRegion2
             }
             .frequency_khz(),
             None
@@ -2364,5 +2737,213 @@ mod tests {
         assert!(pipeline.data.ps.is_empty());
         assert!(pipeline.data.af.is_empty());
         assert_eq!(pipeline.data.di, 0);
+    }
+
+    /// Feed `count` groups that carry no AF or ODA data, advancing the
+    /// decoder's group age.
+    fn feed_filler_groups(pipeline: &mut Pipeline, count: u64) {
+        for _ in 0..count {
+            feed_group(pipeline, &group0(0x1234, 0, b"AB", None, false));
+        }
+    }
+
+    #[test]
+    fn af_region2_uses_10khz_mf_table() {
+        let mut pipeline = Pipeline::new(0.0);
+        pipeline.set_af_region(AfRegion::Region2);
+        // 250 starts an LF/MF list; region 2 assigns codes 17..=133 to
+        // 540..=1700 kHz in 10 kHz steps.
+        feed_af_pair(&mut pipeline, 0x1234, 250, 17);
+        feed_af_pair(&mut pipeline, 0x1234, 18, 133);
+        assert_eq!(pipeline.data.af_codes(), vec![17, 18, 133]);
+        assert_eq!(pipeline.data.af_frequencies_khz(), vec![540, 550, 1700]);
+        assert!(pipeline
+            .data
+            .af
+            .iter()
+            .all(|code| code.band == AfBand::LfMfRegion2));
+
+        // LF codes and the unassigned ends of the region-2 table are dropped.
+        feed_af_pair(&mut pipeline, 0x1234, 16, 134);
+        assert_eq!(pipeline.data.af_codes(), vec![17, 18, 133]);
+    }
+
+    #[test]
+    fn af_region_switch_keeps_existing_code_bands() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_af_pair(&mut pipeline, 0x1234, 250, 16);
+        assert_eq!(pipeline.data.af_frequencies_khz(), vec![531]);
+
+        pipeline.set_af_region(AfRegion::Region2);
+        feed_af_pair(&mut pipeline, 0x1234, 17, 205);
+        // The earlier region-1 code is still 531 kHz; the new region-2 code
+        // is 540 kHz (region-1 code 17 would be 540 kHz too, hence code 18
+        // below distinguishes the tables).
+        feed_af_pair(&mut pipeline, 0x1234, 18, 205);
+        assert_eq!(pipeline.data.af_frequencies_khz(), vec![531, 540, 550]);
+        assert_eq!(pipeline.data.af[0].band, AfBand::LfMf);
+        assert_eq!(pipeline.data.af[1].band, AfBand::LfMfRegion2);
+        assert_eq!(pipeline.data.af[2].band, AfBand::LfMfRegion2);
+    }
+
+    #[test]
+    fn af_region_defaults_to_region1() {
+        assert_eq!(RdsData::default().af_region, AfRegion::Region1);
+        let mut pipeline = Pipeline::new(0.0);
+        feed_af_pair(&mut pipeline, 0x1234, 250, 18);
+        assert_eq!(pipeline.data.af_frequencies_khz(), vec![549]);
+    }
+
+    #[test]
+    fn decoder_af_region_survives_reset() {
+        let mut decoder = RdsDecoder::new(1_200_000.0);
+        assert_eq!(decoder.af_region(), AfRegion::Region1);
+        decoder.set_af_region(AfRegion::Region2);
+        decoder.reset();
+        assert_eq!(decoder.af_region(), AfRegion::Region2);
+    }
+
+    #[test]
+    fn af_method_b_entries_persist_then_expire_across_cycles() {
+        let mut pipeline = Pipeline::new(0.0);
+        // Three-entry Method-B list: tuned 94.0, then the pair 94.0/97.0.
+        feed_af_pair(&mut pipeline, 0x1234, 227, 65);
+        feed_af_pair(&mut pipeline, 0x1234, 65, 95);
+        assert_eq!(pipeline.data.af_count, Some(3));
+        assert_eq!(pipeline.data.af_codes(), vec![65, 65, 95]);
+
+        // The next cycle omits 97.0; the entry persists across the cycle.
+        feed_af_pair(&mut pipeline, 0x1234, 227, 65);
+        feed_af_pair(&mut pipeline, 0x1234, 65, 100);
+        assert!(pipeline.data.af_codes().contains(&95));
+
+        // Two more cycles without it exceed AF_EXPIRY_CYCLES and drop it.
+        for _ in 0..2 {
+            feed_af_pair(&mut pipeline, 0x1234, 227, 65);
+            feed_af_pair(&mut pipeline, 0x1234, 65, 100);
+        }
+        assert_eq!(pipeline.data.af_codes(), vec![65, 65, 100]);
+        assert_eq!(
+            pipeline.data.af_method_b_pairs()[0]
+                .alternative
+                .frequency_khz(),
+            Some(97_500)
+        );
+    }
+
+    #[test]
+    fn af_entries_expire_after_group_age() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_af_pair(&mut pipeline, 0x1234, 95, 100);
+        assert_eq!(pipeline.data.af.len(), 2);
+        feed_filler_groups(&mut pipeline, AF_EXPIRY_GROUPS);
+        assert!(pipeline.data.af.is_empty());
+    }
+
+    #[test]
+    fn oda_registration_persists_and_expires() {
+        let mut pipeline = Pipeline::new(0.0);
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        assert_eq!(pipeline.data.oda_app_for(22), Some(ODA_RT_PLUS));
+
+        // Refreshing within the window keeps the registration alive.
+        for _ in 0..3 {
+            feed_filler_groups(&mut pipeline, ODA_EXPIRY_GROUPS / 4);
+            register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+            assert!(pipeline.data.is_oda_group(22));
+        }
+
+        // Without a refresh the registration ages out and the built-in
+        // group handler is no longer suppressed.
+        feed_filler_groups(&mut pipeline, ODA_EXPIRY_GROUPS);
+        assert!(!pipeline.data.is_oda_group(22));
+        assert!(pipeline.data.oda.is_empty());
+    }
+
+    #[test]
+    fn oda_zero_application_removes_registration() {
+        let mut pipeline = Pipeline::new(0.0);
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        assert!(pipeline.data.is_oda_group(22));
+        register_oda(&mut pipeline, 22, 0);
+        assert!(!pipeline.data.is_oda_group(22));
+        assert!(pipeline.data.oda.is_empty());
+    }
+
+    #[test]
+    fn rt_plus_payload_decodes_tags() {
+        let mut pipeline = Pipeline::new(0.0);
+        // 11A (group code 22) carries RT+: toggle and running set, tag 1 is
+        // item title 1 at 22/22, tag 2 is item artist 2 at 50/10.
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        let bits = (1u64 << 36)
+            | (1u64 << 35)
+            | (1u64 << 29)
+            | (22u64 << 23)
+            | (22u64 << 17)
+            | (2u64 << 11)
+            | (50u64 << 5)
+            | 10;
+        let group = [
+            (0x1234, Offset::A),
+            (block_b(11, 0, false, 0, (bits >> 32) as u16), Offset::B),
+            (((bits >> 16) & 0xffff) as u16, Offset::C),
+            ((bits & 0xffff) as u16, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+
+        let rt = pipeline.data.rt_plus.expect("RT+ tags");
+        assert!(rt.item_toggle);
+        assert!(rt.item_running);
+        let title = rt.tags[0].expect("tag 1");
+        assert_eq!(title.content_type, 1);
+        assert_eq!(title.start, 22);
+        assert_eq!(title.length, 22);
+        assert_eq!(title.char_count(), 23);
+        assert_eq!(title.range(), 22..45);
+        let artist = rt.tags[1].expect("tag 2");
+        assert_eq!(artist.content_type, 2);
+        assert_eq!(artist.start, 50);
+        assert_eq!(artist.length, 10);
+        assert_eq!(artist.char_count(), 11);
+
+        // A dummy content type is reported as no tag.
+        let dummy = OdaPayload {
+            block_b: 0,
+            block_c: Some(0),
+            block_d: Some(0),
+            version_b: false,
+        };
+        let dummy_rt = dummy.rt_plus().expect("complete RT+ payload");
+        assert_eq!(dummy_rt.tags, [None, None]);
+        assert!(!dummy_rt.item_toggle);
+        assert!(!dummy_rt.item_running);
+        assert_eq!(OdaPayload::default().rt_plus(), None);
+    }
+
+    #[test]
+    fn rt_plus_tags_clear_with_registration() {
+        let mut pipeline = Pipeline::new(0.0);
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        let bits = (1u64 << 36) | (1u64 << 35) | (1u64 << 29);
+        let group = [
+            (0x1234, Offset::A),
+            (block_b(11, 0, false, 0, (bits >> 32) as u16), Offset::B),
+            (((bits >> 16) & 0xffff) as u16, Offset::C),
+            ((bits & 0xffff) as u16, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert!(pipeline.data.rt_plus.is_some());
+
+        // Reassigning the group to another application invalidates the tags.
+        register_oda(&mut pipeline, 22, 0x1234);
+        assert!(pipeline.data.rt_plus.is_none());
+
+        // Deregistering it has the same effect.
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        feed_group(&mut pipeline, &group);
+        assert!(pipeline.data.rt_plus.is_some());
+        register_oda(&mut pipeline, 22, 0);
+        assert!(pipeline.data.rt_plus.is_none());
     }
 }
