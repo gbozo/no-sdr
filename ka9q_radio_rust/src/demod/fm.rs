@@ -146,21 +146,30 @@ impl FmDemod {
         }
         match self.squelch_state {
             4 => {
+                // C: case 4 marks "squelch starting to close", forces a
+                // status update and resets the tone integrator, then falls
+                // through to the shared tail flush.
                 self.phase_memory = Complex32::new(0.0, 0.0);
                 self.tone_count = 0;
                 self.tone_detect.reset();
                 self.stats.output_power = 0.0;
-                return DemodBlock::silence(n, 1);
+                let mut block = DemodBlock::flush(1);
+                block.response_needed = true;
+                return block;
             }
             3 | 2 | 1 => {
+                // `send_output(chan,NULL,N,false)`: flush queued audio, no
+                // new timestamp.
                 self.phase_memory = Complex32::new(0.0, 0.0);
                 self.tone_count = 0;
                 self.stats.output_power = 0.0;
-                return DemodBlock::silence(n, 1);
+                return DemodBlock::flush(1);
             }
             0 => {
                 self.stats.output_power = 0.0;
                 self.stats.squelch_open = false;
+                // `send_output(chan,NULL,N,true)`: advance the timestamp and
+                // mute, without sending a packet.
                 return DemodBlock::silence(n, 1);
             }
             _ => {}
@@ -309,11 +318,7 @@ impl FmDemod {
         self.stats.output_power = energy / n as f32;
         self.stats.output_samples = self.stats.output_samples.wrapping_add(n as u64);
         self.stats.squelch_open = self.squelch_state == max_state;
-        DemodBlock {
-            samples: out,
-            channels: 1,
-            silent: false,
-        }
+        DemodBlock::audio(out, 1)
     }
 
     pub fn stats(&self) -> DemodStats {
@@ -568,5 +573,64 @@ mod tests {
         let out = d.process(&block, 0.0);
         assert_eq!(out.channels, 1);
         assert_eq!(d.stats().output_channels, 1);
+    }
+
+    /// `fm.c` runs 4, 3, 2, 1 through `send_output(chan,NULL,N,false)` and
+    /// only mutes at state 0.  Case 4 also sets `response_needed` so the
+    /// status beacon shows the squelch closing.
+    #[test]
+    fn squelch_tail_flushes_zero_data_frames() {
+        let mut c = fm_cfg();
+        c.snr_squelch = true;
+        c.squelch_tail = 0;
+        let mut d = FmDemod::new(&c, 0.02);
+        // max_state = tail + 5 = 5.
+        d.squelch_state = 5;
+        let quiet = vec![Complex32::new(0.0, 0.0); 480];
+        let n0 = 1e-3; // noise > 0, bb_power = 0 -> snr_simple = 0
+
+        let mut responses = 0;
+        for _ in 0..4 {
+            let b = d.process(&quiet, n0);
+            assert!(b.flush, "FM tail block must flush");
+            assert!(!b.silent);
+            assert!(b.is_empty());
+            assert_eq!(b.channels, 1);
+            if b.response_needed {
+                responses += 1;
+            }
+        }
+        assert_eq!(responses, 1, "only state 4 requests a status update");
+
+        let closed = d.process(&quiet, n0);
+        assert!(closed.silent && !closed.flush);
+        assert_eq!(closed.samples.len(), 480);
+        assert!(closed.samples.iter().all(|x| *x == 0.0));
+    }
+
+    /// With a non-zero tail FM keeps running the demodulator for states above
+    /// 4 (`fm.c` only breaks out at states 4..0), so those blocks are real
+    /// (unmuted) output blocks, not flushes.
+    #[test]
+    fn fm_tail_blocks_emit_audio_before_flushing() {
+        let mut c = fm_cfg();
+        c.snr_squelch = true;
+        c.squelch_tail = 2;
+        let mut d = FmDemod::new(&c, 0.02);
+        d.squelch_state = 7; // tail + 5
+        let quiet = vec![Complex32::new(0.0, 0.0); 480];
+        let n0 = 1e-3;
+
+        for _ in 0..2 {
+            let b = d.process(&quiet, n0);
+            assert!(!b.flush && !b.silent);
+            assert_eq!(b.samples.len(), 480);
+        }
+        for i in 0..4 {
+            let b = d.process(&quiet, n0);
+            assert!(b.flush && b.is_empty());
+            assert_eq!(b.response_needed, i == 0);
+        }
+        assert!(d.process(&quiet, n0).silent);
     }
 }

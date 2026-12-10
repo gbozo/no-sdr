@@ -302,11 +302,7 @@ impl WfmDemod {
         self.squelch_channels = block_channels;
         self.stats.output_samples = self.stats.output_samples.wrapping_add(out_frames as u64);
         // `stats.foffset` and `stats.fm_snr` were updated above.
-        DemodBlock {
-            samples: out,
-            channels: block_channels,
-            silent: false,
-        }
+        DemodBlock::audio(out, block_channels)
     }
 
     pub fn stats(&self) -> DemodStats {

@@ -261,15 +261,23 @@ impl LinearDemod {
         }
         match self.squelch_state {
             3 => {
+                // C: `chan->response_needed = true` (report the close) then
+                // falls through to the shared `send_output(NULL,N,false)`.
                 self.stats.output_power = 0.0;
-                return DemodBlock::silence(n, self.channels);
+                let mut block = DemodBlock::flush(self.channels);
+                block.response_needed = true;
+                return block;
             }
             2 | 1 => {
-                return DemodBlock::silence(n, self.channels);
+                // C only clears output.power in case 3; cases 2 and 1 fall
+                // straight into the flush call.
+                return DemodBlock::flush(self.channels);
             }
             0 => {
                 self.stats.output_power = 0.0;
                 self.stats.squelch_open = false;
+                // `send_output(chan,NULL,N,true)`: keep track of timestamps
+                // and mute state without emitting a packet.
                 return DemodBlock::silence(n, self.channels);
             }
             _ => {}
@@ -288,11 +296,7 @@ impl LinearDemod {
         if output_power == 0.0 || !self.squelch_open {
             return DemodBlock::silence(n, self.channels);
         }
-        DemodBlock {
-            samples: output,
-            channels: self.channels,
-            silent: false,
-        }
+        DemodBlock::audio(output, self.channels)
     }
 
     /// Block AGC, structured like `linear.c` lines 125-176.
@@ -587,5 +591,89 @@ mod tests {
             d.process(&block, 0.0);
         }
         assert!(d.stats().pll_snr.is_nan());
+    }
+
+    fn squelch_cfg(tail: i32) -> ChannelConfig {
+        let mut c = cfg();
+        c.snr_squelch = true;
+        c.squelch_open = 2.0;
+        c.squelch_close = 1.0;
+        c.squelch_tail = tail;
+        c.low = -5000.0;
+        c.high = 5000.0;
+        c
+    }
+
+    /// `linear.c` sends three zero-data, non-muted frames on the way down
+    /// (`case 3/2/1: send_output(chan,NULL,N,false)`), then one muted frame
+    /// that keeps the timestamp (`case 0`).  No silence() block may be used
+    /// for the tail: those would advance the RTP clock once per block.
+    #[test]
+    fn squelch_tail_flushes_zero_data_frames() {
+        let c = squelch_cfg(0);
+        let mut d = LinearDemod::new(&c, 0.02);
+        let loud = tone_block(240, 12000.0, 20.0, 1000.0, 0.0);
+        let quiet = tone_block(240, 12000.0, 1e-3, 1000.0, 0.0);
+        let n0 = 1e-3;
+
+        let open = d.process(&loud, n0);
+        assert!(!open.silent && !open.flush && !open.is_empty());
+
+        // tail = 0 -> squelch_state_max = 4, so the first quiet block drops to
+        // 3 and the close sequence runs 3, 2, 1, 0.
+        let mut flushes = 0;
+        let mut responses = 0;
+        for _ in 0..3 {
+            let b = d.process(&quiet, n0);
+            assert!(b.flush, "tail block must flush, not mute");
+            assert!(!b.silent, "tail blocks are not muted");
+            assert!(b.is_empty(), "tail blocks carry no samples");
+            if b.response_needed {
+                // C clears output.power in case 3 only.
+                assert_eq!(d.stats().output_power, 0.0);
+                responses += 1;
+            }
+            flushes += 1;
+        }
+        assert_eq!(flushes, 3);
+        // Only `case 3` forces a status update.
+        assert_eq!(responses, 1);
+
+        // State 0: muted frame, zero data but a full block for the clock.
+        let closed = d.process(&quiet, n0);
+        assert!(closed.silent && !closed.flush);
+        assert_eq!(closed.samples.len(), 240);
+        assert!(closed.samples.iter().all(|x| *x == 0.0));
+    }
+
+    /// Blocks counted as `squelch.tail` still go through the normal path:
+    /// because the SNR has already fallen below the close threshold the linear
+    /// demod mutes them (zero data, timestamp advances), exactly like C's
+    /// `mute = ... || !squelch_open` check.  Only the four-state close
+    /// sequence below that uses the non-muted flush.
+    #[test]
+    fn squelch_tail_blocks_mute_before_flushing() {
+        let c = squelch_cfg(2);
+        let mut d = LinearDemod::new(&c, 0.02);
+        let loud = tone_block(240, 12000.0, 20.0, 1000.0, 0.0);
+        let quiet = tone_block(240, 12000.0, 1e-3, 1000.0, 0.0);
+        let n0 = 1e-3;
+        d.process(&loud, n0);
+
+        // max_state = 6: states 5 and 4 are the tail, muted with a full block
+        // so the RTP clock keeps its cadence.
+        for _ in 0..2 {
+            let b = d.process(&quiet, n0);
+            assert!(!b.flush, "tail block is not a flush");
+            assert!(b.silent, "tail block is muted");
+            assert_eq!(b.samples.len(), 240);
+        }
+        // Then 3, 2, 1 flush with no samples and no timestamp movement.
+        for _ in 0..3 {
+            let b = d.process(&quiet, n0);
+            assert!(b.flush && b.is_empty());
+            assert!(!b.silent);
+        }
+        assert!(d.process(&quiet, n0).silent);
     }
 }

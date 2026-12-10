@@ -16,7 +16,7 @@ use crate::modes::{ChannelConfig, WFM_COMPOSITE_SAMPRATE, WFM_OUTPUT_SAMPRATE};
 use crate::multicast::UdpSender;
 use crate::rtp::{Encoding, RtpSender};
 use crate::status::{ChannelStatus, DemodType, FrontendStatus, SpectrumStatus, StatusType};
-use crate::util::power2dB;
+use crate::util::{gps_time_ns, power2dB};
 use crate::Result;
 use crossbeam_channel::{Receiver, Sender};
 
@@ -491,6 +491,18 @@ impl SecondaryFilter {
     }
 }
 
+/// What one channel produced for an input frame.  This mirrors the two
+/// `send_output()` call shapes in C: a normal audio buffer, or the zero-data
+/// flush used by the squelch-tail states.
+#[derive(Debug, Clone)]
+pub enum FrameOutput {
+    /// Demodulated audio; `ChannelRuntime::silence` carries the mute flag.
+    Audio(Vec<f32>),
+    /// `send_output(chan,NULL,N,false)`: emit queued audio now and do not add
+    /// new samples to the RTP clock.
+    Flush,
+}
+
 /// Runtime state of one demodulator channel.
 pub struct ChannelRuntime {
     pub cfg: ChannelConfig,
@@ -529,6 +541,12 @@ pub struct ChannelRuntime {
     pub last_n0: f32,
     pub output_power: f32,
     pub silence: bool,
+    /// C `chan->response_needed`: send a status beacon after this block even
+    /// when the periodic timer is idle (squelch closing, poll requests).
+    pub response_needed: bool,
+    /// C `chan->status.output_timer`: blocks until the next output-stream
+    /// status beacon.  Restarted only while the channel is producing audio.
+    pub output_timer: i32,
     was_silent: bool,
     rtp_primed: bool,
     /// Audio waiting to fill an output packet (`chan->output.queue`).
@@ -657,6 +675,14 @@ impl ChannelRuntime {
         frontend: &FrontendStatus,
         iface: Option<&str>,
     ) -> Result<Self> {
+        let mut cfg = cfg;
+        // modes.c stores `status.output_interval = abs(update)`.
+        cfg.update = cfg.update.abs();
+        // spectrum.c: `output_interval = 0` -- no automatic status updates.
+        // Spectrum channels answer polls only (which is where bin data goes).
+        if matches!(cfg.demod, DemodType::Spectrum | DemodType::Spectrum2) {
+            cfg.update = 0;
+        }
         let mut payload_table = crate::rtp::PayloadMap::new();
         let payload_type =
             if let Some(pt) = payload_table.find_or_alloc(audio_rate, cfg.channels, cfg.encoding) {
@@ -769,6 +795,8 @@ impl ChannelRuntime {
             last_n0: f32::NAN,
             output_power: f32::NAN,
             silence: true,
+            response_needed: false,
+            output_timer: 0,
             was_silent: false,
             rtp_primed: false,
             out_queue: Vec::new(),
@@ -836,7 +864,7 @@ impl ChannelRuntime {
         }
     }
 
-    pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<Vec<f32>>> {
+    pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<FrameOutput>> {
         self.input_samples = self.input_samples.wrapping_add(frame.block_len as u64);
         if !self.rtp_primed {
             let rate = if self.opus.is_some() {
@@ -854,10 +882,8 @@ impl ChannelRuntime {
             self.output_power = 0.0;
             self.silence = true;
             // C still advances the RTP clock for a muted channel.
-            self.rtp.timestamp = self
-                .rtp
-                .timestamp
-                .wrapping_add(self.output_frames_per_block() as u32);
+            let frames = self.output_frames_per_block();
+            self.advance_clock(frames);
             return Ok(None);
         }
         if self.cfg.demod == DemodType::Idle {
@@ -980,25 +1006,43 @@ impl ChannelRuntime {
         } else {
             let _ = stats;
         }
+        if block.flush {
+            // Squelch tail (`send_output(chan,NULL,N,false)`).
+            self.response_needed |= block.response_needed;
+            return Ok(Some(FrameOutput::Flush));
+        }
+        self.response_needed |= block.response_needed;
         if block.is_empty() {
             return Ok(None);
         }
         self.samples += (block.samples.len() / block.channels as usize) as u64;
         self.silence = block.silent;
-        Ok(Some(block.samples))
+        Ok(Some(FrameOutput::Audio(block.samples)))
     }
 
     /// Encode and transmit one demodulated block.  This follows
     /// audio.c `send_output()`: audio is queued until a full packet is
     /// available or `buffer`/maxdelay expires, packets are limited to
-    /// `BYTES_PER_PKT` (1440), and silence advances the timestamp without
+    /// `BYTES_PER_PKT` (1440), and a mute advances the timestamp without
     /// sending anything.
     pub fn send(&mut self, samples: &[f32], silent: bool) -> Result<()> {
         if self.out.is_none() {
             return Ok(());
         }
-        let mut opus = self.opus.take();
-        let (rate, channels, data): (u32, usize, Vec<f32>) = if opus.is_some() {
+        let channels = self.demod_channels().max(1) as usize;
+        if silent {
+            // `send_output(chan,buffer,frames,true)`: advance the RTP clock by
+            // exactly `frames` and nothing else.  Any queued pre-squelch audio
+            // is dropped so a short close cannot replay it later; the tail
+            // flushes normally empty it before this point anyway.
+            self.out_queue.clear();
+            self.queue_age = 0;
+            self.advance_clock(samples.len() / channels);
+            self.was_silent = true;
+            return Ok(());
+        }
+        let queue_channels = self.queue_channels();
+        let data: Vec<f32> = if self.opus.is_some() {
             let och = self.opus_channels.max(1) as usize;
             let mut pcm = if let Some(rs) = &mut self.resampler {
                 rs.process(samples)
@@ -1008,49 +1052,65 @@ impl ChannelRuntime {
             if pcm.is_empty() {
                 pcm = vec![0.0; och * 960];
             }
-            (self.opus_rate, och, pcm)
+            pcm
         } else {
-            (
-                self.audio_rate,
-                self.demod_channels().max(1) as usize,
-                samples.to_vec(),
-            )
+            samples.to_vec()
         };
-        if data.len() / channels == 0 {
-            self.opus = opus;
+        if data.len() / queue_channels == 0 && self.out_queue.is_empty() {
             return Ok(());
         }
-
-        if silent {
-            // Drop queued pre-squelch audio; C flushes the queue on mute so it
-            // cannot be emitted later at the wrong timestamp.
-            self.out_queue.clear();
-            self.queue_age = 0;
-            let frames = (data.len() / channels) as u32;
-            self.rtp.timestamp = self.rtp.timestamp.wrapping_add(frames);
-            self.was_silent = true;
-            self.opus = opus;
-            return Ok(());
-        }
-
         self.out_queue.extend_from_slice(&data);
+        self.drain_queue(queue_channels)
+    }
+
+    /// `send_output(chan,NULL,N,false)`: emit whatever is queued right now.
+    ///
+    /// The C squelch-tail states use this to hand pending audio to the network
+    /// immediately (the queue age is forced past maxdelay) without adding new
+    /// samples to the RTP clock.  That is what keeps a short squelch close from
+    /// sitting on stale audio.
+    pub fn flush(&mut self) -> Result<()> {
+        if self.out.is_none() {
+            return Ok(());
+        }
+        // audio.c: `queue_age = maxdelay + 1` on an empty request.
+        self.queue_age = self.cfg.buffer.clamp(0, 12) + 1;
+        let channels = self.queue_channels();
+        self.drain_queue(channels)
+    }
+
+    /// Channel count of the samples held in `out_queue` (Opus always queues at
+    /// its own channel count, everything else at the demodulator's).
+    fn queue_channels(&self) -> usize {
+        if self.opus.is_some() {
+            self.opus_channels.max(1) as usize
+        } else {
+            self.demod_channels().max(1) as usize
+        }
+    }
+
+    /// Shared encoder/packet loop from audio.c `send_output()`.
+    fn drain_queue(&mut self, channels: usize) -> Result<()> {
         let max_frames = match self.cfg.encoding {
             Encoding::S16Le | Encoding::S16Be | Encoding::F16Le | Encoding::F16Be => {
                 (1440 / (2 * channels)).max(1)
             }
             Encoding::F32Le | Encoding::F32Be => (1440 / (4 * channels)).max(1),
             Encoding::MuLaw | Encoding::ALaw => (1440 / channels).max(1),
-            Encoding::Opus | Encoding::OpusVoip => ((rate as f32 * 0.12).round() as usize).max(1),
+            Encoding::Opus | Encoding::OpusVoip => {
+                ((self.opus_rate as f32 * 0.12).round() as usize).max(1)
+            }
             _ => usize::MAX,
         };
         let maxdelay = self.cfg.buffer.clamp(0, 12);
         let mut marker = self.was_silent;
         if self.was_silent {
-            if let Some(enc) = &mut opus {
+            if let Some(enc) = &mut self.opus {
                 let _ = enc.reset();
             }
         }
         let mut payload = Vec::new();
+        let mut processed = false;
         let out = self.out.as_ref().unwrap();
         loop {
             let queued = self.out_queue.len() / channels;
@@ -1061,7 +1121,7 @@ impl ChannelRuntime {
                 break;
             }
             let mut chunk = queued.min(max_frames);
-            if opus.is_some() {
+            if self.opus.is_some() {
                 // Opus packets must use a legal frame size.
                 const OPUS_FRAMES: [usize; 7] = [120, 240, 480, 960, 1920, 2880, 5760];
                 chunk = OPUS_FRAMES
@@ -1074,9 +1134,10 @@ impl ChannelRuntime {
                     break;
                 }
             }
+            processed = true;
             let take = chunk * channels;
             let block: Vec<f32> = self.out_queue.drain(0..take).collect();
-            if let Some(enc) = &mut opus {
+            if let Some(enc) = &mut self.opus {
                 enc.encode(&block, &mut payload)?;
             } else {
                 encode_pcm(&block, self.cfg.encoding, &mut payload);
@@ -1102,9 +1163,23 @@ impl ChannelRuntime {
         } else {
             self.queue_age += 1;
         }
-        self.was_silent = false;
-        self.opus = opus;
+        // audio.c clears `output.silent` when a packet is built, not on an
+        // empty/flush request.
+        if processed {
+            self.was_silent = false;
+        }
         Ok(())
+    }
+
+    /// Advance the RTP clock by `frames` audio frames (audio.c: Opus always
+    /// counts at 48 kHz, `timestamp += frames * OPUS_SAMPRATE/samprate`).
+    fn advance_clock(&mut self, frames: usize) {
+        let inc = if self.opus.is_some() {
+            (frames as u64 * self.opus_rate as u64 / self.audio_rate.max(1) as u64) as u32
+        } else {
+            frames as u32
+        };
+        self.rtp.timestamp = self.rtp.timestamp.wrapping_add(inc);
     }
 
     /// Number of output frames produced by one input block.
@@ -1124,6 +1199,25 @@ impl ChannelRuntime {
         let channels = self.demod_channels().max(1) as usize;
         let zeros = vec![0.0; frames * channels];
         self.send(&zeros, false)
+    }
+
+    /// Bookkeeping for an incoming command or poll bundle
+    /// (`decode_radio_commands()` in radio_status.c).
+    ///
+    /// A staggered all-channel poll (`chan->status.global_timer` in radio.c)
+    /// only asks the worker for a status beacon: C never updates the tag, the
+    /// command counter or the self-destruct timer on that path, so neither do
+    /// we.  Explicit single-SSRC polls and real commands do all three.
+    pub fn note_request(&mut self, tag: u64, global_poll: bool) {
+        if global_poll {
+            return;
+        }
+        self.tag = tag;
+        self.packets_in += 1;
+        self.clocktime = gps_time_ns() as i64;
+        if self.cfg.lifetime_blocks > 0 {
+            self.lifetime = self.cfg.lifetime_blocks;
+        }
     }
 
     pub fn encoding(&self) -> Encoding {
@@ -1533,6 +1627,9 @@ impl ChannelRuntime {
         let clocktime = self.clocktime;
         let lifetime = self.lifetime;
         let was_silent = self.was_silent;
+        let silence = self.silence;
+        let response_needed = self.response_needed;
+        let output_timer = self.output_timer;
         let samples = self.samples;
         let input_samples = self.input_samples;
         let output_samples = self.output_samples;
@@ -1578,6 +1675,9 @@ impl ChannelRuntime {
         self.clocktime = clocktime;
         self.lifetime = lifetime;
         self.was_silent = was_silent;
+        self.silence = silence;
+        self.response_needed = response_needed;
+        self.output_timer = output_timer;
         self.out_queue.clear();
         self.queue_age = 0;
         self.samples = samples;
@@ -1616,6 +1716,134 @@ mod secondary_tests {
         // samples every 4 main blocks => 50 outputs * 960 = 48000 samples.
         assert_eq!(outputs, 50);
         assert_eq!(samples, 48_000);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use crate::dsp::filter::FilterInput;
+    use crate::modes::ChannelConfig;
+    use crate::status::DemodType;
+
+    fn runtime_with(mut cfg: ChannelConfig) -> ChannelRuntime {
+        let input = FilterInput::new(480, 24_000.0, 4);
+        let spec = input.spec();
+        let fe = FrontendStatus {
+            samprate: 24_000.0,
+            frequency: 10_000_000.0,
+            bitspersample: 16,
+            ..Default::default()
+        };
+        cfg.name = "test".into();
+        cfg.freq = 10_000_000.0;
+        cfg.samprate = 12_000;
+        cfg.low = -3_000.0;
+        cfg.high = 3_000.0;
+        cfg.dest = Some("127.0.0.1:5004".parse().unwrap());
+        ChannelRuntime::new(cfg, 0x1234, &spec, 0.02, &fe, None).unwrap()
+    }
+
+    fn pcm_runtime() -> ChannelRuntime {
+        let mut cfg = ChannelConfig::default();
+        cfg.encoding = Encoding::S16Le;
+        cfg.buffer = 2; // maxdelay: hold partial packets for two blocks
+        runtime_with(cfg)
+    }
+
+    /// The squelch tail calls `send_output(NULL,N,false)`: queued audio goes
+    /// out immediately, but no new samples reach the RTP clock.  Only the
+    /// state-0 mute advances it (`send_output(NULL,N,true)`).
+    #[test]
+    fn flush_sends_queued_audio_without_advancing_the_clock() {
+        let mut rt = pcm_runtime();
+        let ts0 = rt.rtp.timestamp;
+        let audio = vec![0.25f32; 240]; // 20 ms at 12 kHz
+
+        rt.send(&audio, false).unwrap();
+        assert_eq!(rt.packets, 0, "partial packet must still be queued");
+        assert_eq!(rt.rtp.timestamp, ts0);
+        assert!(!rt.out_queue.is_empty());
+
+        // Tail flush: queued audio is emitted, the clock does not move for
+        // the tail block itself.
+        rt.flush().unwrap();
+        assert_eq!(rt.packets, 1);
+        assert_eq!(rt.rtp.timestamp, ts0 + 240);
+        assert!(rt.out_queue.is_empty());
+        assert_eq!(rt.queue_age, 0);
+
+        // State 0: advance exactly one block, send nothing.
+        rt.send(&vec![0.0; 240], true).unwrap();
+        assert_eq!(rt.packets, 1);
+        assert_eq!(rt.rtp.timestamp, ts0 + 480);
+        assert!(rt.was_silent);
+    }
+
+    /// A second flush with nothing queued is a no-op (C's empty request), and
+    /// it must not clear the pending RTP marker bit.
+    #[test]
+    fn flush_with_empty_queue_sends_nothing() {
+        let mut rt = pcm_runtime();
+        let ts0 = rt.rtp.timestamp;
+        rt.was_silent = true;
+        rt.flush().unwrap();
+        assert_eq!(rt.packets, 0);
+        assert_eq!(rt.rtp.timestamp, ts0);
+        assert_eq!(rt.queue_age, 0);
+        assert!(rt.was_silent, "empty flush must keep the marker pending");
+
+        // Once the flush actually emits a packet, the marker is consumed.
+        rt.send(&vec![0.5; 240], false).unwrap();
+        rt.flush().unwrap();
+        assert_eq!(rt.packets, 1);
+        assert!(!rt.was_silent);
+    }
+
+    /// A staggered all-channel poll (`global_timer` path in radio.c) reports
+    /// status but must not echo its tag or restart the self-destruct timer.
+    #[test]
+    fn staggered_poll_does_not_refresh_tag_or_lifetime() {
+        let mut rt = pcm_runtime();
+        rt.cfg.lifetime_blocks = 5;
+        rt.lifetime = 3;
+        rt.tag = 7;
+
+        rt.note_request(99, true);
+        assert_eq!(rt.tag, 7);
+        assert_eq!(rt.lifetime, 3);
+        assert_eq!(rt.packets_in, 0);
+
+        // An explicit poll or command does all three.
+        rt.note_request(99, false);
+        assert_eq!(rt.tag, 99);
+        assert_eq!(rt.lifetime, 5);
+        assert_eq!(rt.packets_in, 1);
+    }
+
+    /// spectrum.c disables the output status timer and keeps `output.silent`
+    /// set, but the channel still produces full status packets (with bin
+    /// data) when polled.
+    #[test]
+    fn spectrum_channel_still_reports_status() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Spectrum;
+        cfg.update = 25; // configured value must be ignored
+        cfg.encoding = Encoding::S16Le;
+        let rt = runtime_with(cfg);
+        assert_eq!(rt.update, 0);
+        assert!(rt.silence);
+
+        let fe = FrontendStatus {
+            samprate: 24_000.0,
+            frequency: 10_000_000.0,
+            ..Default::default()
+        };
+        let status = rt.status(&fe);
+        assert_eq!(status.demod_type, DemodType::Spectrum);
+        assert_eq!(status.status_interval, 0);
+        let packet = crate::status::encode_channel_status(&fe, &status);
+        assert!(packet.len() > 8);
     }
 }
 

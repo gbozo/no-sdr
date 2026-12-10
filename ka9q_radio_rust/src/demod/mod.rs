@@ -63,14 +63,48 @@ pub struct DemodBlock {
     pub channels: u8,
     /// True when the squelch is closed; the RTP marker bit should be set.
     pub silent: bool,
+    /// Zero-data, non-muted block.  This is the C squelch-tail cadence:
+    /// `linear.c`/`fm.c` call `send_output(chan, NULL, N, false)` for every
+    /// tail block, which flushes queued audio without advancing the RTP
+    /// clock or adding samples to the stream.
+    pub flush: bool,
+    /// C `chan->response_needed`: force a status beacon after this block
+    /// (`linear.c` case 3, `fm.c` case 4: "indicate squelch is closing").
+    pub response_needed: bool,
 }
 
 impl DemodBlock {
+    /// Muted block: `send_output(chan, NULL, N, true)`.  Carries `len` zero
+    /// frames so the caller can advance the RTP clock by exactly `len`.
     pub fn silence(len: usize, channels: u8) -> Self {
         Self {
             samples: vec![0.0; len * channels as usize],
             channels,
             silent: true,
+            flush: false,
+            response_needed: false,
+        }
+    }
+
+    /// Tail block: no audio, flush pending output, keep the timestamp.
+    pub fn flush(channels: u8) -> Self {
+        Self {
+            samples: Vec::new(),
+            channels,
+            silent: false,
+            flush: true,
+            response_needed: false,
+        }
+    }
+
+    /// Normal demodulated audio.
+    pub fn audio(samples: Vec<f32>, channels: u8) -> Self {
+        Self {
+            samples,
+            channels,
+            silent: false,
+            flush: false,
+            response_needed: false,
         }
     }
 

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use num_complex::Complex32;
 
-use crate::channel::{ChannelCommand, ChannelRuntime};
+use crate::channel::{ChannelCommand, ChannelRuntime, FrameOutput};
 use crate::config::Dictionary;
 use crate::dsp::filter::{FilterInput, InputFrame, InputSpec, TimeBlock};
 use crate::frontend::{if_power_full_scale, scale_ad, Source};
@@ -431,6 +431,10 @@ pub struct ChannelRequest {
     pub commands: Vec<ChannelCommand>,
     /// When set, send a status packet back to this requester after applying.
     pub reply: Option<SocketAddr>,
+    /// Staggered all-channel poll (`chan->status.global_timer` in radio.c):
+    /// reply with one status beacon on the global metadata group only, and
+    /// leave the tag, command counter and lifetime untouched.
+    pub global_poll: bool,
 }
 
 pub enum ChannelEvent {
@@ -494,7 +498,6 @@ pub fn spawn_channel(
         .spawn(move || {
             apply_affinity(cpu);
             apply_priority(prio);
-            let mut update_counter = 0i32;
             let mut last_dropped = 0u64;
             let rtcp_start = gps_time_ns();
             let mut last_rtcp = Instant::now();
@@ -524,9 +527,7 @@ pub fn spawn_channel(
                 loop {
                     match cmd_rx.try_recv() {
                         Ok(req) => {
-                            runtime.tag = req.tag;
-                            runtime.packets_in += 1;
-                            runtime.clocktime = gps_time_ns() as i64;
+                            runtime.note_request(req.tag, req.global_poll);
                             for cmd in req.commands {
                                 if let ChannelCommand::SetPreset(ref p) = cmd {
                                     if presets.section(p).is_some() {
@@ -571,10 +572,6 @@ pub fn spawn_channel(
                                 }
                                 restart = false;
                             }
-                            // Any command packet restarts the self-destruct timer.
-                            if runtime.cfg.lifetime_blocks > 0 {
-                                runtime.lifetime = runtime.cfg.lifetime_blocks;
-                            }
                             runtime.status_packets += 1;
                             let status = {
                                 let fe = frontend.lock().unwrap();
@@ -588,6 +585,7 @@ pub fn spawn_channel(
                                 req.reply,
                                 &stat_addr,
                                 global_status.as_ref(),
+                                req.global_poll,
                             );
                         }
                         Err(TryRecvError::Empty) => break,
@@ -619,21 +617,43 @@ pub fn spawn_channel(
                 let fe = frontend.lock().unwrap().clone();
                 let result = runtime.process(&frame, fe.frequency);
                 match result {
-                    Ok(Some(samples)) => {
+                    Ok(Some(FrameOutput::Audio(samples))) => {
                         let silent = runtime.silence;
                         if runtime.send(&samples, silent).is_err() {
                             // Keep the worker alive; a transient socket error
                             // must not take the channel down.
                         }
                     }
+                    Ok(Some(FrameOutput::Flush)) => {
+                        let _ = runtime.flush();
+                    }
                     Ok(None) => {}
                     Err(e) => eprintln!("channel {ssrc:08x} process: {e}"),
                 }
-                // 3. Periodic status.  update=0 disables it, and silent
-                // channels do not emit output-stream status.
-                update_counter += 1;
-                if runtime.update > 0 && !runtime.silence && update_counter >= runtime.update {
-                    update_counter = 0;
+                // 3. Status.  This is `response()` in radio.c: becoming active
+                //    arms the output timer, `response_needed` (a squelch close
+                //    or a poll) forces an immediate beacon, and the timer only
+                //    restarts while the channel is producing audio.
+                if runtime.update != 0 && runtime.output_timer == 0 && !runtime.silence {
+                    runtime.output_timer = 1;
+                }
+                let mut status_due = false;
+                let mut forced = false;
+                if runtime.response_needed {
+                    runtime.response_needed = false;
+                    runtime.output_timer = runtime.update;
+                    status_due = true;
+                    forced = true;
+                } else if runtime.update != 0 && runtime.output_timer > 0 {
+                    runtime.output_timer -= 1;
+                    if runtime.output_timer == 0 {
+                        if !runtime.silence {
+                            runtime.output_timer = runtime.update;
+                        }
+                        status_due = true;
+                    }
+                }
+                if status_due {
                     runtime.status_packets += 1;
                     let status = runtime.status(&fe);
                     *status_shared.lock().unwrap() = status.clone();
@@ -644,7 +664,21 @@ pub fn spawn_channel(
                         None,
                         &stat_addr,
                         global_status.as_ref(),
+                        false,
                     );
+                    if forced {
+                        // radio.c `response()` sends a forced update to the
+                        // global metadata group as well as the output stream.
+                        send_status(
+                            &runtime,
+                            &fe,
+                            &status,
+                            None,
+                            &stat_addr,
+                            global_status.as_ref(),
+                            true,
+                        );
+                    }
                 }
                 // 4. Lifetime.
                 if runtime.lifetime > 0 {
@@ -776,6 +810,7 @@ fn send_status(
     reply: Option<SocketAddr>,
     stat_addr: &SocketAddr,
     global: Option<&UdpSender>,
+    global_only: bool,
 ) {
     let fe_packet = encode_channel_status(frontend, status);
     let send_to = |addr: &SocketAddr| {
@@ -787,6 +822,12 @@ fn send_status(
             let _ = s.send_to(&fe_packet, addr);
         }
     };
+    // A staggered all-channel poll only answers on the global metadata group,
+    // exactly like radio.c `response()`'s `global_timer` branch.
+    if global_only {
+        send_to(stat_addr);
+        return;
+    }
     // Periodic channel status belongs on the channel's data group:5006.
     // Poll replies go to the same group plus the global metadata group (and
     // the requester, for clients that listen unicast).

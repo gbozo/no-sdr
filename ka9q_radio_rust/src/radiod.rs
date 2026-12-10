@@ -5,6 +5,7 @@
 //! a shared ring of completed forward-FFT frames, and every channel has its own
 //! demodulator thread (see [`crate::pipeline`]).
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +75,73 @@ struct ChannelHandle {
     join: Option<JoinHandle<()>>,
 }
 
+/// One staggered all-channel poll (`radio_status.c`: `global_timer =
+/// (i >> 2) + 1`, four channels per pass) waiting to be handed to workers.
+struct StaggeredPoll {
+    tag: u64,
+    pending: VecDeque<u32>,
+}
+
+/// Paces all-channel polls so a single request does not make every worker
+/// answer at once.  A newer poll replaces the queued one, which matches C
+/// overwriting `chan->status.global_timer` on every all-channel request.
+#[derive(Default)]
+struct PollScheduler {
+    queue: VecDeque<StaggeredPoll>,
+    next_at: Option<Instant>,
+}
+
+impl PollScheduler {
+    /// Channels answered per pass (`radio_status.c` uses `i >> 2`).
+    const GROUP: usize = 4;
+
+    fn schedule(&mut self, tag: u64, ssrcs: impl IntoIterator<Item = u32>, now: Instant) {
+        self.queue.clear();
+        self.queue.push_back(StaggeredPoll {
+            tag,
+            pending: ssrcs.into_iter().collect(),
+        });
+        self.next_at = Some(now);
+    }
+
+    /// How long until the next group is due, if a poll is waiting.
+    fn next_delay(&self, now: Instant) -> Option<Duration> {
+        self.next_at.map(|t| t.saturating_duration_since(now))
+    }
+
+    /// Take the next group of `(ssrc, tag)` requests that are due now.
+    fn due(&mut self, now: Instant, blocktime: Duration) -> Vec<(u32, u64)> {
+        let Some(at) = self.next_at else {
+            return Vec::new();
+        };
+        if now < at {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(poll) = self.queue.front_mut() {
+            for _ in 0..Self::GROUP {
+                match poll.pending.pop_front() {
+                    Some(ssrc) => out.push((ssrc, poll.tag)),
+                    None => break,
+                }
+            }
+        }
+        if self.queue.front().map(|p| p.pending.is_empty()).unwrap_or(true) {
+            self.queue.pop_front();
+        }
+        self.next_at = if self.queue.is_empty() {
+            None
+        } else {
+            Some(now + blocktime.max(Duration::from_millis(1)))
+        };
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
 /// A running radiod instance.
 pub struct Radiod {
     cfg: RadiodConfig,
@@ -90,6 +158,7 @@ pub struct Radiod {
     status_addr: SocketAddr,
     status_sender: Option<UdpSender>,
     cmd_rx: Option<Receiver<CommandPacket>>,
+    polls: PollScheduler,
     finish_rx: Receiver<ChannelEvent>,
     finish_tx: Sender<ChannelEvent>,
     running: Arc<AtomicBool>,
@@ -257,6 +326,7 @@ impl Radiod {
             status_addr,
             status_sender,
             cmd_rx: None,
+            polls: PollScheduler::default(),
             finish_rx,
             finish_tx,
             running: Arc::new(AtomicBool::new(true)),
@@ -544,16 +614,13 @@ impl Radiod {
             match pkt.ssrc {
                 0 => self.send_frontend_status(None),
                 0xffff_ffff => {
-                    for ch in &self.channels {
-                        if let Some(tx) = &ch.cmd_tx {
-                            let _ = tx.send(ChannelRequest {
-                                tag: pkt.tag,
-                                commands: Vec::new(),
-                                reply: Some(pkt.source),
-                            });
-                        }
-                    }
-                    self.send_frontend_status(None);
+                    // radio_status.c staggers all-channel polls: `global_timer
+                    // = (i >> 2) + 1`, i.e. four channels per pass, so a poll
+                    // cannot produce a burst of status packets.  The workers
+                    // answer on the global metadata group only, and a poll does
+                    // not restart the self-destruct timers.
+                    let ssrcs: Vec<u32> = self.channels.iter().map(|c| c.ssrc).collect();
+                    self.polls.schedule(pkt.tag, ssrcs, Instant::now());
                 }
                 ssrc => {
                     if !self.channels.iter().any(|c| c.ssrc == ssrc) {
@@ -565,6 +632,7 @@ impl Radiod {
                                 tag: pkt.tag,
                                 commands: Vec::new(),
                                 reply: Some(pkt.source),
+                                global_poll: false,
                             });
                         }
                     }
@@ -626,10 +694,30 @@ impl Radiod {
                     tag: pkt.tag,
                     commands: pkt.commands,
                     reply: Some(pkt.source),
+                    global_poll: false,
                 });
             }
         }
         Ok(())
+    }
+
+    /// Hand the next group of a staggered all-channel poll to its workers
+    /// (`radio_status.c` sets `global_timer`; `radio.c response()` sends the
+    /// status when the countdown expires).
+    fn service_staggered_polls(&mut self) {
+        let blocktime = Duration::from_secs_f64(self.cfg.blocktime.max(1e-3));
+        for (ssrc, tag) in self.polls.due(Instant::now(), blocktime) {
+            if let Some(ch) = self.channels.iter().find(|c| c.ssrc == ssrc) {
+                if let Some(tx) = &ch.cmd_tx {
+                    let _ = tx.send(ChannelRequest {
+                        tag,
+                        commands: Vec::new(),
+                        reply: None,
+                        global_poll: true,
+                    });
+                }
+            }
+        }
     }
 
     fn take_cpu(&mut self) -> Option<usize> {
@@ -886,17 +974,24 @@ impl Radiod {
         self.started = true;
 
         while self.running.load(Ordering::Relaxed) {
+            // Wake up in time for the next staggered poll group, otherwise
+            // poll the command socket at the usual cadence.
+            let timeout = self
+                .polls
+                .next_delay(Instant::now())
+                .unwrap_or(Duration::from_millis(50))
+                .clamp(Duration::from_millis(1), Duration::from_millis(50));
             let packet = match self.cmd_rx.as_ref() {
-                Some(rx) => match rx.recv_timeout(Duration::from_millis(50)) {
+                Some(rx) => match rx.recv_timeout(timeout) {
                     Ok(p) => Some(p),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => {
-                        thread::sleep(Duration::from_millis(50));
+                        thread::sleep(timeout);
                         None
                     }
                 },
                 None => {
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(timeout);
                     None
                 }
             };
@@ -906,6 +1001,9 @@ impl Radiod {
                         eprintln!("command error: {e}");
                     }
                 }
+            }
+            if !self.polls.is_empty() {
+                self.service_staggered_polls();
             }
             self.reap_finished();
             if self.last_frontend_status.elapsed() >= Duration::from_secs(1) {
@@ -1098,6 +1196,64 @@ mod tests {
     #[test]
     fn default_template_is_linear() {
         assert_eq!(default_template().demod, DemodType::Linear);
+    }
+
+    /// radio_status.c staggers all-channel polls: `global_timer = (i >> 2) + 1`
+    /// means four channels answer per pass, one pass per block time.
+    #[test]
+    fn all_channel_polls_are_staggered_four_at_a_time() {
+        let mut polls = PollScheduler::default();
+        let now = Instant::now();
+        let blocktime = Duration::from_millis(20);
+        polls.schedule(0xabc, 1..=10u32, now);
+
+        let first = polls.due(now, blocktime);
+        assert_eq!(
+            first,
+            vec![(1, 0xabc), (2, 0xabc), (3, 0xabc), (4, 0xabc)]
+        );
+        // The next group waits one block time.
+        assert!(polls
+            .due(now + Duration::from_millis(5), blocktime)
+            .is_empty());
+        let second = polls.due(now + blocktime, blocktime);
+        assert_eq!(
+            second,
+            vec![(5, 0xabc), (6, 0xabc), (7, 0xabc), (8, 0xabc)]
+        );
+        let third = polls.due(now + blocktime * 2, blocktime);
+        assert_eq!(third, vec![(9, 0xabc), (10, 0xabc)]);
+        assert!(polls.is_empty());
+        assert!(polls
+            .due(now + blocktime * 3, blocktime)
+            .is_empty());
+    }
+
+    /// A newer all-channel poll replaces the queued one, like C overwriting
+    /// `chan->status.global_timer`.
+    #[test]
+    fn newer_all_channel_poll_replaces_the_pending_one() {
+        let mut polls = PollScheduler::default();
+        let now = Instant::now();
+        polls.schedule(1, [1u32, 2, 3], now);
+        polls.schedule(2, [4u32, 5], now);
+        assert_eq!(
+            polls.due(now, Duration::from_millis(20)),
+            vec![(4, 2), (5, 2)]
+        );
+        assert!(polls.is_empty());
+    }
+
+    /// An empty channel list still clears the scheduler so the run loop does
+    /// not spin on it.
+    #[test]
+    fn empty_channel_list_completes_immediately() {
+        let mut polls = PollScheduler::default();
+        let now = Instant::now();
+        polls.schedule(9, Vec::<u32>::new(), now);
+        assert!(polls.due(now, Duration::from_millis(20)).is_empty());
+        assert!(polls.is_empty());
+        assert!(polls.next_delay(now).is_none());
     }
 
     #[test]
