@@ -187,6 +187,76 @@ impl Half {
     }
 }
 
+/// Sample format written into a WAV file.
+///
+/// `S16` keeps the historical plain 44-byte header.  `F32` uses the extended
+/// `fmt ` layout written by `pcmrecord.c` (40-byte format chunk, `fact` chunk)
+/// with `AudioFormat = 3`.  `F16` follows the same C convention but writes
+/// `AudioFormat = 0` and 16 bits per sample (there is no standard 16-bit float
+/// WAV code); readers that understand the C tool's files use the same
+/// convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WavSampleFormat {
+    S16,
+    F32,
+    F16,
+    MuLaw,
+    ALaw,
+}
+
+impl WavSampleFormat {
+    /// Select the WAV format that preserves the advertised RTP encoding.
+    pub fn for_encoding(encoding: Encoding) -> Option<Self> {
+        match encoding {
+            Encoding::S16Le | Encoding::S16Be => Some(Self::S16),
+            Encoding::F32Le | Encoding::F32Be => Some(Self::F32),
+            Encoding::F16Le | Encoding::F16Be => Some(Self::F16),
+            // Companded streams keep the decoded S16 fallback: zero padding
+            // bytes are not silence in mu-law/A-law.
+            Encoding::MuLaw | Encoding::ALaw => None,
+            _ => None,
+        }
+    }
+
+    /// Little-endian encoding used for data written through [`encode_pcm`].
+    pub fn encoding(self) -> Encoding {
+        match self {
+            Self::S16 => Encoding::S16Le,
+            Self::F32 => Encoding::F32Le,
+            Self::F16 => Encoding::F16Le,
+            Self::MuLaw => Encoding::MuLaw,
+            Self::ALaw => Encoding::ALaw,
+        }
+    }
+
+    pub fn audio_format(self) -> u16 {
+        match self {
+            Self::S16 => 1,
+            Self::F32 => 3,
+            // Same convention as pcmrecord.c: no standard code for binary16.
+            Self::F16 => 0,
+            Self::MuLaw => 7,
+            Self::ALaw => 6,
+        }
+    }
+
+    pub fn bits(self) -> u16 {
+        match self {
+            Self::S16 | Self::F16 => 16,
+            Self::F32 => 32,
+            Self::MuLaw | Self::ALaw => 8,
+        }
+    }
+
+    pub fn sample_bytes(self) -> u16 {
+        self.bits() / 8
+    }
+
+    fn is_extended(self) -> bool {
+        !matches!(self, Self::S16)
+    }
+}
+
 /// A minimal WAV header parser/writer (PCM 16-bit or IEEE float 32-bit).
 #[derive(Debug, Clone)]
 pub struct WavInfo {
@@ -194,6 +264,9 @@ pub struct WavInfo {
     pub sample_rate: u32,
     pub bits: u16,
     pub is_float: bool,
+    /// Binary16 sample format (the C pcmrecord convention of `AudioFormat=0`
+    /// with 16 bits per sample).
+    pub is_float16: bool,
     pub data_offset: u64,
     pub data_len: u64,
 }
@@ -209,6 +282,7 @@ impl WavInfo {
         let mut sample_rate = 0u32;
         let mut bits = 0u16;
         let mut is_float = false;
+        let mut is_float16 = false;
         let mut data_offset = 0u64;
         let mut data_len = 0u64;
         loop {
@@ -229,6 +303,7 @@ impl WavInfo {
                         sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
                         bits = u16::from_le_bytes([fmt[14], fmt[15]]);
                         is_float = format == 3 || (format == 0xfffe && bits == 32);
+                        is_float16 = format == 0 && bits == 16;
                     }
                 }
                 b"data" => {
@@ -246,6 +321,7 @@ impl WavInfo {
             sample_rate,
             bits,
             is_float,
+            is_float16,
             data_offset,
             data_len,
         })
@@ -267,8 +343,14 @@ impl WavInfo {
         r.read_exact(&mut raw)?;
         let mut out = Vec::with_capacity(raw.len() / 2);
         if self.bits == 16 {
-            for c in raw.chunks_exact(2) {
-                out.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+            if self.is_float16 {
+                for c in raw.chunks_exact(2) {
+                    out.push(f16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+                }
+            } else {
+                for c in raw.chunks_exact(2) {
+                    out.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+                }
             }
         } else if self.bits == 32 {
             if self.is_float {
@@ -318,11 +400,15 @@ pub fn write_wav_16(
     Ok(())
 }
 
-/// Streaming 16-bit WAV writer.
+/// Streaming WAV writer, 16-bit PCM by default with optional float formats.
 pub struct WavWriter {
     file: File,
+    format: WavSampleFormat,
+    channels: u16,
     data_bytes: u64,
     data_size_offset: u64,
+    /// Offset of the `fact` chunk's sample count (float formats only).
+    fact_offset: Option<u64>,
     auxi: Option<AuxiInfo>,
 }
 
@@ -339,7 +425,17 @@ const AUXI_SIZE: usize = 164;
 
 impl WavWriter {
     pub fn create(path: impl AsRef<Path>, channels: u16, sample_rate: u32) -> io::Result<Self> {
-        Self::create_inner(path, channels, sample_rate, None)
+        Self::create_inner(path, channels, sample_rate, None, WavSampleFormat::S16)
+    }
+
+    /// Create a WAV file with an explicit sample format.
+    pub fn create_with_format(
+        path: impl AsRef<Path>,
+        channels: u16,
+        sample_rate: u32,
+        format: WavSampleFormat,
+    ) -> io::Result<Self> {
+        Self::create_inner(path, channels, sample_rate, None, format)
     }
 
     /// Create a WAV file with an SDR Console-compatible `auxi` chunk.
@@ -374,6 +470,26 @@ impl WavWriter {
             channels,
             sample_rate,
             Some((center_hz, start_unix_ns)),
+            WavSampleFormat::S16,
+        )
+    }
+
+    /// Like [`create_with_auxi_at`](Self::create_with_auxi_at) with an
+    /// explicit sample format (float32/float16 recordings).
+    pub fn create_with_auxi_at_format(
+        path: impl AsRef<Path>,
+        channels: u16,
+        sample_rate: u32,
+        format: WavSampleFormat,
+        center_hz: i64,
+        start_unix_ns: i64,
+    ) -> io::Result<Self> {
+        Self::create_inner(
+            path,
+            channels,
+            sample_rate,
+            Some((center_hz, start_unix_ns)),
+            format,
         )
     }
 
@@ -381,24 +497,53 @@ impl WavWriter {
         self.data_bytes
     }
 
+    pub fn format(&self) -> WavSampleFormat {
+        self.format
+    }
+
     fn create_inner(
         path: impl AsRef<Path>,
         channels: u16,
         sample_rate: u32,
         auxi: Option<(i64, i64)>,
+        format: WavSampleFormat,
     ) -> io::Result<Self> {
         let mut f = File::create(path)?;
         f.write_all(b"RIFF")?;
         f.write_all(&0u32.to_le_bytes())?;
         f.write_all(b"WAVE")?;
-        f.write_all(b"fmt ")?;
-        f.write_all(&16u32.to_le_bytes())?;
-        f.write_all(&1u16.to_le_bytes())?;
-        f.write_all(&channels.to_le_bytes())?;
-        f.write_all(&sample_rate.to_le_bytes())?;
-        f.write_all(&(sample_rate * channels as u32 * 2).to_le_bytes())?;
-        f.write_all(&(channels * 2).to_le_bytes())?;
-        f.write_all(&16u16.to_le_bytes())?;
+        let sample_bytes = format.sample_bytes();
+        let block_align = channels * sample_bytes;
+        let byte_rate = sample_rate * block_align as u32;
+        let mut fact_offset = None;
+        if format.is_extended() {
+            f.write_all(b"fmt ")?;
+            f.write_all(&40u32.to_le_bytes())?;
+            f.write_all(&format.audio_format().to_le_bytes())?;
+            f.write_all(&channels.to_le_bytes())?;
+            f.write_all(&sample_rate.to_le_bytes())?;
+            f.write_all(&byte_rate.to_le_bytes())?;
+            f.write_all(&block_align.to_le_bytes())?;
+            f.write_all(&format.bits().to_le_bytes())?;
+            f.write_all(&22u16.to_le_bytes())?; // cbSize
+            f.write_all(&0u16.to_le_bytes())?; // valid bits (zeroed in C)
+            f.write_all(&0u32.to_le_bytes())?; // channel mask
+                                               // pcmrecord.c leaves the sub-format GUID zeroed (even for f32).
+            f.write_all(&[0u8; 16])?;
+            f.write_all(b"fact")?;
+            f.write_all(&4u32.to_le_bytes())?;
+            fact_offset = Some(f.stream_position()?);
+            f.write_all(&0u32.to_le_bytes())?;
+        } else {
+            f.write_all(b"fmt ")?;
+            f.write_all(&16u32.to_le_bytes())?;
+            f.write_all(&format.audio_format().to_le_bytes())?;
+            f.write_all(&channels.to_le_bytes())?;
+            f.write_all(&sample_rate.to_le_bytes())?;
+            f.write_all(&byte_rate.to_le_bytes())?;
+            f.write_all(&block_align.to_le_bytes())?;
+            f.write_all(&format.bits().to_le_bytes())?;
+        }
         let auxi = if let Some((center_hz, start_unix_ns)) = auxi {
             let offset = f.stream_position()?;
             f.write_all(b"auxi")?;
@@ -418,8 +563,11 @@ impl WavWriter {
         f.write_all(&0u32.to_le_bytes())?;
         Ok(Self {
             file: f,
+            format,
+            channels,
             data_bytes: 0,
             data_size_offset,
+            fact_offset,
             auxi,
         })
     }
@@ -432,13 +580,35 @@ impl WavWriter {
         Ok(())
     }
 
+    /// Write interleaved f32 samples using this file's sample format.  The
+    /// old 16-bit behaviour is preserved for [`WavSampleFormat::S16`];
+    /// floating-point and companded formats are encoded losslessly.
     pub fn write_f32(&mut self, samples: &[f32]) -> io::Result<()> {
-        let mut tmp = Vec::with_capacity(samples.len() * 2);
-        for &s in samples {
-            tmp.extend_from_slice(&f32_to_i16_sat(s * 32768.0).to_le_bytes());
-        }
+        let mut tmp = Vec::with_capacity(samples.len() * self.format.sample_bytes() as usize);
+        encode_pcm(samples, self.format.encoding(), &mut tmp);
         self.file.write_all(&tmp)?;
         self.data_bytes += tmp.len() as u64;
+        Ok(())
+    }
+
+    /// Write exact little-endian payload bytes (already in this file's
+    /// sample format).
+    pub fn write_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        self.file.write_all(data)?;
+        self.data_bytes += data.len() as u64;
+        Ok(())
+    }
+
+    /// Write zero padding in this file's sample format.
+    pub fn write_zero_bytes(&mut self, bytes: u64) -> io::Result<()> {
+        const CHUNK: [u8; 4096] = [0u8; 4096];
+        let mut left = bytes;
+        while left > 0 {
+            let n = left.min(CHUNK.len() as u64) as usize;
+            self.file.write_all(&CHUNK[..n])?;
+            self.data_bytes += n as u64;
+            left -= n as u64;
+        }
         Ok(())
     }
 
@@ -466,6 +636,16 @@ impl WavWriter {
         self.file.seek(SeekFrom::Start(self.data_size_offset))?;
         self.file
             .write_all(&(self.data_bytes as u32).to_le_bytes())?;
+        if let Some(offset) = self.fact_offset {
+            let frame_bytes = self.format.sample_bytes() as u64 * self.channels as u64;
+            let frames = if frame_bytes > 0 {
+                self.data_bytes / frame_bytes
+            } else {
+                0
+            };
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write_all(&(frames as u32).to_le_bytes())?;
+        }
         if let Some(auxi) = self.auxi {
             let payload = auxi_payload(
                 auxi.center_hz,
@@ -923,5 +1103,91 @@ mod tests {
             u32::from_le_bytes(data[dpos + 4..dpos + 8].try_into().unwrap()),
             960
         );
+    }
+
+    #[test]
+    fn spread_encodings_select_native_wav_formats() {
+        assert_eq!(
+            WavSampleFormat::for_encoding(Encoding::F32Le),
+            Some(WavSampleFormat::F32)
+        );
+        assert_eq!(
+            WavSampleFormat::for_encoding(Encoding::F32Be),
+            Some(WavSampleFormat::F32)
+        );
+        assert_eq!(
+            WavSampleFormat::for_encoding(Encoding::F16Le),
+            Some(WavSampleFormat::F16)
+        );
+        assert_eq!(
+            WavSampleFormat::for_encoding(Encoding::F16Be),
+            Some(WavSampleFormat::F16)
+        );
+        assert_eq!(
+            WavSampleFormat::for_encoding(Encoding::S16Be),
+            Some(WavSampleFormat::S16)
+        );
+        assert_eq!(WavSampleFormat::for_encoding(Encoding::MuLaw), None);
+        assert_eq!(WavSampleFormat::for_encoding(Encoding::Opus), None);
+    }
+
+    #[test]
+    fn f32_wav_uses_ieee_float_header_and_fact_chunk() {
+        let path = std::env::temp_dir().join(format!(
+            "ka9q-f32-{}-{}.wav",
+            std::process::id(),
+            unix_time_ns()
+        ));
+        {
+            let mut w =
+                WavWriter::create_with_format(&path, 1, 48_000, WavSampleFormat::F32).unwrap();
+            w.write_f32(&[0.5, -0.25]).unwrap();
+            w.finish().unwrap();
+        }
+        let data = std::fs::read(&path).unwrap();
+        let mut file = std::io::Cursor::new(&data);
+        let info = WavInfo::read(&mut file).unwrap();
+        let samples = info.read_samples(&mut file).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(info.bits, 32);
+        assert!(info.is_float);
+        assert_eq!(info.data_len, 8);
+        assert_eq!(info.channels, 1);
+        assert_eq!(samples, vec![0.5, -0.25]);
+        // fmt tag = 3 (IEEE float).
+        assert_eq!(u16::from_le_bytes([data[20], data[21]]), 3);
+        let fact = data.windows(4).position(|w| w == b"fact").expect("fact");
+        assert_eq!(
+            u32::from_le_bytes(data[fact + 8..fact + 12].try_into().unwrap()),
+            2
+        );
+    }
+
+    #[test]
+    fn f16_wav_round_trips_binary16_samples() {
+        let path = std::env::temp_dir().join(format!(
+            "ka9q-f16-{}-{}.wav",
+            std::process::id(),
+            unix_time_ns()
+        ));
+        {
+            let mut w =
+                WavWriter::create_with_format(&path, 1, 24_000, WavSampleFormat::F16).unwrap();
+            w.write_f32(&[0.5, -0.25]).unwrap();
+            w.finish().unwrap();
+        }
+        let data = std::fs::read(&path).unwrap();
+        let mut file = std::io::Cursor::new(&data);
+        let info = WavInfo::read(&mut file).unwrap();
+        let samples = info.read_samples(&mut file).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(info.bits, 16);
+        assert!(info.is_float16);
+        assert_eq!(info.data_len, 4);
+        assert_eq!(samples.len(), 2);
+        assert!((samples[0] - 0.5).abs() < 1e-3);
+        assert!((samples[1] + 0.25).abs() < 1e-3);
+        // The C tool uses AudioFormat 0 for f16.
+        assert_eq!(u16::from_le_bytes([data[20], data[21]]), 0);
     }
 }

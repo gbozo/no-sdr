@@ -3,8 +3,11 @@
 //! Opus streams are muxed losslessly into Ogg Opus by default (as in the C
 //! tool) using the exact RTP payloads; `--wav` forces the decoded 16-bit PCM
 //! fallback and `--raw` selects headerless output.  PCM streams are written
-//! as 16-bit WAV, or — with `--raw` — as the exact RTP payload bytes for the
-//! advertised encoding (float, mu-law, A-law, S16BE/S16LE, ...).  Recording
+//! as WAV (16-bit by default; F32/F16 keep their native format), or — with
+//! `--raw` — as the exact RTP payload bytes for the advertised encoding
+//! (float, mu-law, A-law, S16BE/S16LE, ...).  F32 recordings use the C tool's
+//! extended `fmt ` chunk plus a `fact` chunk; F16 follows its
+//! `AudioFormat = 0` convention.  Recording
 //! files use the C pcmrecord naming convention (SSRC, UTC timestamp, optional
 //! K1JT mode, optional `ssrc/year/month/day` subdirectories), support
 //! duration/size segmentation, `--pad`/`--reset` period alignment, per-SSRC
@@ -19,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Child, Command, Stdio};
 use std::time::Instant;
 
-use ka9q_radio::audio::WavWriter;
+use ka9q_radio::audio::{WavSampleFormat, WavWriter};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream};
@@ -382,6 +385,8 @@ struct Session {
     channels: u8,
     encoding: Encoding,
     format: RecordFormat,
+    /// WAV sample format used when `format` is `Wav`.
+    wav_format: WavSampleFormat,
     center_hz: i64,
     freq_hz: f64,
     demod: String,
@@ -423,6 +428,7 @@ impl Session {
             channels: pkt.channels.max(1),
             encoding: pkt.encoding,
             format: choose_format(pkt.encoding, opts.raw, opts.ogg, opts.wav),
+            wav_format: WavSampleFormat::for_encoding(pkt.encoding).unwrap_or(WavSampleFormat::S16),
             center_hz,
             freq_hz,
             demod,
@@ -500,14 +506,39 @@ impl Session {
                 if !self.demod.is_empty() {
                     options.comments.push(format!("KA9Q_DEMOD={}", self.demod));
                 }
+                // C pcmrecord emits human-readable Ogg tags in addition to
+                // the SDR Console `auxi` chunk used by WAV recordings.
+                if let Some(utc) = utc_parts(self.start_ns, false) {
+                    let millis = (self.start_ns.rem_euclid(1_000_000_000) / 1_000_000) as u32;
+                    let date = format!("{:04}-{:02}-{:02}", utc.year, utc.mon, utc.day);
+                    let time = format!(
+                        "{:02}:{:02}:{:02}.{:03} UTC",
+                        utc.hour, utc.min, utc.sec, millis
+                    );
+                    options.comments.push(format!(
+                        "TITLE={} ssrc {}: {:.3} Hz {}, {} {}",
+                        self.description, self.ssrc, self.freq_hz, self.demod, date, time
+                    ));
+                    options.comments.push(format!("TIME={time}"));
+                    options.comments.push(format!("DATE={date}"));
+                    options
+                        .comments
+                        .push(format!("DESCRIPTION={}", self.description));
+                    options.comments.push(format!("SSRC={}", self.ssrc));
+                    options
+                        .comments
+                        .push(format!("FREQUENCY={:.3}", self.freq_hz));
+                    options.comments.push(format!("DEMOD={}", self.demod));
+                }
                 FileSink::Ogg {
                     writer: OggOpusWriter::new(File::create(&path)?, options)?,
                 }
             }
-            RecordFormat::Wav => FileSink::Wav(WavWriter::create_with_auxi_at(
+            RecordFormat::Wav => FileSink::Wav(WavWriter::create_with_auxi_at_format(
                 &path,
                 self.channels as u16,
                 self.rate,
+                self.wav_format,
                 self.center_hz,
                 self.start_ns,
             )?),
@@ -690,16 +721,10 @@ impl Session {
                 }
             }
             RecordFormat::Wav => {
-                let channels = self.channels.max(1) as usize;
-                let mut left = frames;
-                const CHUNK: u64 = 4096;
-                while left > 0 {
-                    let n = left.min(CHUNK) as usize;
-                    let zeros = vec![0.0f32; n * channels];
-                    if let Some(sink) = &mut self.sink {
-                        sink.write_f32(&zeros)?;
-                    }
-                    left -= n as u64;
+                let bytes =
+                    frames * self.channels.max(1) as u64 * self.wav_format.sample_bytes() as u64;
+                if let Some(sink) = &mut self.sink {
+                    sink.write_zeros(bytes)?;
                 }
             }
             RecordFormat::Raw => {
@@ -945,21 +970,24 @@ impl FileSink {
 
     /// Write N zero bytes, for RTP timestamp gaps and `--pad`.
     fn write_zeros(&mut self, bytes: u64) -> io::Result<()> {
-        let FileSink::Raw { file, bytes: count } = self else {
-            return Err(io::Error::new(
+        match self {
+            FileSink::Raw { file, bytes: count } => {
+                const CHUNK: [u8; 4096] = [0u8; 4096];
+                let mut left = bytes;
+                while left > 0 {
+                    let n = left.min(CHUNK.len() as u64) as usize;
+                    file.write_all(&CHUNK[..n])?;
+                    *count += n as u64;
+                    left -= n as u64;
+                }
+                Ok(())
+            }
+            FileSink::Wav(w) => w.write_zero_bytes(bytes),
+            FileSink::Ogg { .. } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "zero padding requires a raw sink",
-            ));
-        };
-        const CHUNK: [u8; 4096] = [0u8; 4096];
-        let mut left = bytes;
-        while left > 0 {
-            let n = left.min(CHUNK.len() as u64) as usize;
-            file.write_all(&CHUNK[..n])?;
-            *count += n as u64;
-            left -= n as u64;
+                "zero padding requires a PCM sink",
+            )),
         }
-        Ok(())
     }
 
     fn write_opus(&mut self, packet: &[u8], samples: u32) -> io::Result<()> {

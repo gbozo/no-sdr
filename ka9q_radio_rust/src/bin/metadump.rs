@@ -4,21 +4,21 @@
 //! SSRC/source filters, GPS-time formatting, stdin decoding, and passive
 //! operation when no SSRC is selected.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::process::exit;
 use std::time::{Duration, Instant};
 
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
+use ka9q_radio::dump::{format_metadata, format_unix_time, normalize_packet_time, NumberFormat};
 use ka9q_radio::modes::make_maddr;
 use ka9q_radio::multicast::{parse_dest, set_multicast_all, UdpReceiver, UdpSender};
 use ka9q_radio::status::{
-    decode_status, get_ssrc, ChannelStatus, Encoder, FrontendStatus, PacketType, StatusType, Tlv,
-    TlvIter,
+    decode_status, get_ssrc, ChannelStatus, Encoder, FrontendStatus, PacketType, StatusType,
 };
 use ka9q_radio::util::unix_time_ns;
-use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, GPS_EPOCH_UNIX, PKTSIZE};
+use ka9q_radio::{DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, PKTSIZE};
 
 fn usage() {
     eprintln!(
@@ -34,9 +34,11 @@ fn usage() {
            -o, --source NAME     only accept status from this source\n\
            -t, --stdin           decode one packet from stdin\n\
            -n, --newline         one TLV per line (otherwise compact)\n\
+           -l, --locale NAME     locale for %'-style digit grouping\n\
            -R, --retries N       retry name resolution N times\n\
            -v, --verbose         diagnostics and poll events\n\
-           --raw                 dump TLVs instead of the summary line\n",
+           --raw                 dump TLVs (default; kept for compatibility)\n\
+           --summary             print a one-line channel summary instead\n",
         ka9q_radio::VERSION
     );
 }
@@ -56,6 +58,8 @@ fn main() {
     let mut stdin_mode = false;
     let mut newline = false;
     let mut retries = 0i32;
+    let mut locale: Option<String> = None;
+    let mut summary = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut need = || {
@@ -107,12 +111,11 @@ fn main() {
             "-o" | "--source" => source = Some(need()),
             "-n" | "--newline" => newline = true,
             "-R" | "--retries" => retries = need().parse::<i32>().unwrap_or(0).abs(),
-            "-l" | "--locale" => {
-                let _ = need();
-            }
+            "-l" | "--locale" => locale = Some(need()),
             "-v" | "--verbose" => verbose += 1,
             "--iface" => iface = Some(need()),
             "--raw" => raw = true,
+            "--summary" => summary = true,
             _ if a.starts_with('-') => {
                 eprintln!("metadump: unknown option {a}");
                 usage();
@@ -134,8 +137,12 @@ fn main() {
             }
         }
     }
+    let number_format = NumberFormat::from_env(locale.as_deref());
+    // `--raw` is accepted as a compatibility alias: TLV dumping is now the
+    // default, matching the C tool.
+    let _ = raw;
     if stdin_mode {
-        decode_stdin(newline);
+        decode_stdin(newline, &number_format);
         return;
     }
     if all {
@@ -266,13 +273,14 @@ fn main() {
                 if process_packet(
                     &buf[..n],
                     src,
-                    raw,
                     newline,
                     &mut seen,
                     count,
                     source_ip,
                     ssrc_filter,
                     &mut frontend,
+                    &number_format,
+                    summary,
                 ) {
                     return;
                 }
@@ -286,13 +294,14 @@ fn main() {
                     if process_packet(
                         &buf[..n],
                         src,
-                        raw,
                         newline,
                         &mut seen,
                         count,
                         source_ip,
                         ssrc_filter,
                         &mut frontend,
+                        &number_format,
+                        summary,
                     ) {
                         return;
                     }
@@ -309,13 +318,14 @@ fn main() {
 fn process_packet(
     buf: &[u8],
     src: SocketAddr,
-    raw: bool,
     newline: bool,
     seen: &mut i64,
     count: i64,
     source_ip: Option<IpAddr>,
     ssrc_filter: Option<u32>,
     frontend: &mut FrontendStatus,
+    number_format: &NumberFormat,
+    summary: bool,
 ) -> bool {
     if buf.len() < 2 {
         return false;
@@ -349,12 +359,12 @@ fn process_packet(
     } else {
         unix_time_ns() as i64
     };
-    println!("{} {} {}", format_unix_time(unix_ns), src, cr);
-    if raw || newline {
-        print_tlvs(&buf[1..], newline);
-    } else {
+    // C prints the header without a newline; dump_metadata() supplies the
+    // leading space before the first `[type]` and the final newline.
+    print!("{} {} {}", format_unix_time(unix_ns), src, cr);
+    if summary {
         println!(
-            "  {} {:.6} MHz {} bw {:.0}..{:.0} out {} Hz {}",
+            " {} {:.6} MHz {} bw {:.0}..{:.0} out {} Hz {}",
             frontend.description,
             ch.tune_freq / 1e6,
             ch.demod_type.name(),
@@ -363,7 +373,10 @@ fn process_packet(
             ch.output_samprate,
             ch.output_encoding.name()
         );
+    } else {
+        print!("{}", format_metadata(&buf[1..], newline, number_format));
     }
+    let _ = std::io::stdout().flush();
     count > 0 && *seen >= count
 }
 
@@ -387,7 +400,7 @@ fn send_poll(sender: &UdpSender, dests: &[SocketAddr], ssrc: u32, tag: u32) {
     }
 }
 
-fn decode_stdin(newline: bool) {
+fn decode_stdin(newline: bool, number_format: &NumberFormat) {
     let mut buf = vec![0u8; PKTSIZE];
     let n = std::io::stdin().read(&mut buf).unwrap_or(0);
     if n == 0 {
@@ -398,180 +411,7 @@ fn decode_stdin(newline: bool) {
     } else {
         "CMD"
     };
-    println!(" {cr}");
-    print_tlvs(&buf[1..n], newline);
-}
-
-fn print_tlvs(data: &[u8], newline: bool) {
-    let mut compact = String::new();
-    for t in TlvIter::new(data) {
-        let name = StatusType::from_u8(t.ty)
-            .map(|x| x.as_str().to_string())
-            .unwrap_or_else(|| format!("type{}", t.ty));
-        let val = StatusType::from_u8(t.ty)
-            .map(|ty| format_tlv_value(ty, &t))
-            .unwrap_or_else(|| default_tlv_value(&t));
-        if newline {
-            println!("  {:<22} {val}", name);
-        } else {
-            compact.push_str(&format!(" {name}={val}"));
-        }
-    }
-    if !newline {
-        println!("{compact}");
-    }
-}
-
-fn format_tlv_value(ty: StatusType, t: &Tlv<'_>) -> String {
-    use StatusType::*;
-    if matches!(ty, DESCRIPTION | PRESET) {
-        return t
-            .as_str()
-            .map(|s| format!("{s:?}"))
-            .unwrap_or_else(|| default_tlv_value(t));
-    }
-    if matches!(
-        ty,
-        STATUS_DEST_SOCKET | OUTPUT_DATA_DEST_SOCKET | OUTPUT_DATA_SOURCE_SOCKET
-    ) {
-        return t
-            .as_socket()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| default_tlv_value(t));
-    }
-    if matches!(
-        ty,
-        CALIBRATE
-            | FIRST_LO_FREQUENCY
-            | RADIO_FREQUENCY
-            | SECOND_LO_FREQUENCY
-            | SHIFT_FREQUENCY
-            | SWEEP_RATE
-            | SWEEP_DURATION
-            | SWEEP_PERIOD
-            | SWEEP_START
-    ) {
-        return format!("{:.6}", t.as_f64());
-    }
-    if matches!(
-        ty,
-        RF_GAIN
-            | RF_ATTEN
-            | RF_LEVEL_CAL
-            | IQ_IMBALANCE
-            | IQ_PHASE
-            | FE_LOW_EDGE
-            | FE_HIGH_EDGE
-            | IF_POWER
-            | NOISE_DENSITY
-            | BASEBAND_POWER
-            | KAISER_BETA
-            | LOW_EDGE
-            | HIGH_EDGE
-            | FREQ_OFFSET
-            | PLL_PHASE
-            | PLL_BW
-            | PLL_SNR
-            | AGC_HANGTIME
-            | AGC_THRESHOLD
-            | AGC_RECOVERY_RATE
-            | GAIN
-            | HEADROOM
-            | SQUELCH_OPEN
-            | SQUELCH_CLOSE
-            | FM_SNR
-            | PEAK_DEVIATION
-            | PL_TONE
-            | PL_DEVIATION
-            | DEEMPH_TC
-            | DEEMPH_GAIN
-            | OUTPUT_LEVEL
-            | RESOLUTION_BW
-            | CROSSOVER
-            | SPECTRUM_SHAPE
-            | NOISE_BW
-            | SPECTRUM_OVERLAP
-            | SPECTRUM_BASE
-            | SPECTRUM_STEP
-    ) {
-        return format!("{:.3}", t.as_f32());
-    }
-    if matches!(
-        ty,
-        FE_ISREAL
-            | DIRECT_CONVERSION
-            | RF_AGC
-            | PLL_ENABLE
-            | PLL_LOCK
-            | PLL_SQUARE
-            | ENVELOPE
-            | AGC_ENABLE
-            | INDEPENDENT_SIDEBAND
-            | SNR_SQUELCH
-            | THRESH_EXTEND
-            | OPUS_DTX
-            | LOCK
-    ) {
-        return format!("{}", t.as_bool());
-    }
-    if matches!(ty, BIN_DATA) {
-        return format!("{} floats", t.value.len() / 4);
-    }
-    if matches!(ty, BIN_BYTE_DATA) {
-        return format!("{} bytes", t.value.len());
-    }
-    default_tlv_value(t)
-}
-
-fn default_tlv_value(t: &Tlv<'_>) -> String {
-    if t.value.len() <= 8 {
-        format!("{} ({} bytes)", t.as_u64(), t.value.len())
-    } else if let Some(s) = t.as_str() {
-        format!("{s:?}")
-    } else {
-        format!("{} bytes", t.value.len())
-    }
-}
-
-/// Convert a packet GPS time to Unix nanoseconds, accepting both the Rust
-/// project convention (Unix + GPS epoch) and C radiod's GPS epoch offset.
-fn normalize_packet_time(gps_ns: i64) -> i64 {
-    let epoch = GPS_EPOCH_UNIX.saturating_mul(1_000_000_000);
-    let now = unix_time_ns() as i64;
-    let rust = gps_ns.saturating_sub(epoch);
-    let c = gps_ns.saturating_add(epoch).saturating_sub(18_000_000_000);
-    if (rust - now).abs() <= (c - now).abs() {
-        rust
-    } else {
-        c
-    }
-}
-
-/// Format Unix nanoseconds as the C `format_gpstime()` string:
-/// `Thu Dec 10 2026 00:30:00.123456 UTC`.
-fn format_unix_time(unix_ns: i64) -> String {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let secs = unix_ns.div_euclid(1_000_000_000);
-    let usec = (unix_ns.rem_euclid(1_000_000_000) / 1000) as u32;
-    let t = secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::gmtime_r(&t as *const libc::time_t, &mut tm) }.is_null() {
-        return format!("{unix_ns}");
-    }
-    let wday = (tm.tm_wday.clamp(0, 6)) as usize;
-    let mon = (tm.tm_mon.clamp(0, 11)) as usize;
-    format!(
-        "{} {:02} {} {:4} {:02}:{:02}:{:02}.{:06} UTC",
-        DAYS[wday],
-        tm.tm_mday,
-        MONTHS[mon],
-        tm.tm_year + 1900,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-        usec
-    )
+    print!(" {cr}");
+    print!("{}", format_metadata(&buf[1..n], newline, number_format));
+    let _ = std::io::stdout().flush();
 }
