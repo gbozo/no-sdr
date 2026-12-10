@@ -34,12 +34,25 @@ struct WfmFilter {
 }
 
 impl WfmFilter {
-    fn new(spec: InputSpec, audio_len: usize, rate: f64, low: f32, high: f32, beta: f32) -> Self {
+    fn new(
+        spec: InputSpec,
+        audio_len: usize,
+        rate: f64,
+        low: f32,
+        high: f32,
+        beta: f32,
+        real_output: bool,
+    ) -> Self {
         let out_points = spec.output_points(audio_len).unwrap_or_else(|| {
             ((audio_len as f64 * spec.points as f64 / spec.block_len as f64).round() as usize)
                 .max(1)
         });
         let mut filter = FilterOutput::with_len(spec, audio_len, out_points, rate);
+        // `wfm.c` creates the L+R (mono) filter with REAL output, so its
+        // passband is folded onto positive frequencies and the c2r mirror
+        // reconstructs both sidebands.  The pilot, L-R and RDS filters stay
+        // complex because they need baseband fine tuning / quadrature.
+        filter.set_output_real(real_output);
         filter.set_filter(low, high, beta);
         Self {
             filter,
@@ -56,6 +69,13 @@ impl WfmFilter {
 
     fn process(&mut self, frame: &InputFrame, out: &mut Vec<Complex32>) {
         self.filter.process_into(frame, out);
+    }
+
+    /// Re-apply the Kaiser window to the existing passband (in-place
+    /// `kaiser-beta` change).
+    fn set_kaiser_beta(&mut self, beta: f32) {
+        self.filter
+            .set_filter(self.filter.low, self.filter.high, beta);
     }
 }
 
@@ -102,10 +122,10 @@ impl WfmDemod {
         let fs = fs_in as f64;
         let audio = audio_rate as f64;
         let beta = cfg.kaiser_beta;
-        let mono = WfmFilter::new(spec, audio_len, audio, LOW_CUT, HIGH_CUT, beta);
-        let mut pilot = WfmFilter::new(spec, audio_len, audio, -PILOT_BW, PILOT_BW, beta);
-        let mut lminusr = WfmFilter::new(spec, audio_len, audio, -HIGH_CUT, HIGH_CUT, beta);
-        let mut rds_filter = WfmFilter::new(spec, audio_len, audio, -RDS_BW, RDS_BW, beta);
+        let mono = WfmFilter::new(spec, audio_len, audio, LOW_CUT, HIGH_CUT, beta, true);
+        let mut pilot = WfmFilter::new(spec, audio_len, audio, -PILOT_BW, PILOT_BW, beta, false);
+        let mut lminusr = WfmFilter::new(spec, audio_len, audio, -HIGH_CUT, HIGH_CUT, beta, false);
+        let mut rds_filter = WfmFilter::new(spec, audio_len, audio, -RDS_BW, RDS_BW, beta, false);
         // Bin shift is computed on the composite input; the residual (Hz) is
         // applied by the output filter at the 48 kHz audio rate, exactly as in
         // downconvert().
@@ -163,6 +183,29 @@ impl WfmDemod {
         self.composite.reset();
         if let Some(r) = &mut self.rds {
             r.reset();
+        }
+    }
+
+    /// Update live parameters in place: squelch, de-emphasis, output gain and
+    /// the filter-bank Kaiser beta.  Channel-count changes still rebuild the
+    /// runtime because they change the payload/encoder layout.
+    pub fn apply_config(&mut self, cfg: &ChannelConfig) {
+        self.bw = (cfg.high - cfg.low).abs().max(1.0);
+        self.output_gain = 2.0 * cfg.headroom * self.fs_in as f32 / self.bw;
+        self.squelch_open = cfg.squelch_open;
+        self.squelch_close = cfg.squelch_close;
+        self.squelch_tail = cfg.squelch_tail;
+        self.deemph_rate = cfg.deemph_rate(self.audio_rate);
+        self.deemph_gain = cfg.deemph_gain;
+        self.stereo_enable = cfg.channels != 1;
+        self.squelch_channels = if cfg.channels == 1 { 1 } else { 2 };
+        for f in [
+            &mut self.mono,
+            &mut self.pilot,
+            &mut self.lminusr,
+            &mut self.rds_filter,
+        ] {
+            f.set_kaiser_beta(cfg.kaiser_beta);
         }
     }
 
@@ -257,6 +300,9 @@ impl WfmDemod {
                 let lr = lr_buf.get(i).copied().unwrap_or_default();
                 // C: 2 * imag(conj(subc) * lminusr)
                 let lr_diff = 2.0 * (subc.conj() * lr).im;
+                // The L+R filter is a REAL-output filter (`mono.output.r` in
+                // wfm.c): its output is already real and carries the c2r
+                // scaling, so take `.re` without any extra gain.
                 let mono = mono_buf[i].re;
                 let (mut left, mut right) = if stereo {
                     (mono + lr_diff, mono - lr_diff)
@@ -462,5 +508,96 @@ mod tests {
         assert_eq!(status.ps, "TESTFM");
         assert_eq!(status.pty, 10);
         assert!(status.synced);
+    }
+
+    /// The WFM L+R (mono) path is a REAL-output filter, like `mono.output.r`
+    /// in wfm.c.  For a sinusoidal deviation of peak `df` the discriminator
+    /// emits `2*df/fs` (half-cycles/sample), the real filter applies its
+    /// `sqrt(2)` c2r gain and the output gain is `2*headroom*fs/bw`, so the
+    /// audio RMS is exactly `4*df*headroom/bw` — flat de-emphasis, tone near
+    /// the middle of the 50 Hz..15 kHz passband.  The old code took `.re` of a
+    /// complex filter, which is half that (6 dB low).
+    #[test]
+    fn mono_and_stereo_lr_levels_use_the_real_filter() {
+        let fs = 256_000.0f32;
+        let block_len = 5120usize; // 20 ms of composite at 256 kHz
+        let blocks = 50usize;
+        // 7.5 kHz audio tone at 15 kHz peak deviation; stereo adds the pilot.
+        let audio_hz = 7_500.0f32;
+        let df_hz = 15_000.0f32;
+        let run = |channels: u8, pilot: bool| -> (f32, f32) {
+            let cfg = ChannelConfig {
+                demod: DemodType::Wfm,
+                samprate: 256_000,
+                channels,
+                low: -100_000.0,
+                high: 100_000.0,
+                ..Default::default()
+            };
+            let mut d = WfmDemod::new(&cfg, 0.02, 256_000);
+            let mut phase = 0.0f32;
+            let mut n = 0usize;
+            let mut energy = [0.0f64; 2];
+            let mut count = 0usize;
+            for b in 0..blocks {
+                let mut block = Vec::with_capacity(block_len);
+                for _ in 0..block_len {
+                    // f64 time: f32 loses enough phase precision over ~1 s to
+                    // smear the 19 kHz pilot outside its +/-50 Hz filter.
+                    let t = n as f64 / fs as f64;
+                    let audio = (audio_hz as f64 * t * std::f64::consts::TAU).sin() as f32;
+                    let p = if pilot {
+                        0.09 * (19_000.0f64 * t * std::f64::consts::TAU).sin() as f32
+                    } else {
+                        0.0
+                    };
+                    let dev = (df_hz * audio + 75_000.0 * p) / fs;
+                    phase = (phase + dev).rem_euclid(1.0);
+                    let a = phase * TAU;
+                    block.push(Complex32::new(a.cos(), a.sin()));
+                    n += 1;
+                }
+                let out = d.process(&block, 0.0);
+                let ch = out.channels.max(1) as usize;
+                // Skip the filter warm-up (first 10 blocks).
+                if b >= 10 {
+                    for (i, s) in out.samples.iter().enumerate() {
+                        energy[i % ch] += (*s as f64) * (*s as f64);
+                    }
+                    count += out.samples.len() / ch;
+                }
+            }
+            let e = energy[0] / count as f64;
+            let e2 = if channels == 2 {
+                energy[1] / count as f64
+            } else {
+                e
+            };
+            ((e.sqrt()) as f32, e2.sqrt() as f32)
+        };
+        // Expected RMS from the wfm.c gain chain (no de-emphasis, rate == 1).
+        let cfg = ChannelConfig::default();
+        let bw = 200_000.0f32;
+        let expected = 4.0 * df_hz * cfg.headroom / bw;
+        let (mono_l, _) = run(1, false);
+        assert!(
+            (mono_l / expected - 1.0).abs() < 0.05,
+            "mono RMS {mono_l}, expected {expected}"
+        );
+        // With a pilot and L == R there is no 38 kHz difference signal, so
+        // both stereo outputs must carry the same mono level (L+R correct).
+        let (left, right) = run(2, true);
+        assert!(
+            (left / expected - 1.0).abs() < 0.05,
+            "stereo L RMS {left}, expected {expected}"
+        );
+        assert!(
+            (right / expected - 1.0).abs() < 0.05,
+            "stereo R RMS {right}, expected {expected}"
+        );
+        assert!(
+            (left - right).abs() < 1e-3,
+            "L and R differ for an L==R signal: {left} vs {right}"
+        );
     }
 }

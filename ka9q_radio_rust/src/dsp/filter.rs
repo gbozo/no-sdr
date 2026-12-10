@@ -265,6 +265,12 @@ pub struct FilterOutput {
     pub fine_offset: f64,
     /// Independent-sideband mode: unpack LSB/USB into I/Q before the IFFT.
     pub isb: bool,
+    /// Real output (`filter.c` `REAL` output).  Only the non-negative half of
+    /// the output spectrum is selected; it is mirrored onto the negative
+    /// frequencies before the IFFT so the time-domain result is real.  This is
+    /// the software equivalent of FFTW's c2r transform and is required for
+    /// `wfm.c`'s `mono.output.r` path.
+    pub output_real: bool,
     response: Vec<Complex32>,
     plan: Arc<FftPlan>,
     /// Fine-tuning NCO phase (1/2^64 cycle units), just like `chan->fine_phase`.
@@ -320,6 +326,7 @@ impl FilterOutput {
             shift: 0,
             fine_offset: 0.0,
             isb: false,
+            output_real: false,
             response: vec![Complex32::new(0.0, 0.0); out_points],
             plan,
             fine_phase: 0,
@@ -333,6 +340,13 @@ impl FilterOutput {
 
     /// Set the complex bandpass edges (Hz relative to the output rate).
     pub fn set_filter(&mut self, low: f32, high: f32, kaiser_beta: f32) {
+        // `set_filter()` in filter.c folds the edges onto the positive side
+        // for REAL output filters: a real filter cannot cross DC.
+        let (low, high) = if self.output_real {
+            (low.abs(), high.abs())
+        } else {
+            (low, high)
+        };
         let mut low = low.clamp(-self.out_rate as f32 / 2.0, self.out_rate as f32 / 2.0);
         let mut high = high.clamp(-self.out_rate as f32 / 2.0, self.out_rate as f32 / 2.0);
         if low > high {
@@ -349,6 +363,26 @@ impl FilterOutput {
         self.high = high;
         self.kaiser_beta = kaiser_beta;
         self.build_response();
+    }
+
+    /// Select real (c2r-style) output instead of a complex one.
+    ///
+    /// Real output is only usable without baseband fine tuning (as in
+    /// `wfm.c`'s L+R filter).  Switching folds the stored edges onto the
+    /// positive side and rebuilds the response when one already exists, so
+    /// callers may set the mode either before or after [`Self::set_filter`].
+    pub fn set_output_real(&mut self, real: bool) {
+        if self.output_real == real {
+            return;
+        }
+        self.output_real = real;
+        if real {
+            self.low = self.low.abs();
+            self.high = self.high.abs();
+            if self.response.iter().any(|z| z.norm_sqr() > 0.0) {
+                self.build_response();
+            }
+        }
     }
 
     /// Rebuild the frequency response.  Edges are relative to the output
@@ -397,7 +431,8 @@ impl FilterOutput {
     }
 
     /// Select the bins for this channel from the input frame and produce the
-    /// complex output block.
+    /// complex output block.  For a real-output filter the imaginary part is
+    /// zero.
     pub fn process(&mut self, frame: &InputFrame) -> &[Complex32] {
         self.select_and_ifft(frame);
         let n_out = self.out_points;
@@ -405,7 +440,15 @@ impl FilterOutput {
         let mut buf = std::mem::take(&mut self.process_buf);
         buf.clear();
         buf.extend_from_slice(&self.work[start..]);
-        self.mix_fine_tuning(&mut buf);
+        if self.output_real {
+            // No baseband fine tuning for real output (filter.c never calls
+            // mixdown() on a REAL filter).
+            for z in buf.iter_mut() {
+                z.im = 0.0;
+            }
+        } else {
+            self.mix_fine_tuning(&mut buf);
+        }
         self.process_buf = buf;
         &self.process_buf
     }
@@ -417,53 +460,69 @@ impl FilterOutput {
         let start = n_out - self.block_len;
         output.clear();
         output.extend_from_slice(&self.work[start..]);
-        self.mix_fine_tuning(output);
+        if self.output_real {
+            for z in output.iter_mut() {
+                z.im = 0.0;
+            }
+        } else {
+            self.mix_fine_tuning(output);
+        }
     }
 
     fn select_and_ifft(&mut self, frame: &InputFrame) {
         let n_out = self.out_points;
-        let n_in = frame.points as i64;
-        if self.input_real {
-            self.select_real_bins(frame);
+        if self.output_real {
+            // REAL output is always selected from the non-negative half of
+            // the output spectrum and mirrored; see select_real_output().
+            // That path also enforces real DC/Nyquist bins.
+            self.select_real_output(frame);
         } else {
-            let start = self.shift as i64 - (n_out as i64) / 2;
-            let half = n_out / 2;
-            // Match filter.c's complex->complex case: bin indexes outside the
-            // master spectrum are zero, not wrapped (important when a channel
-            // interpolates to a rate higher than the front end).
-            let lo = -(n_in / 2);
-            let hi = lo + n_in;
-            for i in 0..n_out {
-                let q = start + i as i64;
-                let dst = (i + half) % n_out;
-                if q < lo || q >= hi {
-                    self.work[dst] = Complex32::new(0.0, 0.0);
-                } else {
-                    let src = if q < 0 { q + n_in } else { q };
-                    self.work[dst] = frame.spectrum[src as usize] * self.response[dst];
+            let n_in = frame.points as i64;
+            if self.input_real {
+                self.select_real_bins(frame);
+            } else {
+                let start = self.shift as i64 - (n_out as i64) / 2;
+                let half = n_out / 2;
+                // Match filter.c's complex->complex case: bin indexes outside
+                // the master spectrum are zero, not wrapped (important when a
+                // channel interpolates to a rate higher than the front end).
+                let lo = -(n_in / 2);
+                let hi = lo + n_in;
+                for i in 0..n_out {
+                    let q = start + i as i64;
+                    let dst = (i + half) % n_out;
+                    if q < lo || q >= hi {
+                        self.work[dst] = Complex32::new(0.0, 0.0);
+                    } else {
+                        let src = if q < 0 { q + n_in } else { q };
+                        self.work[dst] = frame.spectrum[src as usize] * self.response[dst];
+                    }
                 }
             }
-        }
-        // Independent sideband: unpack LSB and USB into I and Q.  This is the
-        // same operation as the `slave->isb` block in filter.c.
-        if self.isb {
-            for p in 1..n_out / 2 {
-                let dn = n_out - p;
-                let pos = self.work[p];
-                let neg = self.work[dn];
-                self.work[p] = pos + neg.conj();
-                self.work[dn] = neg - pos.conj();
+            // Independent sideband: unpack LSB and USB into I and Q.  This is
+            // the same operation as the `slave->isb` block in filter.c.
+            if self.isb {
+                for p in 1..n_out / 2 {
+                    let dn = n_out - p;
+                    let pos = self.work[p];
+                    let neg = self.work[dn];
+                    self.work[p] = pos + neg.conj();
+                    self.work[dn] = neg - pos.conj();
+                }
+                self.work[0] = Complex32::new(0.0, 0.0);
             }
-            self.work[0] = Complex32::new(0.0, 0.0);
-        }
-        // Enforce a real DC and Nyquist bin; the complex output is always
-        // otherwise well-defined.  C zeroes the imaginary part of bin 0 and
-        // the whole (points+1)/2 bin (`filter.c`), which is the Nyquist bin
-        // for even sizes.
-        self.work[0].im = 0.0;
-        let nyq = (n_out + 1) / 2;
-        if nyq < n_out {
-            self.work[nyq] = Complex32::new(0.0, 0.0);
+            // A complex output's DC bin is a genuine complex value: it is the
+            // phasor of the signal sitting exactly on the tuning offset, and
+            // the fine-tuning NCO rotates it afterwards.  filter.c only
+            // zeroes the imaginary part of DC for REAL outputs, and the
+            // unconditional `s_fdomain[(bins+1)/2] = 0` below is the Nyquist
+            // bin for a complex output.  (Forcing DC real here used to erase
+            // any channel tuned exactly to its carrier, e.g. the 19 kHz WFM
+            // pilot when it landed in quadrature.)
+            let nyq = (n_out + 1) / 2;
+            if nyq < n_out {
+                self.work[nyq] = Complex32::new(0.0, 0.0);
+            }
         }
         self.plan.inverse(&mut self.work);
     }
@@ -513,6 +572,83 @@ impl FilterOutput {
                 break;
             }
         }
+    }
+
+    /// `filter.c` REAL output bin selection.
+    ///
+    /// Only the non-negative half of the output spectrum is built — `N/2 + 1`
+    /// bins — and it is then conjugated into the negative half.  FFTW's c2r
+    /// transform does that mirroring implicitly; doing it explicitly keeps the
+    /// same scaling with a normalised complex IFFT.
+    ///
+    /// The difference from taking `.re` of the complex path is exactly the
+    /// mirror: the complex selector keeps a *single* sideband around the
+    /// tuning offset, so its real part is half the real-filter amplitude
+    /// (6 dB low for a real input).  The mirrored spectrum reconstructs both
+    /// sidebands, yielding `sqrt(2)` times the input tone amplitude — the
+    /// same level as `set_filter()`'s +3 dB real-input correction produces in
+    /// C, and the level `wfm.c` expects from `mono.output.r`.
+    fn select_real_output(&mut self, frame: &InputFrame) {
+        let n_out = self.out_points;
+        let n_in = frame.points;
+        let s_bins = n_out / 2 + 1;
+        if self.input_real {
+            // REAL -> REAL (wfm.c L+R): the master is an r2c spectrum, so
+            // only bins 0..N/2 exist and the shift never wraps or conjugates.
+            let m_bins = n_in / 2 + 1;
+            for v in &mut self.work[..s_bins] {
+                *v = Complex32::new(0.0, 0.0);
+            }
+            let shift = self.shift as i64;
+            let first = (-shift).clamp(0, s_bins as i64);
+            let last = (m_bins as i64 - shift).max(first).clamp(0, s_bins as i64);
+            for si in first..last {
+                self.work[si as usize] =
+                    frame.spectrum[(si + shift) as usize] * self.response[si as usize];
+            }
+        } else {
+            // COMPLEX -> REAL: fold the input bins at +/-f around DC.  The 0.5
+            // compensates the mirroring below, exactly as filter.c.
+            let lo = -(n_in as i64 / 2);
+            let hi = lo + n_in as i64;
+            let shift = self.shift as i64;
+            for si in 0..s_bins as i64 {
+                let positive = shift + si;
+                let negative = shift - si;
+                let mut v = Complex32::new(0.0, 0.0);
+                if positive >= lo && positive < hi {
+                    let rp = if positive < 0 {
+                        positive + n_in as i64
+                    } else {
+                        positive
+                    };
+                    v += frame.spectrum[rp as usize];
+                }
+                if negative >= lo && negative < hi {
+                    let rn = if negative < 0 {
+                        negative + n_in as i64
+                    } else {
+                        negative
+                    };
+                    v += frame.spectrum[rn as usize].conj();
+                }
+                self.work[si as usize] = v * 0.5 * self.response[si as usize];
+            }
+        }
+        // Self-conjugate bins must be real (filter.c zeroes their imaginary
+        // part for REAL output).
+        self.work[0].im = 0.0;
+        if n_out % 2 == 0 {
+            self.work[s_bins - 1].im = 0.0;
+        }
+        // Mirror onto the negative frequencies: this is the c2r step.
+        for k in 1..(n_out + 1) / 2 {
+            self.work[n_out - k] = self.work[k].conj();
+        }
+        // NOTE: filter.c also unconditionally zeroes bin (s_bins+1)/2 after
+        // the isb block; for a REAL output that lands in the passband (12 kHz
+        // for a 48 kHz audio filter) and looks accidental ("?necessary?" in
+        // the source), so it is deliberately not reproduced here.
     }
 
     /// Apply the fine-tuning NCO and per-block phase correction, matching
@@ -856,5 +992,174 @@ mod tests {
         let rms = (power / count.max(1) as f32).sqrt();
         let db = 20.0 * rms.max(1e-12).log10();
         assert!(db < -60.0, "stopband leakage {db:.1} dB (peak {peak})");
+    }
+
+    /// A real-output filter reproduces `filter.c`'s REAL -> REAL c2r path:
+    /// a real input tone of amplitude A leaves the filter at `sqrt(2) * A`.
+    /// Taking `.re` of the complex path (the old WFM mono behaviour) only
+    /// keeps one sideband and gives `A / sqrt(2)`, so the real path is exactly
+    /// 2x (6 dB) higher for the same input.
+    #[test]
+    fn real_output_is_six_db_above_the_complex_real_part() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let amp = 1.0f32;
+        // Tuned to 30 kHz, a 40 kHz input tone lands at +10 kHz in the
+        // 50 Hz..15 kHz L+R passband.
+        let n = l * 20;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * 40_000.0 * i as f32 / fs as f32;
+                Complex32::new(a.cos() * amp, 0.0) // real front end, Q = 0
+            })
+            .collect();
+        let measure = |real_output: bool| -> (f32, f32) {
+            let mut input = FilterInput::new(l, fs, 5);
+            input.set_real_input(true);
+            let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+            out.set_output_real(real_output);
+            out.set_filter(50.0, 15_000.0, 11.0);
+            let (shift, fine) = FilterOutput::compute_tuning(input.points, fs, 30_000.0).unwrap();
+            out.set_tuning(shift, fine);
+            let frames = input.push(&samples);
+            let mut max_re = 0.0f32;
+            let mut max_im = 0.0f32;
+            for f in frames.iter().skip(5) {
+                let mut o = Vec::new();
+                out.process_into(f, &mut o);
+                for z in o {
+                    max_re = max_re.max(z.re.abs());
+                    max_im = max_im.max(z.im.abs());
+                }
+            }
+            (max_re, max_im)
+        };
+        let (real_re, real_im) = measure(true);
+        let (complex_re, _) = measure(false);
+        assert!(
+            (real_re / (std::f32::consts::SQRT_2 * amp) - 1.0).abs() < 0.05,
+            "real output peak {real_re} (expected sqrt(2) = {})",
+            std::f32::consts::SQRT_2
+        );
+        assert!(
+            (real_re / complex_re - 2.0).abs() < 0.05,
+            "real output {real_re} vs complex .re {complex_re}: expected 2x"
+        );
+        assert!(
+            real_im < 1e-3,
+            "real output must have no imaginary component, got {real_im}"
+        );
+    }
+
+    /// COMPLEX -> REAL output (filter.c's other c2r branch) keeps unity gain:
+    /// the 0.5 fold of the +/- input bins is undone by the Hermitian mirror.
+    #[test]
+    fn complex_input_real_output_has_unity_gain() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let amp = 1.0f32;
+        let n = l * 20;
+        // Complex (analytic) tone at 40 kHz; tuned to 30 kHz it lands at
+        // +10 kHz in the passband.
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * 40_000.0 * i as f32 / fs as f32;
+                Complex32::new(a.cos(), a.sin()) * amp
+            })
+            .collect();
+        let mut input = FilterInput::new(l, fs, 5);
+        let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+        out.set_output_real(true);
+        out.set_filter(50.0, 15_000.0, 11.0);
+        let (shift, fine) = FilterOutput::compute_tuning(input.points, fs, 30_000.0).unwrap();
+        out.set_tuning(shift, fine);
+        let frames = input.push(&samples);
+        let mut max_re = 0.0f32;
+        for f in frames.iter().skip(5) {
+            let mut o = Vec::new();
+            out.process_into(f, &mut o);
+            for z in o {
+                max_re = max_re.max(z.re.abs());
+            }
+        }
+        assert!(
+            (max_re / amp - 1.0).abs() < 0.05,
+            "real output peak {max_re} for a unit complex tone (expected 1.0)"
+        );
+    }
+
+    /// Real output ignores the fine-tuning NCO (filter.c never fine-tunes a
+    /// REAL filter), so a residual offset must not rotate into Q.
+    #[test]
+    fn real_output_stays_real_with_a_residual_offset() {
+        let fs = 480_000.0;
+        let l = 9600;
+        let n = l * 10;
+        let samples: Vec<Complex32> = (0..n)
+            .map(|i| {
+                let a = std::f32::consts::TAU * 40_000.0 * i as f32 / fs as f32;
+                Complex32::new(a.cos(), 0.0)
+            })
+            .collect();
+        let mut input = FilterInput::new(l, fs, 5);
+        input.set_real_input(true);
+        let mut out = FilterOutput::new(&input, 48_000.0, 0.02);
+        out.set_output_real(true);
+        out.set_filter(50.0, 15_000.0, 11.0);
+        // 50 Hz below the tone: a nonzero residual fine offset.
+        let (shift, fine) = FilterOutput::compute_tuning(input.points, fs, 29_950.0).unwrap();
+        out.set_tuning(shift, fine);
+        assert!(fine.abs() > 1.0);
+        let frames = input.push(&samples);
+        let mut max_im = 0.0f32;
+        for f in frames.iter().skip(5) {
+            let mut o = Vec::new();
+            out.process_into(f, &mut o);
+            for z in o {
+                max_im = max_im.max(z.im.abs());
+            }
+        }
+        assert!(max_im < 1e-3, "residual offset leaked into Q: {max_im}");
+    }
+
+    /// WFM pilot geometry: real input, complex output, 19 kHz tone shifted to
+    /// DC by a 256 kHz / 48 kHz FFT bank (N_out = 1920).  Both carrier phases
+    /// must survive, because a complex output's DC bin is a phasor: zeroing
+    /// its imaginary part (as the old code did) drops any channel whose
+    /// target lands in quadrature.
+    #[test]
+    fn real_input_complex_output_passes_the_pilot() {
+        let fs = 256_000.0;
+        let l = 5120;
+        for phase in [0.0f32, std::f32::consts::FRAC_PI_2] {
+            let mut input = FilterInput::new(l, fs, 2);
+            input.set_real_input(true);
+            let spec = input.spec();
+            assert_eq!(spec.points, 10_240);
+            let mut out = FilterOutput::with_len(spec, 960, 1920, 48_000.0);
+            out.set_filter(-50.0, 50.0, 11.0);
+            let (shift, fine) = FilterOutput::compute_tuning(spec.points, fs, 19_000.0).unwrap();
+            assert_eq!(shift, 760);
+            out.set_tuning(shift, fine);
+            let n = l * 8;
+            let samples: Vec<Complex32> = (0..n)
+                .map(|i| {
+                    let a =
+                        std::f32::consts::TAU * 19_000.0 * i as f32 / fs as f32 + phase;
+                    Complex32::new(0.0527 * a.cos(), 0.0)
+                })
+                .collect();
+            let frames = input.push(&samples);
+            let mut peak = 0.0f32;
+            for f in frames.iter().skip(1) {
+                let mut o = Vec::new();
+                out.process_into(f, &mut o);
+                peak = o.iter().map(|z| z.norm()).fold(peak, f32::max);
+            }
+            assert!(
+                peak > 0.03,
+                "pilot filter output peak {peak} (phase {phase})"
+            );
+        }
     }
 }

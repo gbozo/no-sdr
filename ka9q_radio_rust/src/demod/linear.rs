@@ -105,6 +105,47 @@ impl LinearDemod {
         self.squelch_state = self.squelch_tail + 4;
     }
 
+    /// Update live parameters in place (gain, squelch, AGC, PLL, filter
+    /// bandwidth, tone/de-emphasis).  C applies these to `chan->*` fields
+    /// while the channel keeps running; only structural changes rebuild the
+    /// demodulator.
+    pub fn apply_config(&mut self, cfg: &ChannelConfig) {
+        // A 0->1 PLL enable starts acquisition from a fresh detector, just
+        // like a rebuilt demodulator would.
+        if cfg.pll && !self.pll_enabled {
+            self.pll = Pll::new();
+            self.lock_count = 0;
+            self.set_pll_lock(false);
+            self.stats.pll_rotations = 0;
+        } else if !cfg.pll && self.pll_enabled {
+            self.lock_count = -self.lock_limit;
+            self.set_pll_lock(false);
+        }
+        self.envelope = cfg.envelope;
+        self.agc = cfg.agc;
+        self.pll_enabled = cfg.pll;
+        self.square = cfg.square;
+        self.bw = (cfg.high - cfg.low).abs().max(1.0);
+        self.headroom = cfg.headroom;
+        self.threshold = cfg.threshold;
+        self.recovery = cfg.recovery_rate;
+        self.hangtime = cfg.hangtime;
+        self.gain = cfg.gain;
+        // With AGC off the configured gain is the running gain; a rebuild
+        // would restart the ramp from it, so do the same here.
+        if !cfg.agc {
+            self.gain_state = cfg.gain as f64;
+        }
+        if cfg.shift != self.shift {
+            self.set_shift(cfg.shift);
+        }
+        self.pll_bw = cfg.pll_bw.max(0.0);
+        self.squelch_open_threshold = cfg.squelch_open;
+        self.squelch_close_threshold = cfg.squelch_close;
+        self.squelch_tail = cfg.squelch_tail;
+        self.snr_squelch = cfg.snr_squelch;
+    }
+
     pub fn process(&mut self, baseband: &[Complex32], n0: f32) -> DemodBlock {
         let n = baseband.len();
         if n == 0 {

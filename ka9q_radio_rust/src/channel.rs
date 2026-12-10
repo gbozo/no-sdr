@@ -635,12 +635,32 @@ pub struct ChannelRuntime {
 
 impl ChannelRuntime {
     pub fn new(
+        cfg: ChannelConfig,
+        ssrc: u32,
+        spec: &InputSpec,
+        blocktime: f64,
+        frontend: &FrontendStatus,
+        iface: Option<&str>,
+    ) -> Result<Self> {
+        Self::new_inner(cfg, ssrc, spec, blocktime, frontend, iface, None)
+    }
+
+    /// Shared constructor for [`ChannelRuntime::new`] and
+    /// [`ChannelRuntime::rebuild`].
+    ///
+    /// `reuse` carries the already bound data/status senders when a restart
+    /// leaves the destination, TTL and interface untouched.  Taking them over
+    /// keeps the ephemeral source port stable across the rebuild, which SAP,
+    /// RTCP and downstream receivers depend on; C only closes the output
+    /// sockets when `OUTPUT_DATA_DEST_SOCKET` (or the TTL/interface) changes.
+    fn new_inner(
         mut cfg: ChannelConfig,
         ssrc: u32,
         spec: &InputSpec,
         blocktime: f64,
         frontend: &FrontendStatus,
         iface: Option<&str>,
+        reuse: Option<&mut (Option<UdpSender>, Option<UdpSender>)>,
     ) -> Result<Self> {
         // modes.c ignores a channel sample rate above the front-end rate.
         if cfg.demod != DemodType::Wfm && cfg.samprate as f64 > frontend.samprate {
@@ -687,6 +707,16 @@ impl ChannelRuntime {
                 (cfg.low, cfg.high)
             }
         };
+        // Independent sideband is demodulated by the secondary filter: its
+        // `isb` unpack turns LSB and USB into the I and Q output channels.
+        // Force the stereo channel count and at least one filter2 block so
+        // `filter2.out.isb` actually runs (C's `set_filter2()` is implied).
+        if cfg.independent_sideband {
+            cfg.channels = 2;
+            if cfg.filter2 < 1 {
+                cfg.filter2 = 1;
+            }
+        }
         // Build filter2 first (if requested) so the main filter can be widened
         // into a roofing filter, exactly like set_channel_filter() in radio.c.
         let filter2 =
@@ -716,6 +746,7 @@ impl ChannelRuntime {
                     let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
                     return Self::finish_new(
                         cfg, ssrc, *spec, f, sec, demod, audio_rate, blocktime, frontend, iface,
+                        reuse,
                     );
                 }
                 None
@@ -726,7 +757,7 @@ impl ChannelRuntime {
         filter.set_filter(filter_low, filter_high, cfg.kaiser_beta);
         let demod = Demod::new(&cfg, blocktime, filter_rate as u32);
         Self::finish_new(
-            cfg, ssrc, *spec, filter, filter2, demod, audio_rate, blocktime, frontend, iface,
+            cfg, ssrc, *spec, filter, filter2, demod, audio_rate, blocktime, frontend, iface, reuse,
         )
     }
 
@@ -742,6 +773,7 @@ impl ChannelRuntime {
         blocktime: f64,
         frontend: &FrontendStatus,
         iface: Option<&str>,
+        reuse: Option<&mut (Option<UdpSender>, Option<UdpSender>)>,
     ) -> Result<Self> {
         let mut cfg = cfg;
         // modes.c stores `status.output_interval = abs(update)`.
@@ -761,6 +793,14 @@ impl ChannelRuntime {
             };
         let (opus, resampler, opus_rate, opus_channels) =
             build_opus_encoder(&cfg, audio_rate, cfg.channels)?;
+        // Build the decoder before taking over reused sockets: nothing after
+        // the socket hand-off may fail, so the caller can always restore them.
+        let decoder = match &cfg.decoder {
+            Some(mode) if !crate::decoders::is_raw_mode(mode) => {
+                Some(NativeDecoder::new(mode, audio_rate)?)
+            }
+            _ => None,
+        };
         let dest = cfg.dest;
         // `data = group,iface` overrides the global output interface for this
         // channel, matching the C `resolve_mcast()` suffix.
@@ -768,16 +808,27 @@ impl ChannelRuntime {
         let mut out = None;
         let mut status_out = None;
         let mut source_socket = None;
-        if let Some(d) = dest {
-            let sender = UdpSender::new(d, cfg.ttl, true, dest_iface.as_deref())?;
-            source_socket = sender.local_addr().ok();
-            out = Some(sender);
-            status_out = Some(UdpSender::new(
-                crate::multicast::channel_status_addr(d),
-                cfg.ttl,
-                true,
-                dest_iface.as_deref(),
-            )?);
+        match reuse {
+            Some(pair) => {
+                // Destination, TTL and interface are unchanged: keep the bound
+                // senders so the source port stays stable.
+                source_socket = pair.0.as_ref().and_then(|s| s.local_addr().ok());
+                out = pair.0.take();
+                status_out = pair.1.take();
+            }
+            None => {
+                if let Some(d) = dest {
+                    let sender = UdpSender::new(d, cfg.ttl, true, dest_iface.as_deref())?;
+                    source_socket = sender.local_addr().ok();
+                    out = Some(sender);
+                    status_out = Some(UdpSender::new(
+                        crate::multicast::channel_status_addr(d),
+                        cfg.ttl,
+                        true,
+                        dest_iface.as_deref(),
+                    )?);
+                }
+            }
         }
         let rtp = RtpSender::new(ssrc, payload_type);
         let lifetime = cfg.lifetime_blocks;
@@ -829,12 +880,7 @@ impl ChannelRuntime {
             deleted: false,
             spectrum: SpectrumStatus::default(),
             bin_bytes: Vec::new(),
-            decoder: match &cfg.decoder {
-                Some(mode) if !crate::decoders::is_raw_mode(mode) => {
-                    Some(NativeDecoder::new(mode, audio_rate)?)
-                }
-                _ => None,
-            },
+            decoder,
             last_decodes: Vec::new(),
             decoder_persistence: None,
             source_socket,
@@ -1074,7 +1120,11 @@ impl ChannelRuntime {
         if let Some(pt) =
             crate::rtp::PayloadMap::new().find_or_alloc(rate, channels, self.cfg.encoding)
         {
+            // wfm.c updates `chan->output.rtp.type` in the same step as the
+            // output channel count, so the status beacon and the packets carry
+            // the same PT.  Keep both fields in sync here.
             self.payload_type = pt;
+            self.rtp.payload_type = pt;
         }
         Ok(())
     }
@@ -1414,7 +1464,13 @@ impl ChannelRuntime {
         }
     }
 
-    /// Apply a command; returns true when the channel should be restarted.
+    /// Apply a command; returns true when the channel must be restarted.
+    ///
+    /// Only structural changes rebuild the channel: sample rate, demodulator,
+    /// encoding, output channel count and the secondary-filter blocking
+    /// factor.  Commands C applies to live fields (gain, squelch, AGC, PLL,
+    /// filter edges/Kaiser beta, tone, de-emphasis) are applied in place so
+    /// the output sockets, RTP timing and filter state survive.
     pub fn apply(&mut self, cmd: ChannelCommand, blocktime: f64) -> bool {
         match cmd {
             ChannelCommand::SetFrequency(f) => self.cfg.freq = f.abs(),
@@ -1423,7 +1479,7 @@ impl ChannelRuntime {
                 // and keeps the post-demod NCO offset.
                 self.cfg.freq += f - self.cfg.shift;
                 self.cfg.shift = f;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetFirstLo(f) => {
                 self.cfg.freq = f.abs();
@@ -1472,26 +1528,18 @@ impl ChannelRuntime {
                         self.cfg.high = low;
                     }
                 }
-                self.filter
-                    .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
-                if kaiser.is_some() {
-                    return true;
-                }
+                self.refresh_filters_in_place();
             }
             ChannelCommand::SetLowEdge(v) => {
                 if v.is_finite() && v <= self.cfg.high {
                     self.cfg.low = v.max(-(self.audio_rate as f32) / 2.0);
-                    self.filter
-                        .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
-                    return true;
+                    self.refresh_filters_in_place();
                 }
             }
             ChannelCommand::SetHighEdge(v) => {
                 if v.is_finite() && v >= self.cfg.low {
                     self.cfg.high = v.min(self.audio_rate as f32 / 2.0);
-                    self.filter
-                        .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
-                    return true;
+                    self.refresh_filters_in_place();
                 }
             }
             ChannelCommand::SetSquelch {
@@ -1512,55 +1560,58 @@ impl ChannelRuntime {
                 if let Some(x) = enable {
                     self.cfg.snr_squelch = x;
                 }
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetGainDb(x) => {
                 self.cfg.gain = crate::util::dB2voltage(x);
                 // Matches decode_status.c: changing gain turns AGC off.
                 self.cfg.agc = false;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             // Handled by the channel worker (routed to the front-end reader).
             ChannelCommand::SetRfGain(_) | ChannelCommand::SetRfAttenuation(_) => {}
             ChannelCommand::SetHeadroomDb(x) => {
                 self.cfg.headroom = crate::util::dB2voltage(-x.abs());
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetThresholdDb(x) => {
                 self.cfg.threshold = crate::util::dB2voltage(-x.abs());
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
-            ChannelCommand::SetHangtime(x) => self.cfg.hangtime = x.abs(),
+            ChannelCommand::SetHangtime(x) => {
+                self.cfg.hangtime = x.abs();
+                self.demod.apply_config(&self.cfg);
+            }
             ChannelCommand::SetRecoveryDb(x) => {
                 self.cfg.recovery_rate = crate::util::dB2voltage(x.abs());
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetAgc(v) => {
                 self.cfg.agc = v;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetPll(v) => {
                 self.cfg.pll = v;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetPllSquare(v) => {
                 self.cfg.square = v;
                 if v {
                     self.cfg.pll = true;
                 }
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetPllBw(v) => {
                 self.cfg.pll_bw = v.abs();
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetEnvelope(v) => {
                 self.cfg.envelope = v;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetThresholdExtend(v) => {
                 self.cfg.threshold_extend = v;
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetResolutionBw(v) => {
                 self.cfg.spectrum_rbw = v;
@@ -1602,7 +1653,7 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetTone(v) => {
                 self.cfg.tone_freq = v.abs();
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetSweepRate(v) => self.cfg.sweep_rate = v,
             ChannelCommand::SetSweepDuration(v) => self.cfg.sweep_duration = v.abs(),
@@ -1610,19 +1661,35 @@ impl ChannelRuntime {
             ChannelCommand::SetSweepStart(v) => self.cfg.sweep_start = v,
             ChannelCommand::SetIndependentSideband(v) => {
                 self.cfg.independent_sideband = v;
-                self.filter.isb = v;
+                // ISB is unpacked by the secondary filter; the main filter
+                // stays a normal roofing filter so the conversion is not
+                // applied twice.
                 if let Some(sec) = &mut self.filter2 {
                     sec.output.isb = v;
                 }
-                return true;
+                if v {
+                    // ISB needs the secondary filter's I/Q unpack and both
+                    // output channels; enable them like the configuration
+                    // path does.  A restart is only needed when that setup is
+                    // not already in place.
+                    let needs_rebuild =
+                        self.cfg.channels != 2 || self.cfg.filter2 < 1 || self.filter2.is_none();
+                    self.cfg.channels = 2;
+                    if self.cfg.filter2 < 1 {
+                        self.cfg.filter2 = 1;
+                    }
+                    if needs_rebuild {
+                        return true;
+                    }
+                }
             }
             ChannelCommand::SetDeemphTc(v) => {
                 self.cfg.deemph_tc_us = v.abs();
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetDeemphGainDb(v) => {
                 self.cfg.deemph_gain = crate::util::dB2voltage(v);
-                return true;
+                self.demod.apply_config(&self.cfg);
             }
             ChannelCommand::SetTtl(v) => {
                 self.cfg.ttl = v;
@@ -1642,7 +1709,11 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetFilter2Kaiser(v) => {
                 self.cfg.filter2_kaiser_beta = v;
-                return true;
+                // The secondary filter's response can be refreshed in place;
+                // only the blocking factor itself needs a rebuild.
+                if let Some(sec) = &mut self.filter2 {
+                    sec.output.set_filter(sec.output.low, sec.output.high, v);
+                }
             }
             ChannelCommand::SetLifetime(v) => {
                 // lifetime <= 0 means no timeout in radio.c.
@@ -1681,13 +1752,52 @@ impl ChannelRuntime {
                 if let Some(x) = dtx {
                     self.cfg.opus_dtx = x;
                 }
-                return true;
+                // setup_opus() re-reads the encoder settings; rebuilding just
+                // the encoder chain keeps the filters and sockets intact.
+                if matches!(self.cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
+                    if let Err(e) = self.rebuild_output_encoder(self.output_channels) {
+                        self.errors += 1;
+                        eprintln!("channel {:08x} encoder rebuild: {e}", self.ssrc);
+                    }
+                }
             }
             ChannelCommand::Restart => return true,
             ChannelCommand::Delete => self.deleted = true,
             ChannelCommand::Poll(_) => {}
         }
         false
+    }
+
+    /// Rebuild the main and secondary filter responses from the live
+    /// configuration, without recreating the runtime.
+    ///
+    /// This repeats the `set_channel_filter()`/filter2 sequence from
+    /// [`ChannelRuntime::new`]: filter2 gets the requested passband and the
+    /// main filter is widened into a roofing filter so its skirts do not cut
+    /// into the secondary response.
+    fn refresh_filters_in_place(&mut self) {
+        let nyquist = self.filter_rate / 2.0;
+        if let Some(sec) = &mut self.filter2 {
+            let lower = self.cfg.low.max(-nyquist as f32);
+            let upper = self.cfg.high.min(nyquist as f32);
+            let binsize = (self.spec.overlap.saturating_sub(1)) as f32
+                / (self.blocktime as f32 * self.spec.overlap as f32);
+            let margin = 4.0 * binsize;
+            sec.output
+                .set_filter(lower, upper, self.cfg.filter2_kaiser_beta);
+            sec.output.isb = self.cfg.independent_sideband;
+            let widened_low = (lower - margin).max(-nyquist as f32 + margin);
+            let widened_high = (upper + margin).min(nyquist as f32 - margin);
+            self.filter
+                .set_filter(widened_low, widened_high, self.cfg.kaiser_beta);
+        } else {
+            self.filter
+                .set_filter(self.cfg.low, self.cfg.high, self.cfg.kaiser_beta);
+        }
+        // ISB lives on filter2 (see `SetIndependentSideband`); the main
+        // filter always stays a plain roofing/passband filter.
+        self.filter.isb = false;
+        self.demod.apply_config(&self.cfg);
     }
 
     pub fn rebuild(
@@ -1711,14 +1821,42 @@ impl ChannelRuntime {
         let status_packets = self.status_packets;
         let packets = self.packets;
         let errors = self.errors;
-        let mut fresh = ChannelRuntime::new(
+        // Keep the bound output sockets when nothing they depend on changed.
+        // Recreating them would pick a new ephemeral source port; C only
+        // closes the data/status sockets on OUTPUT_DATA_DEST_SOCKET (or a TTL
+        // or interface change).
+        let effective_iface = self.cfg.dest_iface.as_deref().or(iface);
+        let keep_sockets = match (&self.out, self.cfg.dest) {
+            (Some(out), Some(dest)) => {
+                out.dest() == dest && out.ttl == self.cfg.ttl && out.iface() == effective_iface
+            }
+            _ => false,
+        };
+        let mut reusable = if keep_sockets {
+            Some((self.out.take(), self.status_out.take()))
+        } else {
+            None
+        };
+        let fresh = match ChannelRuntime::new_inner(
             self.cfg.clone(),
             self.ssrc,
             spec,
             blocktime,
             frontend,
             iface,
-        )?;
+            reusable.as_mut(),
+        ) {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                // Restore the sockets handed to the constructor.
+                if let Some((out, status_out)) = reusable {
+                    self.out = out;
+                    self.status_out = status_out;
+                }
+                return Err(e);
+            }
+        };
+        let mut fresh = fresh;
         // Keep RTP sequence/timestamp continuous across a demod restart.
         fresh.rtp.seq = self.rtp.seq;
         fresh.rtp.timestamp = self.rtp.timestamp;
@@ -1743,6 +1881,10 @@ impl ChannelRuntime {
         self.opus_channels = fresh.opus_channels;
         self.rtp = fresh.rtp;
         self.payload_type = fresh.payload_type;
+        self.source_socket = fresh.source_socket;
+        // Adopt the normalized configuration (sample-rate clamp, spectrum
+        // band, forced ISB stereo/filter2, absolute status interval).
+        self.cfg = fresh.cfg;
         self.last_shift = i32::MIN;
         self.last_fine = f64::NAN;
         self.spectrum = SpectrumStatus::default();
@@ -1960,6 +2102,45 @@ mod stream_tests {
         assert_eq!(rt.status(&fe).output_channels, 2);
     }
 
+    /// `wfm.c` updates `chan->output.rtp.type` together with the output
+    /// channel count, so the status beacon and the RTP packets must advertise
+    /// the same payload type after a mono/stereo transition.  (Opus hides this
+    /// because its PT is fixed at 111, so use S16 at 48 kHz: 112 mono / 113
+    /// stereo.)
+    #[test]
+    fn rebuild_output_encoder_keeps_the_rtp_payload_type_in_sync() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Wfm;
+        cfg.channels = 2;
+        cfg.encoding = Encoding::S16Be;
+        let mut rt = runtime_with(cfg);
+        assert_eq!(rt.audio_rate, 48_000);
+        assert_eq!(rt.payload_type, 113);
+        assert_eq!(rt.rtp.payload_type, 113);
+
+        rt.rebuild_output_encoder(1).unwrap();
+        assert_eq!(rt.payload_type, 112, "mono PT after rebuild");
+        assert_eq!(
+            rt.rtp.payload_type, rt.payload_type,
+            "packets must use the advertised mono PT"
+        );
+
+        rt.rebuild_output_encoder(2).unwrap();
+        assert_eq!(rt.payload_type, 113, "stereo PT after rebuild");
+        assert_eq!(
+            rt.rtp.payload_type, rt.payload_type,
+            "packets must use the advertised stereo PT"
+        );
+
+        // The status beacon reports the same value that goes on the wire.
+        let fe = FrontendStatus {
+            samprate: 24_000.0,
+            frequency: 10_000_000.0,
+            ..Default::default()
+        };
+        assert_eq!(rt.status(&fe).rtp_pt, rt.rtp.payload_type);
+    }
+
     /// A 12 kHz linear channel resamples to 48 kHz for Opus at the same
     /// channel count as the encoder, and follows a channel-count change.
     #[cfg(feature = "opus")]
@@ -2013,6 +2194,195 @@ mod stream_tests {
             Some("239.1.2.3:5004".parse::<SocketAddr>().unwrap())
         );
         assert_eq!(cfg.dest_iface.as_deref(), Some("eth1"));
+    }
+
+    fn linear_runtime() -> ChannelRuntime {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        runtime_with(cfg)
+    }
+
+    fn test_spec() -> InputSpec {
+        FilterInput::new(480, 24_000.0, 4).spec()
+    }
+
+    fn test_frontend() -> FrontendStatus {
+        FrontendStatus {
+            samprate: 24_000.0,
+            frequency: 10_000_000.0,
+            ..Default::default()
+        }
+    }
+
+    /// Gain, squelch, AGC, PLL and filter-edge/kaiser commands are applied to
+    /// the live fields (as C does) instead of rebuilding the channel.
+    #[test]
+    fn in_place_commands_do_not_restart_the_channel() {
+        let mut rt = linear_runtime();
+
+        assert!(!rt.apply(ChannelCommand::SetGainDb(-20.0), 0.02));
+        assert!(!rt.cfg.agc, "setting gain disables AGC");
+        assert!((rt.cfg.gain - 0.1).abs() < 1e-6);
+
+        assert!(!rt.apply(
+            ChannelCommand::SetSquelch {
+                open_db: Some(6.0),
+                close_db: Some(4.0),
+                tail: Some(3),
+                enable: Some(true),
+            },
+            0.02
+        ));
+        assert_eq!(rt.cfg.squelch_tail, 3);
+        assert!(rt.cfg.snr_squelch);
+
+        assert!(!rt.apply(ChannelCommand::SetAgc(true), 0.02));
+        assert!(rt.cfg.agc);
+        assert!(!rt.apply(ChannelCommand::SetPll(true), 0.02));
+        assert!(rt.cfg.pll);
+        assert!(!rt.apply(ChannelCommand::SetPllBw(50.0), 0.02));
+        assert_eq!(rt.cfg.pll_bw, 50.0);
+
+        assert!(!rt.apply(
+            ChannelCommand::SetFilter {
+                low: -1500.0,
+                high: 1500.0,
+                kaiser: Some(8.0),
+            },
+            0.02
+        ));
+        assert_eq!(rt.cfg.low, -1500.0);
+        assert_eq!(rt.cfg.high, 1500.0);
+        assert_eq!(rt.filter.low, -1500.0);
+        assert_eq!(rt.filter.high, 1500.0);
+        assert!((rt.filter.kaiser_beta - 8.0).abs() < 1e-6);
+
+        // Edge-only updates refresh the response in place too.
+        assert!(!rt.apply(ChannelCommand::SetLowEdge(-2000.0), 0.02));
+        assert_eq!(rt.filter.low, -2000.0);
+        assert!(!rt.apply(ChannelCommand::SetHighEdge(2000.0), 0.02));
+        assert_eq!(rt.filter.high, 2000.0);
+
+        assert!(!rt.apply(ChannelCommand::SetTone(88.5), 0.02));
+        assert_eq!(rt.cfg.tone_freq, 88.5);
+        assert!(!rt.apply(ChannelCommand::SetDeemphGainDb(-3.0), 0.02));
+    }
+
+    /// The in-place gain update must reach the running demodulator, not just
+    /// the stored config (a rebuild used to be the only way to apply it).
+    #[test]
+    fn gain_command_updates_the_live_demodulator() {
+        let mut rt = linear_runtime();
+        assert!(!rt.apply(ChannelCommand::SetGainDb(-20.0), 0.02));
+        let Demod::Linear(d) = &rt.demod else {
+            panic!("expected a linear demodulator");
+        };
+        assert!((d.gain() - 0.1).abs() < 1e-6);
+
+        // 0.5 amplitude * 0.1 gain -> 0.05 (AGC is off after the command).
+        let block = vec![Complex32::new(0.5, 0.0); 240];
+        let out = rt.demod.process(&block, 0.0);
+        assert!(!out.silent);
+        assert!((out.samples[0] - 0.05).abs() < 1e-3);
+    }
+
+    /// Structural changes still require the caller to restart the channel.
+    #[test]
+    fn structural_commands_request_a_restart() {
+        let mut rt = linear_runtime();
+        assert!(rt.apply(ChannelCommand::SetSamprate(6000), 0.02));
+        assert!(rt.apply(ChannelCommand::SetDemod(DemodType::Fm), 0.02));
+        assert!(rt.apply(ChannelCommand::SetEncoding(Encoding::S16Le), 0.02));
+        assert!(rt.apply(ChannelCommand::SetChannels(2), 0.02));
+        assert!(rt.apply(ChannelCommand::SetFilter2(2), 0.02));
+        // The same demodulator is kept because the worker rebuilds it.
+        assert!(matches!(rt.demod, Demod::Linear(_)));
+    }
+
+    /// A restart that leaves the destination, TTL and interface alone must
+    /// keep the bound senders so the source port does not change.
+    #[test]
+    fn rebuild_keeps_the_output_sockets_when_the_destination_is_unchanged() {
+        let mut rt = linear_runtime();
+        let data_before = rt.out.as_ref().unwrap().local_addr().unwrap();
+        let status_before = rt.status_out.as_ref().unwrap().local_addr().unwrap();
+        assert_eq!(rt.source_socket, Some(data_before));
+
+        rt.rebuild(&test_spec(), 0.02, &test_frontend(), None)
+            .unwrap();
+
+        assert_eq!(rt.out.as_ref().unwrap().local_addr().unwrap(), data_before);
+        assert_eq!(
+            rt.status_out.as_ref().unwrap().local_addr().unwrap(),
+            status_before
+        );
+        assert_eq!(rt.source_socket, Some(data_before));
+    }
+
+    /// A changed destination still recreates the sockets.
+    #[test]
+    fn rebuild_recreates_sockets_for_a_new_destination() {
+        let mut rt = linear_runtime();
+        let data_before = rt.out.as_ref().unwrap().local_addr().unwrap();
+        let new_dest: SocketAddr = "127.0.0.1:5008".parse().unwrap();
+        rt.cfg.dest = Some(new_dest);
+
+        rt.rebuild(&test_spec(), 0.02, &test_frontend(), None)
+            .unwrap();
+
+        assert_eq!(rt.out.as_ref().unwrap().dest(), new_dest);
+        assert_ne!(rt.out.as_ref().unwrap().local_addr().unwrap(), data_before);
+        assert_eq!(
+            rt.status_out.as_ref().unwrap().dest(),
+            crate::multicast::channel_status_addr(new_dest)
+        );
+    }
+
+    /// Independent-sideband config forces stereo and makes filter2 run with
+    /// its ISB unpack enabled.
+    #[test]
+    fn isb_config_forces_stereo_and_filter2() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        cfg.channels = 1;
+        cfg.filter2 = 0;
+        cfg.independent_sideband = true;
+        let rt = runtime_with(cfg);
+
+        assert_eq!(rt.cfg.channels, 2);
+        assert!(rt.cfg.filter2 >= 1);
+        assert_eq!(rt.output_channels, 2);
+        // ISB belongs to the secondary filter; the main filter must not
+        // unpack it a second time.
+        assert!(!rt.filter.isb);
+        let sec = rt.filter2.as_ref().expect("ISB needs filter2");
+        assert_eq!(sec.blocking, 1);
+        assert!(sec.output.isb);
+    }
+
+    /// Enabling ISB over the control protocol forces the same setup and asks
+    /// for a restart only while it is missing; once present it is in place.
+    #[test]
+    fn isb_command_forces_stereo_and_filter2_then_stays_in_place() {
+        let mut rt = linear_runtime();
+        assert!(rt.filter2.is_none());
+        assert!(rt.apply(ChannelCommand::SetIndependentSideband(true), 0.02));
+        assert_eq!(rt.cfg.channels, 2);
+        assert_eq!(rt.cfg.filter2, 1);
+        assert!(!rt.filter.isb);
+
+        rt.rebuild(&test_spec(), 0.02, &test_frontend(), None)
+            .unwrap();
+        assert_eq!(rt.cfg.channels, 2);
+        assert_eq!(rt.output_channels, 2);
+        let sec = rt.filter2.as_ref().expect("filter2 built on rebuild");
+        assert_eq!(sec.blocking, 1);
+        assert!(sec.output.isb);
+
+        // Already stereo + filter2: no further restart is needed.
+        assert!(!rt.apply(ChannelCommand::SetIndependentSideband(false), 0.02));
+        assert!(!rt.apply(ChannelCommand::SetIndependentSideband(true), 0.02));
+        assert!(rt.filter2.as_ref().unwrap().output.isb);
     }
 }
 

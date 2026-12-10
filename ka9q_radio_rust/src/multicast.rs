@@ -113,6 +113,15 @@ impl UdpSender {
         self.dest
     }
 
+    /// Interface the socket was configured with (if any).
+    ///
+    /// Used by `ChannelRuntime::rebuild` to decide whether the bound socket
+    /// can be reused; a changed interface needs a new `SO_BINDTODEVICE`/
+    /// `IP_MULTICAST_IF` setup.
+    pub fn iface(&self) -> Option<&str> {
+        self.iface.as_deref()
+    }
+
     pub fn socket(&self) -> &UdpSocket {
         &self.socket
     }

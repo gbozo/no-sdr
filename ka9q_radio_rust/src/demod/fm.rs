@@ -107,6 +107,38 @@ impl FmDemod {
         self.tone_lpf_energy = 0.0;
     }
 
+    /// Update live parameters in place (squelch, PLL, headroom, threshold
+    /// extension, de-emphasis and CTCSS tone).  The rest of the demodulator
+    /// state carries across, matching C's field updates.
+    pub fn apply_config(&mut self, cfg: &ChannelConfig) {
+        self.bw = (cfg.high - cfg.low).abs().max(1.0);
+        self.headroom = cfg.headroom;
+        self.threshold_extend = cfg.threshold_extend;
+        self.pll_enabled = cfg.pll;
+        self.deemph_rate = cfg.deemph_rate(self.fs);
+        self.deemph_gain = cfg.deemph_gain;
+        // fm.c substitutes sane defaults for missing/invalid squelch values.
+        self.squelch_open_threshold = if !cfg.squelch_open.is_finite() || cfg.squelch_open < 0.0 {
+            6.3
+        } else {
+            cfg.squelch_open
+        };
+        self.squelch_close_threshold = if !cfg.squelch_close.is_finite() || cfg.squelch_close < 0.0
+        {
+            4.0
+        } else {
+            cfg.squelch_close
+        };
+        self.squelch_tail = cfg.squelch_tail;
+        self.snr_squelch = cfg.snr_squelch;
+        if cfg.tone_freq != self.tone_freq {
+            self.tone_freq = cfg.tone_freq;
+            self.tone_detect = Goertzel::new(cfg.tone_freq / self.fs as f32);
+            self.tone_mute = cfg.tone_freq != 0.0;
+            self.tone_count = 0;
+        }
+    }
+
     pub fn process(&mut self, baseband: &[Complex32], n0: f32) -> DemodBlock {
         let n = baseband.len();
         if n == 0 {

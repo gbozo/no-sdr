@@ -168,6 +168,24 @@ impl Demod {
             Self::Idle => {}
         }
     }
+
+    /// Apply live-tunable configuration fields without recreating the
+    /// demodulator.
+    ///
+    /// This mirrors the in-place updates C performs on `chan->*` fields for
+    /// gain, squelch, AGC, PLL, filter edges, tone and de-emphasis commands.
+    /// Structural settings (mode, sample rate, channel count) still need a
+    /// rebuild and are handled by [`Demod::new`].
+    pub fn apply_config(&mut self, config: &ChannelConfig) {
+        match self {
+            Self::Linear(d) => d.apply_config(config),
+            Self::Fm(d) => d.apply_config(config),
+            Self::Wfm(d) => d.apply_config(config),
+            // The spectrum analyzer's bin/RBW geometry is structural; base and
+            // step are set directly on the demodulator.
+            Self::Spectrum(_) | Self::Idle => {}
+        }
+    }
 }
 
 /// RMS of an interleaved float buffer.
