@@ -999,6 +999,11 @@ impl ChannelRuntime {
         };
         let maxdelay = self.cfg.buffer.clamp(0, 12);
         let mut marker = self.was_silent;
+        if self.was_silent {
+            if let Some(enc) = &mut opus {
+                let _ = enc.reset();
+            }
+        }
         let mut payload = Vec::new();
         let out = self.out.as_ref().unwrap();
         loop {

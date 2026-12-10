@@ -652,6 +652,12 @@ impl OpusEncoder {
         )
     }
 
+    pub fn reset(&mut self) -> Result<()> {
+        self.inner
+            .reset_state()
+            .map_err(|e| Error::other(format!("opus reset: {e}")))
+    }
+
     pub fn encode(&mut self, samples: &[f32], out: &mut Vec<u8>) -> Result<()> {
         out.resize(4000, 0);
         let n = self
@@ -720,6 +726,9 @@ pub struct OpusEncoder;
 #[cfg(not(feature = "opus"))]
 impl OpusEncoder {
     pub fn default_for(_sample_rate: u32, _channels: u8) -> Result<Self> {
+        Err(Error::Unavailable("Opus support not built".into()))
+    }
+    pub fn reset(&mut self) -> Result<()> {
         Err(Error::Unavailable("Opus support not built".into()))
     }
     pub fn encode(&mut self, _samples: &[f32], _out: &mut Vec<u8>) -> Result<()> {
