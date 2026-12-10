@@ -57,12 +57,13 @@ Working rules for this pass:
 - `df8d2a6` RDS EON variants and ODA registry.
 - `449a0bb` template sample-rate fallback + mono squelch silence.
 - `8fe9273` pcmrecord sessions/segmentation, metadump packet time, multicast isolation.
+- `10e592c` RDS AF Method B, LF/MF tables, ODA routing.
 
 ## Open items
 
-1. RDS: EON variants and 3A ODA registration/payload capture are in; full
-   Method B regional pairing, LF/MF AF conversion, application decoders
-   (RT+/TMC/etc.), RDS2/UCS-2 and wire/standalone `rdsd` integration remain.
+1. RDS: EON variants, 3A ODA registration/routing, Method B pairing and
+   region-1/3 LF/MF AF tables are in; application decoders (RT+/TMC/etc.),
+   region-2 10 kHz LF/MF, RDS2/UCS-2 and wire/standalone `rdsd` remain.
 2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
    parsed; `advertise`/`dns` parsed but not consumed.
 3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls with
