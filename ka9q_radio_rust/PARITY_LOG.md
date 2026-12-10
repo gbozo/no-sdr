@@ -58,6 +58,8 @@ Working rules for this pass:
 - `449a0bb` template sample-rate fallback + mono squelch silence.
 - `8fe9273` pcmrecord sessions/segmentation, metadump packet time, multicast isolation.
 - `10e592c` RDS AF Method B, LF/MF tables, ODA routing.
+- `c3e81c1` Soapy rate/gain, scale_AD, driver gain tables.
+- `c910376` WFM tuned frequency -> RDS AF classification.
 
 ## Open items
 
@@ -71,9 +73,9 @@ Working rules for this pass:
    status naming, segmentation, raw mode, filters, timeout and `auxi`.
    Remaining: Ogg Opus, exact payload raw mode, C `--exec` substitutions, and
    period-aligned segmentation.
-4. Front-end backends: Soapy sample-rate range snapping, per-element gain,
-   and scale_AD gaincal are incomplete; several index/step-gain drivers need
-   driver-specific tables.  `if_power_max` is tracked but not on the wire.
+4. Front-end backends: Soapy rate snapping/per-element gain and scale_AD are
+   in; SDRplay/Airspy HF+/ELAD remain attenuator-only, and Airspy real-ADC
+   absolute IF-power accounting differs by 3 dB.  `if_power_max` has no C TLV.
 5. Packetd now follows input SSRC and learns the first packet's rate; later
    rate changes are not handled.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
