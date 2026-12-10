@@ -11,12 +11,16 @@ use ka9q_radio::multicast::UdpSender;
 use ka9q_radio::rtp::{Encoding, RtpSender};
 use ka9q_radio::util::f32_to_i16_sat;
 
+/// C `pcmsend.c` default multicast TTL: local subnet only.
+const DEFAULT_TTL: u8 = 1;
+
 fn usage() {
     eprintln!(
         "pcmsend {}\n\
          usage: pcmsend [options] file.wav\n\
            -d, --dest ADDR       destination (default 239.0.0.1:5004)\n\
            --ssrc HEX            RTP SSRC (default 0x50434d53)\n\
+           -T, --ttl N           multicast TTL (default 1)\n\
            --encoding NAME       s16le, s16be, f32le, f32be, mulaw, alaw\n\
            --pt N                RTP payload type (default 122 for 12k mono)\n\
            --rate HZ             resample to this rate before sending
@@ -35,6 +39,8 @@ fn main() {
     let mut packet_ms = 20u32;
     let mut looping = false;
     let mut iface = None;
+    // C pcmsend defaults to TTL 1 (local subnet only).
+    let mut ttl = DEFAULT_TTL;
     let mut out_rate: Option<u32> = None;
     let mut file: Option<PathBuf> = None;
     let mut it = std::env::args().skip(1);
@@ -73,6 +79,7 @@ fn main() {
                 })
             }
             "--pt" => pt = need().parse().ok(),
+            "-T" | "--ttl" => ttl = need().parse().unwrap_or(ttl),
             "--packet-ms" => packet_ms = need().parse().unwrap_or(packet_ms),
             "--loop" => looping = true,
             "--iface" => iface = Some(need()),
@@ -112,7 +119,7 @@ fn main() {
     }
     let channels = info.channels.max(1);
     let frame_len = ((rate as f64 * packet_ms as f64 / 1000.0) as usize).max(1) * channels as usize;
-    let mut sender = UdpSender::new(dest, 0, true, iface.as_deref()).unwrap_or_else(|e| {
+    let sender = UdpSender::new(dest, ttl, true, iface.as_deref()).unwrap_or_else(|e| {
         eprintln!("pcmsend: {e}");
         exit(1)
     });
@@ -159,4 +166,19 @@ fn main() {
         channels,
         encoding.name()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttl_defaults_to_one_like_c() {
+        assert_eq!(DEFAULT_TTL, 1);
+        // An explicit --ttl overrides it; the parser preserves values > 1.
+        let ttl: u8 = "10".parse().unwrap();
+        assert_eq!(ttl, 10);
+        let ttl: u8 = "0".parse().unwrap();
+        assert_eq!(ttl, 0);
+    }
 }

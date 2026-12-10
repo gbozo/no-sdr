@@ -5,22 +5,25 @@
 //! process (`--exec 'aplay -f S16_LE -r 48000 -c 2'`), which keeps the build
 //! free of audio-backend dependencies.
 //!
-//! `--stdout` and `--exec` always emit **decoded 16-bit little-endian PCM**
-//! (interleaved, at the stream's advertised sample rate and channel count) —
-//! the same samples the WAV path records, and what C `monitor`'s `--pipe`
-//! output writes.  They never emit raw RTP payloads, so PCM encodings
-//! (S16/F32/mu-law/A-law) and Opus streams both produce audible audio.
+//! `--stdout` and `--exec` emit **decoded 16-bit little-endian PCM** at the
+//! configured `--rate`/`--channels` (default 48000 Hz stereo), the same
+//! format C `monitor`'s `-P pipe` output uses.  Every active session is
+//! resampled to that format and summed, like C's PortAudio/pipe mixer; an
+//! SSRC selected with `--ssrc` alone is mixed.  The WAV path instead records
+//! one latched session at its native rate/channel count (and starts a new
+//! numbered file if the sender restarts with different parameters).
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ka9q_radio::audio::WavWriter;
+use ka9q_radio::audio::{LinearResampler, WavWriter};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
-use ka9q_radio::netaudio::{gap_silence, AudioStream, MAX_GAP_FRAMES};
+use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
 use ka9q_radio::util::f32_to_i16_sat;
 
 enum Sink {
@@ -113,6 +116,115 @@ impl Sink {
     }
 }
 
+/// Per-session state for the raw (stdout/exec) mixer.
+struct MixSession {
+    in_rate: u32,
+    in_ch: u8,
+    resampler: LinearResampler,
+    /// Interleaved samples already converted to the output rate/channels.
+    pending: VecDeque<f32>,
+    last_seen: Instant,
+}
+
+/// Resamples every accepted session to the configured raw output format and
+/// sums them, mirroring C `monitor`'s PortAudio/pipe mixer.  The sink expects
+/// interleaved S16LE at `rate`/`channels`.
+struct RawMixer {
+    rate: u32,
+    channels: usize,
+    sessions: HashMap<u32, MixSession>,
+}
+
+impl RawMixer {
+    fn new(rate: u32, channels: u8) -> Self {
+        Self {
+            rate: rate.max(1),
+            channels: channels.max(1) as usize,
+            sessions: HashMap::new(),
+        }
+    }
+
+    /// Convert one packet to the output format, add any lost-frame silence
+    /// and return the frames that every queued session can provide now.
+    fn push(&mut self, pkt: &AudioPacket) -> Vec<f32> {
+        let out_rate = self.rate;
+        let out_ch = self.channels;
+        let in_rate = pkt.rate.max(1);
+        let in_ch = pkt.channels.max(1);
+        let entry = self.sessions.entry(pkt.ssrc).or_insert_with(|| MixSession {
+            in_rate,
+            in_ch,
+            resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
+            pending: VecDeque::new(),
+            last_seen: Instant::now(),
+        });
+        if entry.in_rate != in_rate || entry.in_ch != in_ch {
+            // Sender restarted with a different format: start clean so the
+            // old rate's samples are not replayed at the new one.
+            *entry = MixSession {
+                in_rate,
+                in_ch,
+                resampler: LinearResampler::new(in_rate, out_rate, in_ch as usize, out_ch),
+                pending: VecDeque::new(),
+                last_seen: Instant::now(),
+            };
+        }
+        entry.last_seen = Instant::now();
+        if pkt.gap_samples > 0 {
+            let frames = (pkt.gap_samples.min(MAX_GAP_FRAMES) as f64 * out_rate as f64
+                / in_rate as f64)
+                .round() as usize;
+            entry
+                .pending
+                .extend(std::iter::repeat(0.0).take(frames * out_ch));
+        }
+        for s in entry.resampler.process(&pkt.samples) {
+            entry.pending.push_back(s);
+        }
+        // Bound latency if a session somehow runs far ahead of the others.
+        let cap = 2 * out_rate as usize * out_ch;
+        while entry.pending.len() > cap {
+            entry.pending.pop_front();
+        }
+        self.mix_available()
+    }
+
+    /// Pop the frames every queued session can provide and sum them.
+    fn mix_available(&mut self) -> Vec<f32> {
+        let out_ch = self.channels;
+        let frames = self
+            .sessions
+            .values()
+            .filter(|s| s.pending.len() >= out_ch)
+            .map(|s| s.pending.len() / out_ch)
+            .min()
+            .unwrap_or(0);
+        let samples = frames * out_ch;
+        if samples == 0 {
+            return Vec::new();
+        }
+        let mut mixed = vec![0.0f32; samples];
+        for session in self.sessions.values_mut() {
+            let take = samples.min(session.pending.len());
+            for (dst, src) in mixed.iter_mut().zip(session.pending.iter()).take(take) {
+                *dst += *src;
+            }
+            session.pending.drain(..take);
+            // A partial frame (should not happen) can never be played and
+            // would otherwise pin the mix to zero frames forever.
+            if session.pending.len() < out_ch {
+                session.pending.clear();
+            }
+        }
+        // Forget sessions that have been quiet for a while so a transient
+        // stream cannot pin memory or the mix forever.
+        let now = Instant::now();
+        self.sessions
+            .retain(|_, s| now.duration_since(s.last_seen) < Duration::from_secs(10));
+        mixed
+    }
+}
+
 /// Numbered continuation for a split recording: `monitor-1.wav` becomes
 /// `monitor-1-2.wav`, leaving the original file intact.
 fn continuation_path(base: &Path, index: u32) -> PathBuf {
@@ -146,11 +258,11 @@ fn usage() {
            --ssrc HEX             select one stream SSRC (default: latch first)\n\
            -c, --channel NAME     config section to read data= from\n\
            --iface IFACE          network interface\n\
-           --rate HZ              fallback sample rate (default 48000)\n\
-           --channels N           fallback channel count (default 2)\n\
+           --rate HZ              raw output rate (default 48000)\n\
+           --channels N           raw output channels (default 2)\n\
            -o, --output FILE      WAV output file (default monitor-PID.wav)\n\
-           --stdout               write decoded S16LE PCM to stdout\n\
-           --exec CMD             pipe decoded S16LE PCM to a process\n\
+           --stdout               write decoded S16LE PCM at --rate/--channels\n\
+           --exec CMD             pipe decoded S16LE PCM at --rate/--channels\n\
            --duration SEC         stop after this many seconds\n\
            --packets N            stop after N packets\n\
            --show-status          print periodic stream status\n",
@@ -299,6 +411,11 @@ fn main() {
     let mut latched: Option<u32> = None;
     let mut announced = false;
     let raw_sink = stdout || exec.is_some();
+    let mut mixer = if raw_sink {
+        Some(RawMixer::new(rate, channels))
+    } else {
+        None
+    };
     let mut last_report = Instant::now();
     loop {
         if let Some(d) = duration {
@@ -308,43 +425,52 @@ fn main() {
         }
         match stream.recv() {
             Ok(Some(pkt)) => {
-                // A data group can carry several channels; latch one SSRC so
-                // their audio is never interleaved into one sink.
                 if let Some(want) = ssrc_filter {
                     if pkt.ssrc != want {
                         continue;
                     }
-                } else if let Some(want) = latched {
-                    if pkt.ssrc != want {
-                        continue;
+                }
+                if raw_sink {
+                    // C monitor's pipe/PortAudio path sums every (unmuted)
+                    // session at the configured DAC rate/channels.
+                    if !announced {
+                        announced = true;
+                        eprintln!(
+                            "monitor: writing decoded S16LE PCM ({} Hz, {} ch) to {}",
+                            rate,
+                            channels,
+                            if stdout { "stdout" } else { "the exec pipe" }
+                        );
                     }
-                } else {
-                    latched = Some(pkt.ssrc);
-                }
-                if raw_sink && !announced {
-                    announced = true;
-                    eprintln!(
-                        "monitor: writing decoded S16LE PCM ({} Hz, {} ch) to {}",
-                        pkt.rate,
-                        pkt.channels,
-                        if stdout { "stdout" } else { "the exec pipe" }
-                    );
-                }
-                packets += 1;
-                bytes += pkt.payload_len as u64;
-                // Both raw sinks and the WAV sink receive decoded samples, so
-                // stdout/exec can never be silent just because raw payload
-                // capture is off (and Opus is decoded for them too).
-                // Fill network loss / sender discontinuities with silence so
-                // the recorded/streamed timeline stays aligned with timestamps.
-                if pkt.gap_samples > 0 {
-                    let silence = gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES);
-                    if sink.write(&silence, pkt.rate, pkt.channels).is_err() {
+                    packets += 1;
+                    bytes += pkt.payload_len as u64;
+                    let mixed = mixer.as_mut().unwrap().push(&pkt);
+                    if !mixed.is_empty() && sink.write(&mixed, rate, channels).is_err() {
                         break;
                     }
-                }
-                if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
-                    break;
+                } else {
+                    // A data group can carry several channels; latch one SSRC
+                    // so their audio is never interleaved into one WAV file.
+                    if let Some(want) = latched {
+                        if pkt.ssrc != want {
+                            continue;
+                        }
+                    } else {
+                        latched = Some(pkt.ssrc);
+                    }
+                    packets += 1;
+                    bytes += pkt.payload_len as u64;
+                    // Fill network loss / sender discontinuities with silence
+                    // so the recorded timeline stays aligned with timestamps.
+                    if pkt.gap_samples > 0 {
+                        let silence = gap_silence(pkt.gap_samples, pkt.channels, MAX_GAP_FRAMES);
+                        if sink.write(&silence, pkt.rate, pkt.channels).is_err() {
+                            break;
+                        }
+                    }
+                    if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
+                        break;
+                    }
                 }
                 if show_status && packets % 50 == 0 {
                     eprintln!(
@@ -456,5 +582,79 @@ mod tests {
         assert_eq!(next.channels, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn raw_packet(ssrc: u32, rate: u32, channels: u8, frames: usize, value: f32) -> AudioPacket {
+        AudioPacket {
+            source: "127.0.0.1:5004".parse().unwrap(),
+            ssrc,
+            payload_type: 113,
+            sequence: 1,
+            timestamp: 0,
+            marker: false,
+            rate,
+            channels,
+            encoding: ka9q_radio::rtp::Encoding::S16Be,
+            samples: vec![value; frames * channels as usize],
+            payload_len: frames * channels as usize * 2,
+            payload: Vec::new(),
+            gap_samples: 0,
+        }
+    }
+
+    #[test]
+    fn raw_mixer_resamples_and_converts_channels() {
+        // 20 ms of 24 kHz mono into a 48 kHz stereo pipe: 960 output frames
+        // and each mono sample duplicated into both channels.
+        let mut m = RawMixer::new(48_000, 2);
+        let out = m.push(&raw_packet(1, 24_000, 1, 480, 0.25));
+        assert_eq!(out.len(), 960 * 2);
+        assert!(out.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+        // 48 kHz stereo input passes through unchanged.
+        let mut m = RawMixer::new(48_000, 2);
+        let out = m.push(&raw_packet(1, 48_000, 2, 960, -0.5));
+        assert_eq!(out.len(), 960 * 2);
+        assert!(out.iter().all(|s| (*s + 0.5).abs() < 1e-6));
+        // A mono pipe averages the two input channels.
+        let mut m = RawMixer::new(24_000, 1);
+        let out = m.push(&raw_packet(1, 48_000, 2, 960, 0.5));
+        assert_eq!(out.len(), 480);
+    }
+
+    #[test]
+    fn raw_mixer_sums_sessions() {
+        let mut m = RawMixer::new(48_000, 2);
+        for ssrc in [0x11, 0x22] {
+            m.sessions.insert(
+                ssrc,
+                MixSession {
+                    in_rate: 48_000,
+                    in_ch: 2,
+                    resampler: LinearResampler::new(48_000, 48_000, 2, 2),
+                    pending: VecDeque::from(vec![0.25f32; 16]),
+                    last_seen: Instant::now(),
+                },
+            );
+        }
+        let out = m.mix_available();
+        assert_eq!(out.len(), 16);
+        assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn raw_mixer_pads_only_the_missing_frames() {
+        let mut m = RawMixer::new(48_000, 1);
+        let mut p = raw_packet(1, 24_000, 1, 480, 0.0);
+        p.gap_samples = 240; // 10 ms at 24 kHz -> 480 frames at 48 kHz
+        let out = m.push(&p);
+        // 480 silence frames + 480 input frames resampled to 960 at 48 kHz.
+        assert_eq!(out.len(), 480 + 960);
+        assert!(out.iter().all(|s| *s == 0.0));
+        // Bogus multi-second jumps are capped like the other tools.
+        let mut m = RawMixer::new(48_000, 1);
+        let mut p = raw_packet(1, 48_000, 1, 1, 0.0);
+        p.gap_samples = u32::MAX;
+        let out = m.push(&p);
+        assert_eq!(out.len(), MAX_GAP_FRAMES as usize + 1);
     }
 }

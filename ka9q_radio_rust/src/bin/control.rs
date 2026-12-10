@@ -171,7 +171,7 @@ fn main() {
             "--list" => args.command = Some(Command::List),
             "--status" => args.command = Some(Command::Status),
             "--watch" => args.watch = true,
-            "--tune" => args.command = Some(Command::Tune(parse_freq(&need()))),
+            "--tune" => args.command = Some(Command::Tune(parse_tune_freq(&need()))),
             "--mode" => {
                 let v = need();
                 args.command = Some(Command::Demod(
@@ -312,6 +312,13 @@ fn main() {
 
 fn parse_freq(s: &str) -> f64 {
     ka9q_radio::config::parse_number(s).unwrap_or_else(|| s.parse().unwrap_or(0.0))
+}
+
+/// Carrier-frequency arguments use C `parse_frequency(s, true)`, so `147`
+/// means 147 MHz.  Rates, filter edges, shifts and bandwidths keep the plain
+/// parser ([`parse_freq`]) because they are not radio frequencies.
+fn parse_tune_freq(s: &str) -> f64 {
+    ka9q_radio::config::parse_frequency(s, true).unwrap_or_else(|| parse_freq(s))
 }
 
 /// Poll all channels and try to resolve the requested one.
@@ -608,7 +615,7 @@ fn interactive_loop(client: &mut ControlClient, mut ssrc: Option<u32>, args: &Ar
             }
             "tune" => {
                 if let Some(v) = parts.get(1) {
-                    client.tune(id, parse_freq(v))?;
+                    client.tune(id, parse_tune_freq(v))?;
                 }
             }
             "mode" => {
@@ -719,4 +726,20 @@ fn interactive_loop(client: &mut ControlClient, mut ssrc: Option<u32>, args: &Ar
 /// Unused helper retained for scripts that compute a group name.
 pub fn status_group(name: &str) -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::from(make_maddr(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tune_arguments_use_frequency_heuristics() {
+        assert_eq!(parse_tune_freq("147"), 147_000_000.0);
+        assert_eq!(parse_tune_freq("7125"), 7_125_000.0);
+        assert_eq!(parse_tune_freq("147m435"), 147_435_000.0);
+        assert_eq!(parse_tune_freq("14074000"), 14_074_000.0);
+        // Non-tune arguments stay plain: 7125 Hz, not 7.125 MHz.
+        assert_eq!(parse_freq("7125"), 7125.0);
+        assert_eq!(parse_freq("2400"), 2400.0);
+    }
 }

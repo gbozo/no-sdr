@@ -71,6 +71,11 @@ struct RawArgs {
     target: Option<String>,
 }
 
+/// `-f/--frequency`: C `powers.c` does `fabs(parse_frequency(optarg,true))`.
+fn parse_freq_arg(s: &str) -> Option<f64> {
+    ka9q_radio::config::parse_frequency(s, true).map(f64::abs)
+}
+
 fn usage() {
     eprintln!(
         "powers {}\n\
@@ -143,9 +148,8 @@ fn main() {
             "-d" | "--details" => raw.details = true,
             "-f" | "--frequency" => {
                 let v = need();
-                raw.frequency = ka9q_radio::config::parse_number(&v)
-                    .or_else(|| v.parse::<f64>().ok())
-                    .map(f64::abs);
+                // C powers uses fabs(parse_frequency(optarg, true)).
+                raw.frequency = parse_freq_arg(&v);
             }
             "-i" | "--interval" => raw.interval = need().parse::<f64>().unwrap_or(5.0).abs(),
             "-o" | "--source" => raw.o_value = Some(need()),
@@ -638,4 +642,20 @@ fn run_legacy(args: LegacyArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frequency_option_uses_c_heuristics_and_absolute_value() {
+        assert_eq!(parse_freq_arg("147"), Some(147_000_000.0));
+        assert_eq!(parse_freq_arg("7125"), Some(7_125_000.0));
+        assert_eq!(parse_freq_arg("145m"), Some(145_000_000.0));
+        assert_eq!(parse_freq_arg("14074000"), Some(14_074_000.0));
+        // C takes the magnitude, so a negative argument is accepted.
+        assert_eq!(parse_freq_arg("-14.074m"), Some(14_074_000.0));
+        assert_eq!(parse_freq_arg("bogus"), None);
+    }
 }

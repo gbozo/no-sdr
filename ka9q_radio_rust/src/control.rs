@@ -106,11 +106,7 @@ impl ControlClient {
     ///
     /// Kept separate from the socket so command encoding can be tested (and
     /// reused by tools that batch commands) without a live network.
-    pub fn command_packet(
-        ssrc: u32,
-        tag: u64,
-        build: impl FnOnce(&mut Encoder),
-    ) -> Vec<u8> {
+    pub fn command_packet(ssrc: u32, tag: u64, build: impl FnOnce(&mut Encoder)) -> Vec<u8> {
         let mut e = Encoder::with_capacity(256);
         e.buf.push(PacketType::Command as u8);
         e.int32(StatusType::OUTPUT_SSRC, ssrc);
@@ -519,9 +515,7 @@ pub fn select_channel(
     //    sections whose preset differs from the config section name.
     if let Some(group) = data_group {
         let on_group = matching(channels, |c| {
-            c.output_dest
-                .map(|d| d.ip() == group.ip())
-                .unwrap_or(false)
+            c.output_dest.map(|d| d.ip() == group.ip()).unwrap_or(false)
         });
         if exact.len() > 1 {
             let narrowed: Vec<u32> = exact
@@ -724,23 +718,20 @@ mod tests {
 
     #[test]
     fn select_matches_section_case_insensitively() {
-        let chans = channel_map(&[
-            (0x20, "usb", 14.074e6),
-            (0x10, "hf-20m", 14.074e6),
-        ]);
+        let chans = channel_map(&[(0x20, "usb", 14.074e6), (0x10, "hf-20m", 14.074e6)]);
         assert_eq!(select_channel(&chans, Some("HF-20M"), None), Ok(0x10));
     }
 
     #[test]
     fn select_uses_the_section_data_group() {
-        let mut chans = channel_map(&[
-            (0x20, "usb", 14.074e6),
-            (0x10, "fm", 145.0e6),
-        ]);
+        let mut chans = channel_map(&[(0x20, "usb", 14.074e6), (0x10, "fm", 145.0e6)]);
         let group: SocketAddr = "239.1.2.6:5004".parse().unwrap();
         chans.get_mut(&0x20).unwrap().output_dest = Some(group);
         // Presets do not carry the config section name; the data group does.
-        assert_eq!(select_channel(&chans, Some("hf-20m"), Some(group)), Ok(0x20));
+        assert_eq!(
+            select_channel(&chans, Some("hf-20m"), Some(group)),
+            Ok(0x20)
+        );
     }
 
     #[test]
@@ -748,7 +739,10 @@ mod tests {
         let chans = channel_map(&[(0x20, "usb", 14.074e6), (0x10, "usb", 7.074e6)]);
         let err = select_channel(&chans, Some("usb"), None).unwrap_err();
         assert!(err.contains("matches 2 channels"), "{err}");
-        assert!(err.contains("00000010") && err.contains("00000020"), "{err}");
+        assert!(
+            err.contains("00000010") && err.contains("00000020"),
+            "{err}"
+        );
     }
 
     #[test]

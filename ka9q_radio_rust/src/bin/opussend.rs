@@ -16,12 +16,40 @@ fn usage() {
          usage: opussend [options] file.wav\n\
            -d, --dest ADDR     destination (default 239.0.0.1:5004)\n\
            --ssrc HEX          RTP SSRC\n\
-           --bitrate BPS       Opus bitrate (0 = auto)\n\
-           --packet-ms MS      packet duration (2.5/5/10/20/40/60)\n\
+           -T, --ttl N         multicast TTL (default 10)\n\
+           --bitrate BPS       Opus bitrate (default 32 kb/s; <6000 = kb/s)\n\
+           --packet-ms MS      packet duration (2.5/5/10/20/40/60/80/100/120)\n\
            --loop              loop forever\n\
            --iface IFACE       network interface\n",
         ka9q_radio::VERSION
     );
+}
+
+/// Legal Opus frame durations in milliseconds.
+const LEGAL_PACKET_MS: [f64; 9] = [2.5, 5.0, 10.0, 20.0, 40.0, 60.0, 80.0, 100.0, 120.0];
+
+/// Convert a command-line bitrate exactly as C `opussend.c` does: anything
+/// below 6000 is assumed to be kb/s, then clamp to Opus' 510 kb/s ceiling.
+fn normalize_bitrate(requested: i32) -> i32 {
+    let mut bitrate = requested;
+    if bitrate < 6000 {
+        bitrate *= 1000;
+    }
+    bitrate.clamp(500, 510_000)
+}
+
+/// Validate a `--packet-ms` value against the frame durations Opus accepts.
+fn validate_packet_ms(ms: f64) -> Result<f64, String> {
+    if LEGAL_PACKET_MS
+        .iter()
+        .any(|&legal| (ms - legal).abs() < f64::EPSILON * 16.0)
+    {
+        Ok(ms)
+    } else {
+        Err(format!(
+            "opus packet time must be 2.5/5/10/20/40/60/80/100/120 ms, got {ms}"
+        ))
+    }
 }
 
 /// Simple linear resampler for the common Opus rates.
@@ -50,8 +78,11 @@ fn resample(input: &[f32], channels: usize, in_rate: u32, out_rate: u32) -> Vec<
 fn main() {
     let mut dest: SocketAddr = "239.0.0.1:5004".parse().unwrap();
     let mut ssrc = 0x4f50_5553;
-    let mut bitrate = 0i32;
-    let mut packet_ms = 20u32;
+    // C defaults to "32" kb/s, converted below.
+    let mut bitrate = 32i32;
+    let mut packet_ms = 20.0f64;
+    // C's opussend default: let Opus be routed.
+    let mut ttl = 10u8;
     let mut looping = false;
     let mut iface = None;
     let mut file: Option<PathBuf> = None;
@@ -83,8 +114,18 @@ fn main() {
                 ssrc = u32::from_str_radix(v.trim_start_matches("0x"), 16)
                     .unwrap_or_else(|_| v.parse().unwrap_or(ssrc));
             }
-            "--bitrate" => bitrate = need().parse().unwrap_or(0),
-            "--packet-ms" => packet_ms = need().parse().unwrap_or(20),
+            "--bitrate" => bitrate = need().parse().unwrap_or(bitrate),
+            "--packet-ms" | "-B" => {
+                let v = need();
+                match v.parse::<f64>() {
+                    Ok(ms) => packet_ms = ms,
+                    Err(_) => {
+                        eprintln!("opussend: invalid packet time {v}");
+                        exit(2);
+                    }
+                }
+            }
+            "-T" | "--ttl" => ttl = need().parse().unwrap_or(ttl),
             "--loop" => looping = true,
             "--iface" => iface = Some(need()),
             _ if a.starts_with('-') => {
@@ -94,6 +135,14 @@ fn main() {
             _ => file = Some(PathBuf::from(a)),
         }
     }
+    let packet_ms = match validate_packet_ms(packet_ms) {
+        Ok(ms) => ms,
+        Err(e) => {
+            eprintln!("opussend: {e}");
+            exit(2);
+        }
+    };
+    let bitrate = normalize_bitrate(bitrate);
     let Some(path) = file else {
         eprintln!("opussend: input file missing");
         exit(2);
@@ -118,7 +167,7 @@ fn main() {
         48000
     };
     let samples = resample(&raw, channels, in_rate, out_rate);
-    let frame_len = ((out_rate as f64 * packet_ms as f64 / 1000.0) as usize).max(1) * channels;
+    let frame_len = ((out_rate as f64 * packet_ms / 1000.0).round() as usize).max(1) * channels;
     let mut enc = OpusEncoder::new(
         out_rate,
         channels as u8,
@@ -133,7 +182,7 @@ fn main() {
         eprintln!("opussend: {e}");
         exit(1)
     });
-    let mut sender = UdpSender::new(dest, 0, true, iface.as_deref()).unwrap_or_else(|e| {
+    let sender = UdpSender::new(dest, ttl, true, iface.as_deref()).unwrap_or_else(|e| {
         eprintln!("opussend: {e}");
         exit(1)
     });
@@ -166,7 +215,7 @@ fn main() {
         }
         sent += 1;
         pos = end;
-        let target = start + Duration::from_micros(sent * packet_ms as u64 * 1000);
+        let target = start + Duration::from_secs_f64(sent as f64 * packet_ms / 1000.0);
         let now = Instant::now();
         if target > now {
             std::thread::sleep(target - now);
@@ -177,4 +226,41 @@ fn main() {
         "opussend: sent {sent} packets ({} Hz, {} ch, opus)",
         out_rate, channels
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrate_defaults_to_32k_and_uses_c_units() {
+        // C's default literal is 32, which becomes 32000 b/s.
+        assert_eq!(normalize_bitrate(32), 32_000);
+        assert_eq!(normalize_bitrate(32000), 32_000);
+        assert_eq!(normalize_bitrate(5999), 510_000);
+        assert_eq!(normalize_bitrate(6000), 6000);
+        // 510 kb/s cap, as in C.
+        assert_eq!(normalize_bitrate(511), 510_000);
+        assert_eq!(normalize_bitrate(600), 510_000);
+        assert_eq!(normalize_bitrate(1_000_000), 510_000);
+        // Never hand libopus a nonsensical zero bitrate.
+        assert_eq!(normalize_bitrate(0), 500);
+    }
+
+    #[test]
+    fn packet_ms_accepts_only_legal_opus_frames() {
+        for ms in [2.5, 5.0, 10.0, 20.0, 40.0, 60.0, 80.0, 100.0, 120.0] {
+            assert_eq!(validate_packet_ms(ms), Ok(ms));
+        }
+        for ms in [0.0, 1.0, 2.4, 3.0, 15.0, 30.0, 80.5, 121.0, -20.0] {
+            assert!(validate_packet_ms(ms).is_err(), "{ms} should be rejected");
+        }
+    }
+
+    #[test]
+    fn frame_length_tracks_packet_time() {
+        assert_eq!((48_000.0f64 * 2.5 / 1000.0).round() as usize, 120);
+        assert_eq!((48_000.0f64 * 120.0 / 1000.0).round() as usize, 5760);
+        assert_eq!((8_000.0f64 * 2.5 / 1000.0).round() as usize, 20);
+    }
 }
