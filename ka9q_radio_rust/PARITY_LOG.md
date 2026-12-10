@@ -78,6 +78,8 @@ Working rules for this pass:
 - `5cb8816` global TOS on sockets.
 - `2ecd2c5` control filter2/sweep/ISB options.
 - `df7875c` HDLC/AFSK/decoder/packetd parity.
+- `0f2f529` filter2 Kaiser beta.
+- `46d6ff4` control maxdelay/update options.
 
 ## Open items
 
