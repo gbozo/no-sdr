@@ -85,6 +85,7 @@ Working rules for this pass:
 - `87a9fc7` packetd RTCP/SAP, float WAV, metadump formatting.
 - `42dbaea` control port/polls/stream edge fixes.
 - `3324e89` monitor raw payload encoding.
+- `6e885ab` adaptive AFSK clock recovery + analytic filter.
 
 ## Open items
 
@@ -105,8 +106,9 @@ Working rules for this pass:
 5. Packetd now follows per-SSRC sessions, status-driven input joins and rate
    changes; RTCP/SAP/Avahi and name/TOS options remain.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
-   full reorder/resequence queues are not.  AFSK uses an equivalent 600-3000 Hz
-   bandpass, and native decoder results now persist to SQLite.
+   full reorder/resequence queues are not.  AFSK now uses Gardner-style clock
+   recovery and a 900-2500 Hz analytic filter; native decoder results persist
+   to SQLite.
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
    averaging clamps and full-span groups; it still reconstructs history from
    overlap-save blocks rather than a front-end raw-A/D ring.
