@@ -579,7 +579,15 @@ impl Radiod {
         }) {
             let half = self.source_rate / 2.0;
             let current = self.frontend.lock().unwrap().frequency;
-            if (f - current).abs() > half * 0.9 {
+            let (low, high) = self
+                .channels
+                .iter()
+                .find(|c| c.ssrc == ssrc)
+                .map(|c| (c.cfg.low, c.cfg.high))
+                .unwrap_or((-5000.0, 5000.0));
+            // Retune only when the requested channel would fall outside the
+            // front-end passband, like set_freq() in radio.c.
+            if f + (high as f64) > current + half || f + (low as f64) < current - half {
                 if let Ok(tx) = self.reader_cmd_tx() {
                     if let Ok(actual) = tune_source(&tx, f) {
                         self.frontend.lock().unwrap().frequency = actual;
