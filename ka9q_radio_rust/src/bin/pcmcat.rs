@@ -10,8 +10,7 @@ use std::process::{exit, Command, Stdio};
 
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
-use ka9q_radio::netaudio::{gap_silence, AudioStream};
-use ka9q_radio::util::f32_to_i16_sat;
+use ka9q_radio::netaudio::AudioStream;
 
 fn usage() {
     eprintln!(
@@ -150,25 +149,26 @@ fn main() {
                 }
                 if verbose > 1 {
                     eprintln!(
-                        "pcmcat: seq {} ts {} pt {} {} samples",
+                        "pcmcat: seq {} ts {} pt {} {} payload bytes",
                         pkt.sequence,
                         pkt.timestamp,
                         pkt.payload_type,
-                        pkt.samples.len()
+                        pkt.payload.len()
                     );
                 }
-                let be = byte_order
-                    .unwrap_or(matches!(stream.encoding, ka9q_radio::rtp::Encoding::S16Be));
-                if pkt.gap_samples > 0 {
-                    let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
-                    if verbose > 1 {
-                        eprintln!("pcmcat: padding {} gap samples", silence.len());
-                    }
-                    if !emit(&silence, &mut child, be) {
-                        return;
+                let mut payload = pkt.payload.clone();
+                if byte_order == Some(true) {
+                    // C's -b swaps 16-bit payloads; leave other formats alone.
+                    if matches!(
+                        stream.encoding,
+                        ka9q_radio::rtp::Encoding::S16Le | ka9q_radio::rtp::Encoding::S16Be
+                    ) {
+                        for pair in payload.chunks_exact_mut(2) {
+                            pair.swap(0, 1);
+                        }
                     }
                 }
-                if !emit(&pkt.samples, &mut child, be) {
+                if !emit_bytes(&payload, &mut child) {
                     return;
                 }
             }
@@ -182,35 +182,18 @@ fn main() {
     }
 }
 
-/// Write interleaved f32 samples as S16LE to the child or stdout.  Returns
-/// false when stdout is closed.
-fn emit(samples: &[f32], child: &mut Option<std::process::Child>, big_endian: bool) -> bool {
+/// Write the RTP payload unchanged to the child or stdout.
+fn emit_bytes(payload: &[u8], child: &mut Option<std::process::Child>) -> bool {
     if let Some(c) = child {
         if let Some(stdin) = &mut c.stdin {
-            for &s in samples {
-                let v = f32_to_i16_sat(s * 32768.0);
-                let b = if big_endian {
-                    v.to_be_bytes()
-                } else {
-                    v.to_le_bytes()
-                };
-                let _ = stdin.write_all(&b);
-            }
+            let _ = stdin.write_all(payload);
             let _ = stdin.flush();
         }
         true
     } else {
         let mut out = std::io::stdout().lock();
-        for &s in samples {
-            let v = f32_to_i16_sat(s * 32768.0);
-            let b = if big_endian {
-                v.to_be_bytes()
-            } else {
-                v.to_le_bytes()
-            };
-            if out.write_all(&b).is_err() {
-                return false;
-            }
+        if out.write_all(payload).is_err() {
+            return false;
         }
         let _ = out.flush();
         true

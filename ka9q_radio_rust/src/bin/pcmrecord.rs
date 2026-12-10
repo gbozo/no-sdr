@@ -815,6 +815,20 @@ fn run_files(stream: &mut AudioStream, opts: &Options, start: Instant, packets: 
                 }
                 let description = stream.frontend.description.clone();
                 let sender_ns = sender_time_ns(&pkt, status.as_ref());
+                // A payload/source change starts a new file instead of mixing
+                // formats inside one WAV/Ogg header.
+                if sessions.get(&pkt.ssrc).is_some_and(|s| {
+                    s.rate != pkt.rate.max(1)
+                        || s.channels != pkt.channels.max(1)
+                        || s.encoding != pkt.encoding
+                        || s.source != pkt.source
+                }) {
+                    if let Some(mut old) = sessions.remove(&pkt.ssrc) {
+                        if let Some(sink) = old.sink.take() {
+                            let _ = sink.finish();
+                        }
+                    }
+                }
                 let session = sessions.entry(pkt.ssrc).or_insert_with(|| {
                     let mut s = Session::new(&pkt, opts, status.as_ref(), sender_ns);
                     s.description = description.clone();

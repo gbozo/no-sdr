@@ -582,15 +582,24 @@ impl ChannelRuntime {
         };
         let audio_rate = match cfg.demod {
             DemodType::Wfm => WFM_OUTPUT_SAMPRATE,
-            DemodType::Spectrum => spectrum_nb.map(|(_, rate)| rate).unwrap_or(cfg.samprate),
+            DemodType::Spectrum => spectrum_nb.map(|(_, rate)| rate).unwrap_or(0),
             _ => cfg.samprate,
         };
         let (filter_low, filter_high) = match spectrum_nb {
             Some((_, rate)) => {
                 let m = (rate as f32 - 400.0).max(1.0) / 2.0;
+                // spectrum.c reports the real analysis band and two channels.
+                cfg.low = -m;
+                cfg.high = m;
+                cfg.channels = 2;
                 (-m, m)
             }
-            None => (cfg.low, cfg.high),
+            None => {
+                if cfg.demod == DemodType::Spectrum {
+                    cfg.channels = 2;
+                }
+                (cfg.low, cfg.high)
+            }
         };
         // Build filter2 first (if requested) so the main filter can be widened
         // into a roofing filter, exactly like set_channel_filter() in radio.c.
@@ -657,7 +666,7 @@ impl ChannelRuntime {
                 122
             };
         let opus_rate = 48_000;
-        let opus_channels = 2u8;
+        let opus_channels = cfg.channels.clamp(1, 2);
         let opus = if matches!(cfg.encoding, Encoding::Opus | Encoding::OpusVoip) {
             #[cfg(feature = "opus")]
             {
@@ -841,7 +850,17 @@ impl ChannelRuntime {
             self.rtp_primed = true;
         }
         // A zero RF frequency mutes the channel (modes.c/linear.c/fm.c).
-        if self.cfg.freq == 0.0 || self.cfg.demod == DemodType::Idle {
+        if self.cfg.freq == 0.0 {
+            self.output_power = 0.0;
+            self.silence = true;
+            // C still advances the RTP clock for a muted channel.
+            self.rtp.timestamp = self
+                .rtp
+                .timestamp
+                .wrapping_add(self.output_frames_per_block() as u32);
+            return Ok(None);
+        }
+        if self.cfg.demod == DemodType::Idle {
             self.output_power = 0.0;
             self.silence = true;
             return Ok(None);
@@ -1003,7 +1022,10 @@ impl ChannelRuntime {
         }
 
         if silent {
-            // C's mute path only advances the timestamp.
+            // Drop queued pre-squelch audio; C flushes the queue on mute so it
+            // cannot be emitted later at the wrong timestamp.
+            self.out_queue.clear();
+            self.queue_age = 0;
             let frames = (data.len() / channels) as u32;
             self.rtp.timestamp = self.rtp.timestamp.wrapping_add(frames);
             self.was_silent = true;

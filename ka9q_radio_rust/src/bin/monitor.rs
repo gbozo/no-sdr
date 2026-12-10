@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ka9q_radio::audio::WavWriter;
 use ka9q_radio::config::Dictionary;
+use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioStream};
 use ka9q_radio::util::f32_to_i16_sat;
 
@@ -84,6 +85,7 @@ fn usage() {
          \n\
            -s, --group NAME       radiod status group\n\
            -d, --data GROUP       audio multicast group (or config section with data=)\n\
+           --ssrc HEX             select one stream SSRC (default: latch first)\n\
            -c, --channel NAME     config section to read data= from\n\
            --iface IFACE          network interface\n\
            --rate HZ              fallback sample rate (default 48000)\n\
@@ -112,6 +114,7 @@ fn main() {
     let mut max_packets: Option<u64> = None;
     let mut config: Option<PathBuf> = None;
     let mut show_status = false;
+    let mut ssrc_filter: Option<u32> = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -131,6 +134,14 @@ fn main() {
                 exit(0);
             }
             "-s" | "--group" | "--status" => status = Some(need(&mut it)),
+            "--ssrc" => {
+                let v = need(&mut it);
+                ssrc_filter = parse_ssrc(&v);
+                if ssrc_filter.is_none() {
+                    eprintln!("monitor: invalid SSRC {v}");
+                    exit(2);
+                }
+            }
             "-d" | "--data" => data = Some(need(&mut it)),
             "-c" | "--channel" => section = Some(need(&mut it)),
             "--iface" => iface = Some(need(&mut it)),
@@ -216,6 +227,7 @@ fn main() {
     let start = Instant::now();
     let mut packets = 0u64;
     let mut bytes = 0u64;
+    let mut latched: Option<u32> = None;
     let mut last_report = Instant::now();
     loop {
         if let Some(d) = duration {
@@ -225,6 +237,19 @@ fn main() {
         }
         match stream.recv() {
             Ok(Some(pkt)) => {
+                // A data group can carry several channels; latch one SSRC so
+                // their audio is never interleaved into one sink.
+                if let Some(want) = ssrc_filter {
+                    if pkt.ssrc != want {
+                        continue;
+                    }
+                } else if let Some(want) = latched {
+                    if pkt.ssrc != want {
+                        continue;
+                    }
+                } else {
+                    latched = Some(pkt.ssrc);
+                }
                 packets += 1;
                 bytes += pkt.payload_len as u64;
                 // Fill network loss / sender discontinuities with silence so

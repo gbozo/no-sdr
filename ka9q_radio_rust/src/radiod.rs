@@ -26,11 +26,9 @@ use crate::pipeline::{
     ChannelRequest, SharedInput, SourceCommand,
 };
 use crate::rawdecoders::RawDecoders;
-use crate::status::{
-    encode_channel_status, encode_frontend_status, ChannelStatus, DemodType, FrontendStatus,
-};
+use crate::status::{encode_frontend_status, ChannelStatus, DemodType, FrontendStatus};
 use crate::util::power2dB;
-use crate::{Error, Result, DEFAULT_MCAST_PORT, PKTSIZE};
+use crate::{Error, Result, DEFAULT_STAT_PORT, PKTSIZE};
 
 /// Configuration for a radiod instance.
 #[derive(Debug, Clone)]
@@ -184,9 +182,9 @@ impl Radiod {
         frontend.if_power = 0.0;
 
         let status_spec = dict.get_string("global", "status", "radiod.local");
-        let status_addr = parse_dest(status_spec, DEFAULT_MCAST_PORT).or_else(|_| {
+        let status_addr = parse_dest(status_spec, DEFAULT_STAT_PORT).or_else(|_| {
             let ip = std::net::Ipv4Addr::from(make_maddr(status_spec));
-            Ok::<_, Error>(SocketAddr::new(ip.into(), DEFAULT_MCAST_PORT))
+            Ok::<_, Error>(SocketAddr::new(ip.into(), DEFAULT_STAT_PORT))
         })?;
         frontend.metadata_dest = Some(status_addr);
         let status_sender =
@@ -539,33 +537,35 @@ impl Radiod {
         }
     }
 
-    fn send_channel_snapshot(&self, index: usize, dest: SocketAddr, tag: u64) {
-        let mut status = self.channels[index].status.lock().unwrap().clone();
-        status.tag = tag;
-        let frontend = self.frontend.lock().unwrap().clone();
-        let packet = encode_channel_status(&frontend, &status);
-        if let Some(s) = &self.status_sender {
-            let _ = s.send_to(&packet, &dest);
-        }
-    }
-
     fn handle_command(&mut self, pkt: CommandPacket) -> Result<()> {
         if pkt.is_poll {
+            // Polls are serviced by the channel workers so they produce fresh
+            // spectrum/audio status and refresh the lifetime timer, as C does.
             match pkt.ssrc {
-                0 => self.send_frontend_status(Some(pkt.source)),
+                0 => self.send_frontend_status(None),
                 0xffff_ffff => {
-                    for i in 0..self.channels.len() {
-                        self.send_channel_snapshot(i, pkt.source, pkt.tag);
+                    for ch in &self.channels {
+                        if let Some(tx) = &ch.cmd_tx {
+                            let _ = tx.send(ChannelRequest {
+                                tag: pkt.tag,
+                                commands: Vec::new(),
+                                reply: Some(pkt.source),
+                            });
+                        }
                     }
-                    self.send_frontend_status(Some(pkt.source));
+                    self.send_frontend_status(None);
                 }
                 ssrc => {
-                    if let Some(i) = self.channels.iter().position(|c| c.ssrc == ssrc) {
-                        self.send_channel_snapshot(i, pkt.source, pkt.tag);
-                    } else {
+                    if !self.channels.iter().any(|c| c.ssrc == ssrc) {
                         self.create_dynamic(pkt.ssrc, &pkt)?;
-                        if let Some(i) = self.channels.iter().position(|c| c.ssrc == ssrc) {
-                            self.send_channel_snapshot(i, pkt.source, pkt.tag);
+                    }
+                    if let Some(ch) = self.channels.iter().find(|c| c.ssrc == ssrc) {
+                        if let Some(tx) = &ch.cmd_tx {
+                            let _ = tx.send(ChannelRequest {
+                                tag: pkt.tag,
+                                commands: Vec::new(),
+                                reply: Some(pkt.source),
+                            });
                         }
                     }
                 }
@@ -599,7 +599,8 @@ impl Radiod {
             ChannelCommand::SetFrequency(f) => Some(*f),
             _ => None,
         }) {
-            let half = self.source_rate / 2.0;
+            let half = self.source_rate * self.frontend_cfg.if_fraction as f64;
+            let fudge = 1000.0;
             let current = self.frontend.lock().unwrap().frequency;
             let (low, high) = self
                 .channels
@@ -609,7 +610,9 @@ impl Radiod {
                 .unwrap_or((-5000.0, 5000.0));
             // Retune only when the requested channel would fall outside the
             // front-end passband, like set_freq() in radio.c.
-            if f + (high as f64) > current + half || f + (low as f64) < current - half {
+            if f + (high as f64) > current + half - fudge
+                || f + (low as f64) < current - half + fudge
+            {
                 if let Ok(tx) = self.reader_cmd_tx() {
                     if let Ok(actual) = tune_source(&tx, f) {
                         self.frontend.lock().unwrap().frequency = actual;

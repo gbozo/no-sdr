@@ -729,13 +729,20 @@ impl LinearResampler {
                 * self.out_ch,
         );
         while self.pos < in_frames as f64 {
-            let i0 = self.pos.floor() as usize;
+            let i0 = self.pos.floor() as i64;
             let frac = (self.pos - i0 as f64) as f32;
-            let i0 = i0.min(in_frames - 1);
-            let i1 = (i0 + 1).min(in_frames - 1);
             let sample = |ch: usize| -> f32 {
-                let a = input[i0 * self.in_ch + ch.min(self.in_ch - 1)];
-                let b = input[i1 * self.in_ch + ch.min(self.in_ch - 1)];
+                let ch = ch.min(self.in_ch - 1);
+                let frame = |idx: i64| -> f32 {
+                    if idx < 0 {
+                        self.last[ch]
+                    } else {
+                        let idx = (idx as usize).min(in_frames - 1);
+                        input[idx * self.in_ch + ch]
+                    }
+                };
+                let a = frame(i0);
+                let b = frame(i0 + 1);
                 a + (b - a) * frac
             };
             if self.out_ch == 1 {
