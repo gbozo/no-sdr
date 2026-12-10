@@ -345,18 +345,17 @@ impl Radiod {
             if cfg.disable {
                 continue;
             }
-            let (fe_freq, fe_rate) = {
-                let fe = self.frontend.lock().unwrap();
-                (fe.frequency, fe.samprate)
-            };
+            let fe_rate = self.frontend.lock().unwrap().samprate;
             // modes.c ignores a channel rate above the front-end rate and
             // keeps the template/default value.
             if cfg.samprate as f64 > fe_rate {
                 cfg.samprate = self.template.samprate;
             }
-            let mut freqs = section_frequencies(sec);
+            let freqs = section_frequencies(sec);
             if freqs.is_empty() {
-                freqs.push((cfg.freq.max(fe_freq), 0.0));
+                // radio.c starts no channel when a section has no frequency
+                // table, even if it has a preset/mode/data key.
+                continue;
             }
             // All frequencies expanded from one section share the section's
             // multicast destination (modes.c); only the SSRC differs.
@@ -647,6 +646,7 @@ impl Radiod {
                 }
             }
         }
+        cfg.apply_demod_defaults();
         if cfg.dest.is_none() {
             cfg.data = Some(format!("ssrc-{ssrc:08x}.local"));
             cfg.resolve_dest(crate::DEFAULT_RTP_PORT);
