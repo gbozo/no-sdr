@@ -1317,6 +1317,12 @@ impl ChannelRuntime {
             },
             output_channels: if self.opus.is_some() {
                 self.opus_channels as i32
+            } else if let Demod::Spectrum(s) = &self.demod {
+                if s.is_narrowband() {
+                    2
+                } else {
+                    0 // C wideband spectrum has no audio stream
+                }
             } else {
                 self.demod_channels() as i32
             },
