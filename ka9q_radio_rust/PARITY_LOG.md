@@ -71,14 +71,21 @@ Working rules for this pass:
 - `f9c84e8` RDS RT+ slicing + basic TMC.
 - `f00ef83` pcmrecord default Ogg/exact raw/exec substitutions.
 - `de47b64` spectrum base/step commands.
+- `343c84d` status/RTP/RTCP wire parity.
+- `e1f455b` remaining front-end attenuation controls.
+- `2caad60` Opus reset after silence.
+- `210a41b` config/global/preset completeness + beam weights.
+- `5cb8816` global TOS on sockets.
+- `2ecd2c5` control filter2/sweep/ISB options.
 
 ## Open items
 
 1. RDS: EON variants, ODA routing, AF Method B/region tables, RT+ slicing
    and basic TMC are in; event/location tables, TMC encryption, RDS2/UCS-2
    and wire/standalone `rdsd` remain.
-2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
-   parsed; `advertise`/`dns` parsed but not consumed.
+2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
+   not used by the single-input filter, and `advertise`/`dns`/`static` have no
+   Avahi consumer.
 3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls with
    packet GPS time and compact/line TLV output; pcmrecord has per-SSRC files,
    status naming, segmentation, raw mode, filters, timeout and `auxi`.
@@ -95,5 +102,6 @@ Working rules for this pass:
    averaging clamps and full-span groups; it still reconstructs history from
    overlap-save blocks rather than a front-end raw-A/D ring.
 8. Real-input filter bin selection, RTP epoch and static startup LO now
-   match C; RDS remains in-process (no standalone rdsd/wire status).
+   match C; status/RTP/RTCP wire parity is current.  RDS remains in-process
+   (no standalone rdsd/wire status).
 9. Tests: expand parity-focused coverage for config expansion and tools.
