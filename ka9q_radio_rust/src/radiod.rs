@@ -180,6 +180,9 @@ pub struct Radiod {
     rtcp: bool,
     sap: bool,
     hostname: Arc<String>,
+    advertise: bool,
+    static_avahi: bool,
+    avahi: Vec<crate::report::AvahiAdvertisement>,
     prio: i32,
     affinity_cpus: Vec<usize>,
     next_cpu: usize,
@@ -313,6 +316,8 @@ impl Radiod {
             .map(crate::config::parse_bool)
             .unwrap_or(false);
         let hostname = Arc::new(local_hostname());
+        let advertise = dict.get_bool("global", "advertise", true);
+        let static_avahi = dict.get_bool("global", "static", false);
         // Only opt-in: a realtime priority can starve the machine if the user
         // did not intend it.  C defaults channels to priority 1, but that
         // requires SCHED_FIFO privileges anyway.
@@ -362,6 +367,9 @@ impl Radiod {
             rtcp,
             sap,
             hostname,
+            advertise,
+            static_avahi,
+            avahi: Vec::new(),
             prio,
             affinity_cpus,
             next_cpu: 0,
@@ -388,6 +396,7 @@ impl Radiod {
             eprintln!("pre-warmed {n} FFT plans");
         }
         radiod.start_control()?;
+        radiod.publish_services();
         Ok(radiod)
     }
 
@@ -613,6 +622,59 @@ impl Radiod {
                 demod: c.cfg.demod,
             })
             .collect()
+    }
+
+    /// Best-effort Avahi/DNS-SD advertisements, matching avahi_start() in C.
+    fn publish_services(&mut self) {
+        if !self.advertise {
+            return;
+        }
+        use crate::report::{publish_avahi, AvahiService, KA9Q_CTL_SERVICE, KA9Q_RADIO_SERVICE};
+        let dns_name = format!("{}.local", self.hostname);
+        let mut ads = Vec::new();
+        let control_name = self
+            .dict
+            .get_string("global", "status", "radiod")
+            .to_string();
+        let control_txt = vec!["TTL=0".to_string()];
+        let control = AvahiService {
+            name: &control_name,
+            service_type: KA9Q_CTL_SERVICE,
+            port: self.status_addr.port(),
+            dns_name: &dns_name,
+            address: None,
+            txt: &control_txt,
+        };
+        if let Ok(a) = publish_avahi(&control, self.static_avahi) {
+            ads.push(a);
+        }
+        for ch in &self.channels {
+            if !ch.cfg.advertise {
+                continue;
+            }
+            let Some(dest) = ch.cfg.dest else { continue };
+            let service_type = if matches!(
+                ch.cfg.encoding,
+                crate::rtp::Encoding::Opus | crate::rtp::Encoding::OpusVoip
+            ) {
+                "_opus._udp"
+            } else {
+                KA9Q_RADIO_SERVICE
+            };
+            let txt = vec![format!("TTL={}", ch.cfg.ttl)];
+            let service = AvahiService {
+                name: &ch.cfg.name,
+                service_type,
+                port: dest.port(),
+                dns_name: &dns_name,
+                address: None,
+                txt: &txt,
+            };
+            if let Ok(a) = publish_avahi(&service, self.static_avahi) {
+                ads.push(a);
+            }
+        }
+        self.avahi.extend(ads);
     }
 
     fn send_frontend_status(&self, dest: Option<SocketAddr>) {
