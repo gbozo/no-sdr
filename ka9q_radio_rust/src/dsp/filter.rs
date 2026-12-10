@@ -423,21 +423,25 @@ impl FilterOutput {
     fn select_and_ifft(&mut self, frame: &InputFrame) {
         let n_out = self.out_points;
         let n_in = frame.points as i64;
-        let start = self.shift as i64 - (n_out as i64) / 2;
-        let half = n_out / 2;
-        // Match filter.c's complex->complex case: bin indexes outside the
-        // master spectrum are zero, not wrapped (important when a channel
-        // interpolates to a rate higher than the front end).
-        let lo = -(n_in / 2);
-        let hi = lo + n_in;
-        for i in 0..n_out {
-            let q = start + i as i64;
-            let dst = (i + half) % n_out;
-            if q < lo || q >= hi {
-                self.work[dst] = Complex32::new(0.0, 0.0);
-            } else {
-                let src = if q < 0 { q + n_in } else { q };
-                self.work[dst] = frame.spectrum[src as usize] * self.response[dst];
+        if self.input_real {
+            self.select_real_bins(frame);
+        } else {
+            let start = self.shift as i64 - (n_out as i64) / 2;
+            let half = n_out / 2;
+            // Match filter.c's complex->complex case: bin indexes outside the
+            // master spectrum are zero, not wrapped (important when a channel
+            // interpolates to a rate higher than the front end).
+            let lo = -(n_in / 2);
+            let hi = lo + n_in;
+            for i in 0..n_out {
+                let q = start + i as i64;
+                let dst = (i + half) % n_out;
+                if q < lo || q >= hi {
+                    self.work[dst] = Complex32::new(0.0, 0.0);
+                } else {
+                    let src = if q < 0 { q + n_in } else { q };
+                    self.work[dst] = frame.spectrum[src as usize] * self.response[dst];
+                }
             }
         }
         // Independent sideband: unpack LSB and USB into I and Q.  This is the
@@ -462,6 +466,53 @@ impl FilterOutput {
             self.work[nyq] = Complex32::new(0.0, 0.0);
         }
         self.plan.inverse(&mut self.work);
+    }
+
+    /// filter.c real->complex bin selection.  Real inputs carry Hermitian
+    /// symmetry; the inverted case (negative shift) reads the negative half
+    /// backwards and conjugates it.  Channels crossing input DC are blanked.
+    fn select_real_bins(&mut self, frame: &InputFrame) {
+        let n_out = self.out_points as i64;
+        let n_in = frame.points as i64;
+        let inverted = self.shift < 0;
+        let lo = if inverted { 1 - n_in } else { 0 };
+        let hi = if inverted { 1 } else { n_in };
+        let mut wp = ((n_out + 1) / 2) as usize;
+        if wp as i64 == n_out {
+            wp = 0;
+        }
+        let mut q = self.shift as i64 - n_out / 2;
+        let mut remaining = n_out as usize;
+        while remaining > 0 {
+            let mut count = ((n_out as usize - wp).min(remaining)) as i64;
+            if q < lo {
+                count = count.min(lo - q);
+                for i in 0..count as usize {
+                    self.work[(wp + i) % self.out_points] = Complex32::new(0.0, 0.0);
+                }
+            } else if q >= hi {
+                for i in 0..count as usize {
+                    self.work[(wp + i) % self.out_points] = Complex32::new(0.0, 0.0);
+                }
+            } else {
+                count = count.min(hi - q);
+                for i in 0..count as usize {
+                    let dst = (wp + i) % self.out_points;
+                    let v = if inverted {
+                        frame.spectrum[(-q - i as i64) as usize].conj()
+                    } else {
+                        frame.spectrum[(q + i as i64) as usize]
+                    };
+                    self.work[dst] = v * self.response[dst];
+                }
+            }
+            q += count;
+            remaining -= count as usize;
+            wp = (wp + count as usize) % self.out_points;
+            if count == 0 {
+                break;
+            }
+        }
     }
 
     /// Apply the fine-tuning NCO and per-block phase correction, matching
@@ -651,8 +702,10 @@ mod tests {
         };
         let complex = measure(false);
         let real = measure(true);
+        // A real front end selects one Hermitian half and applies +3 dB; the
+        // complex reference here sees both halves, so total power matches.
         assert!(
-            (real / complex - std::f32::consts::SQRT_2).abs() < 0.01,
+            (real / complex - 1.0).abs() < 0.02,
             "ratio={}",
             real / complex
         );
