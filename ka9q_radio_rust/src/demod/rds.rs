@@ -9,8 +9,12 @@
 //! region-1/3 9 kHz and region-2 10 kHz LF/MF code tables), decoder
 //! identification bits, the 4A clock group and the 3A Open Data Application
 //! registry.  AF lists and ODA registrations persist across group cycles and
-//! expire when they are no longer refreshed.  RadioText Plus (RT+) tags are
-//! decoded from their ODA group.
+//! expire when they are no longer refreshed, either by RDS group count or,
+//! when a wall-clock source is injected, by elapsed time.  RadioText Plus
+//! (RT+) tags are decoded from their ODA group and can be resolved against
+//! the current RadioText message, and the basic Alert-C fields of TMC group
+//! 8A are decoded (event, location, extent, direction, diversion and
+//! duration/persistence) with multi-group optional-content framing.
 //!
 //! Group sync follows the block offset words rather than assuming a group
 //! always starts at block A.  Every block is checked individually, short
@@ -45,10 +49,22 @@ const AF_EXPIRY_GROUPS: u64 = 2_000;
 /// ODA registrations older than this many RDS groups are considered stale
 /// (about seven minutes at 11.4 groups/s).
 const ODA_EXPIRY_GROUPS: u64 = 5_000;
+/// AF age in milliseconds used when a wall-clock source is injected.  It
+/// matches the group-count fallback (about three minutes).
+const AF_EXPIRY_MS: u64 = 180_000;
+/// ODA age in milliseconds used when a wall-clock source is injected.  It
+/// matches the group-count fallback (about seven minutes).
+const ODA_EXPIRY_MS: u64 = 420_000;
 /// Group type code for 3A (applications identification for ODA).
 const GROUP_3A: u8 = 6;
+/// Group type code for 8A, the group TMC (Alert-C) is normally carried in.
+const GROUP_8A: u8 = 16;
+/// Longest TMC multi-group message the standard allows (two to five groups).
+const MAX_TMC_GROUPS: usize = 5;
 /// Open Data Application identification for RadioText Plus (RT+).
 pub const ODA_RT_PLUS: u16 = 0x4bd7;
+/// Open Data Application identification for RDS-TMC (Alert-C).
+pub const ODA_TMC: u16 = 0xcd46;
 
 /// Generator polynomial x^10 + x^8 + x^7 + x^5 + x^4 + x^3 + 1.
 const POLY: u32 = 0x5B9;
@@ -239,6 +255,11 @@ pub struct RdsData {
     /// Latest RadioText Plus (RT+) tags from an ODA group registered to
     /// [`ODA_RT_PLUS`].
     pub rt_plus: Option<RtPlus>,
+    /// Last TMC (Alert-C) user message decoded from group 8A.
+    pub tmc: Option<TmcMessage>,
+    /// Optional-content fields from the most recently completed TMC
+    /// multi-group message.
+    pub tmc_fields: Vec<TmcField>,
     pub synced: bool,
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
@@ -424,6 +445,30 @@ impl RdsData {
     pub fn oda_app_for(&self, group: u8) -> Option<u16> {
         self.oda_entry(group).map(|entry| entry.app_id)
     }
+
+    /// Resolve the latest RT+ tags against the current RadioText message.
+    /// Returns an empty list when no tags are present or no ODA group is
+    /// registered to RT+.  Tags that do not fit the current text are
+    /// reported with [`RtPlusElement::text`] set to `None`.
+    pub fn rt_plus_tags(&self) -> Vec<RtPlusElement> {
+        self.rt_plus
+            .map(|tags| tags.tagged(&self.rt))
+            .unwrap_or_default()
+    }
+
+    /// First RT+ tag of a given content type that is valid for the current
+    /// RadioText.
+    pub fn rt_plus_tag_text(&self, content_type: u8) -> Option<String> {
+        self.rt_plus_tags()
+            .into_iter()
+            .find(|element| element.content_type == content_type && element.is_valid())
+            .and_then(|element| element.text)
+    }
+
+    /// TMC application registered on group 8A, if any.
+    pub fn tmc_app(&self) -> Option<u16> {
+        self.oda_app_for(GROUP_8A)
+    }
 }
 
 /// Decode FM-only AF codes (EON mapped lists are always FM).
@@ -584,11 +629,89 @@ impl OdaPayload {
     }
 }
 
+/// RadioText Plus content type names, indexed by the 6-bit content type
+/// (RDS Forum R06/040_1, 2006-07-21).  Content type 0 is the RT+ dummy class.
+pub const RT_PLUS_CONTENT_TYPES: [&str; 64] = [
+    "dummy_class",
+    "item.title",
+    "item.album",
+    "item.tracknumber",
+    "item.artist",
+    "item.composition",
+    "item.movement",
+    "item.conductor",
+    "item.composer",
+    "item.band",
+    "item.comment",
+    "item.genre",
+    "info.news",
+    "info.news.local",
+    "info.stockmarket",
+    "info.sport",
+    "info.lottery",
+    "info.horoscope",
+    "info.daily_diversion",
+    "info.health",
+    "info.event",
+    "info.scene",
+    "info.cinema",
+    "info.tv",
+    "info.date_time",
+    "info.weather",
+    "info.traffic",
+    "info.alarm",
+    "info.advertisement",
+    "info.url",
+    "info.other",
+    "stationname.short",
+    "stationname.long",
+    "programme.now",
+    "programme.next",
+    "programme.part",
+    "programme.host",
+    "programme.editorial_staff",
+    "programme.frequency",
+    "programme.homepage",
+    "programme.subchannel",
+    "phone.hotline",
+    "phone.studio",
+    "phone.other",
+    "sms.studio",
+    "sms.other",
+    "email.hotline",
+    "email.studio",
+    "email.other",
+    "mms.other",
+    "chat",
+    "chat.centre",
+    "vote.question",
+    "vote.centre",
+    "unknown",
+    "unknown",
+    "unknown",
+    "unknown",
+    "unknown",
+    "place",
+    "appointment",
+    "identifier",
+    "purchase",
+    "get_data",
+];
+
+/// Name of a RadioText Plus content type, or `"unknown"` outside the
+/// assigned range.
+pub fn rt_plus_content_type_name(content_type: u8) -> &'static str {
+    RT_PLUS_CONTENT_TYPES
+        .get(content_type as usize)
+        .copied()
+        .unwrap_or("unknown")
+}
+
 /// One RadioText Plus tag: a content type plus the start and length markers
 /// pointing into the current RadioText message.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RtPlusTag {
-    /// RT+ content type (1 = item title, 2 = item artist, ...).
+    /// RT+ content type (1 = item title, 2 = item album, ...).
     pub content_type: u8,
     /// Zero-based character position of the first tagged character.
     pub start: u8,
@@ -607,6 +730,60 @@ impl RtPlusTag {
         let start = self.start as usize;
         start..start + self.char_count() as usize
     }
+
+    /// Name of this tag's content type.
+    pub fn content_type_name(self) -> &'static str {
+        rt_plus_content_type_name(self.content_type)
+    }
+
+    /// True when the tag's range lies inside `radio_text`.  Markers count
+    /// RadioText characters, not bytes, so this compares character counts.
+    pub fn fits(self, radio_text: &str) -> bool {
+        self.start as usize + self.char_count() as usize <= radio_text.chars().count()
+    }
+
+    /// Tagged slice of `radio_text`, or `None` when the range does not fit
+    /// the current message.  A tag that arrives before the matching
+    /// RadioText segment (or after the text changed) is simply unavailable
+    /// rather than truncated to a wrong string.
+    pub fn text<'a>(self, radio_text: &'a str) -> Option<&'a str> {
+        if !self.fits(radio_text) {
+            return None;
+        }
+        let start = self.start as usize;
+        let end = start + self.char_count() as usize;
+        let begin = radio_text.char_indices().nth(start).map(|(i, _)| i)?;
+        let stop = radio_text
+            .char_indices()
+            .nth(end)
+            .map(|(i, _)| i)
+            .unwrap_or(radio_text.len());
+        Some(&radio_text[begin..stop])
+    }
+}
+
+/// A RadioText Plus tag resolved against a RadioText message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtPlusElement {
+    pub content_type: u8,
+    /// Name of the content type (for example `item.title`).
+    pub content_type_name: &'static str,
+    /// Zero-based character position of the first tagged character.
+    pub start: u8,
+    /// Additional length marker; the element spans `length + 1` characters.
+    pub length: u8,
+    /// Character range within the RadioText string.
+    pub range: std::ops::Range<usize>,
+    /// Tagged characters, or `None` when the tag is not valid for the
+    /// current RadioText.
+    pub text: Option<String>,
+}
+
+impl RtPlusElement {
+    /// True when the tag range was inside the RadioText message.
+    pub fn is_valid(&self) -> bool {
+        self.text.is_some()
+    }
 }
 
 /// RadioText Plus (RT+) tagging information from one ODA group.
@@ -619,6 +796,167 @@ pub struct RtPlus {
     /// Up to two tags; a dummy (content type 0) entry is `None`.
     pub tags: [Option<RtPlusTag>; 2],
 }
+
+impl RtPlus {
+    /// Resolve the tags against `radio_text`.  Tags that do not fit the
+    /// current text are still returned (so callers can see the raw marker),
+    /// with [`RtPlusElement::text`] set to `None`.
+    pub fn tagged(&self, radio_text: &str) -> Vec<RtPlusElement> {
+        self.tags
+            .iter()
+            .flatten()
+            .map(|&tag| RtPlusElement {
+                content_type: tag.content_type,
+                content_type_name: tag.content_type_name(),
+                start: tag.start,
+                length: tag.length,
+                range: tag.range(),
+                text: tag.text(radio_text).map(str::to_string),
+            })
+            .collect()
+    }
+}
+
+/// Direction a TMC event applies to relative to the location's positive
+/// direction.  The transmitted bit is 0 for the positive and 1 for the
+/// negative direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TmcDirection {
+    #[default]
+    Positive,
+    Negative,
+}
+
+impl TmcDirection {
+    pub fn is_negative(self) -> bool {
+        matches!(self, TmcDirection::Negative)
+    }
+}
+
+/// One TMC (Alert-C) user message decoded from group 8A.
+///
+/// Only the basic single-group fields are decoded; the event and location
+/// codes are exposed as numbers because their meaning comes from the
+/// broadcaster's event and location tables.  Multi-group messages are framed
+/// and their optional-content fields collected, but the individual optional
+/// values are not translated.  ALERT-C has no separate urgency bit: urgency
+/// is carried by the event code's update class (ISO 14819-2), so it is left
+/// to the consumer's event table.
+///
+/// Field layout (ISO 14819-1): the five low bits of block B are T (bit 4,
+/// 0 = user message, 1 = tuning information), F (bit 3, 1 = single group) and
+/// DP (bits 2..0, duration/persistence or continuity index).  In a
+/// single-group message block C is D (bit 15, diversion advice), direction
+/// (bit 14), extent (bits 13..11) and the 11-bit event code (bits 10..0);
+/// block D is the 16-bit location code.  In a multi-group message the first
+/// group has the same basic layout with bit 15 used as the first-group flag,
+/// and later groups replace block C with framing flags, a 2-bit group
+/// sequence indicator and 28 bits of free-format data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TmcMessage {
+    /// The 37 application bits (block B low bits, block C, block D).
+    pub raw: u64,
+    /// T bit: true for a tuning-information group rather than a user message.
+    pub tuning_information: bool,
+    /// F bit: true for a single-group message, false for a multi-group one.
+    pub single_group: bool,
+    /// DP field: duration/persistence for a single-group message, or the
+    /// continuity index for the groups of a multi-group message.
+    pub duration_persistence: u8,
+    /// D bit for a single-group message: true when a diversion is
+    /// recommended.  In the first group of a multi-group message this bit is
+    /// the first-group flag instead, so it is reported as false there.
+    pub diversion: bool,
+    pub direction: TmcDirection,
+    /// Number of location-table segments the event extends over, minus one.
+    pub extent: u8,
+    /// 11-bit ALERT-C event code (ISO 14819-2).
+    pub event: u16,
+    /// 16-bit location code (ISO 14819-3).
+    pub location: u16,
+}
+
+impl TmcMessage {
+    pub fn is_multi_group(&self) -> bool {
+        !self.single_group
+    }
+
+    /// Continuity index shared by the groups of a multi-group message.
+    pub fn continuity_index(&self) -> u8 {
+        self.duration_persistence
+    }
+
+    /// Human-readable duration/persistence code.  The three-bit DP field is
+    /// exposed raw as [`TmcMessage::duration_persistence`]; this table is the
+    /// commonly used duration interpretation and treats code 7 as the
+    /// open-ended "rest of the day" value.
+    pub fn duration_name(&self) -> &'static str {
+        const NAMES: [&str; 8] = [
+            "no duration given",
+            "15 minutes",
+            "30 minutes",
+            "1 hour",
+            "2 hours",
+            "3 hours",
+            "4 hours",
+            "rest of the day",
+        ];
+        NAMES
+            .get(self.duration_persistence as usize)
+            .copied()
+            .unwrap_or("unknown")
+    }
+
+    /// Duration in minutes when the DP field codes a fixed duration
+    /// (codes 1..=6).  Code 0 and the open-ended code 7 have no fixed value.
+    pub fn duration_minutes(&self) -> Option<u32> {
+        match self.duration_persistence {
+            0 => None,
+            dp @ 1..=6 => Some(match dp {
+                1 => 15,
+                2 => 30,
+                3 => 60,
+                4 => 120,
+                5 => 180,
+                _ => 240,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Optional-content field from a TMC multi-group message: a four-bit label
+/// and the value it carries.  Labels and lengths follow the ISO 14819-1
+/// optional-content table; values are not translated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmcField {
+    pub label: u8,
+    /// Name of the field label (for example `Length of route affected`).
+    pub name: &'static str,
+    pub value: u32,
+}
+
+/// Length in bits of each TMC optional-content label (ISO 14819-1).
+const TMC_FIELD_LENGTHS: [u8; 16] = [3, 3, 5, 5, 5, 8, 8, 8, 8, 11, 16, 16, 16, 16, 0, 0];
+/// Names of the TMC optional-content labels, indexed by label.
+const TMC_FIELD_NAMES: [&str; 16] = [
+    "Duration",
+    "Control code",
+    "Length of route affected",
+    "Speed limit advice",
+    "Quantifier",
+    "Quantifier",
+    "Supplementary information code",
+    "Explicit start time",
+    "Explicit stop time",
+    "Additional event",
+    "Detailed diversion instructions",
+    "Destination",
+    "Reserved for future use",
+    "Cross linkage",
+    "Separator",
+    "Reserved for future use",
+];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RdsClock {
@@ -853,6 +1191,15 @@ struct EonState {
     broadcaster_data: Option<u16>,
 }
 
+/// An open TMC multi-group message.
+#[derive(Clone, Default)]
+struct TmcPending {
+    continuity_index: u8,
+    /// Free-format payloads received so far, in reception order, with the
+    /// group sequence indicator each was received under.
+    groups: Vec<(u8, u32)>,
+}
+
 struct Pipeline {
     acc: f64,
     phase: f64,
@@ -883,6 +1230,14 @@ struct Pipeline {
     af_cycle_open: bool,
     /// Last 3A registration for each ODA group, in RDS groups.
     oda_last_group: HashMap<u8, u64>,
+    /// Last 3A registration for each ODA group, in wall-clock milliseconds.
+    oda_last_ms: HashMap<u8, u64>,
+    /// Per-code wall-clock time base for AF expiry.
+    af_seen_ms: HashMap<AfCode, u64>,
+    /// Injected wall-clock time in milliseconds, when a source is available.
+    now_ms: Option<u64>,
+    /// Open TMC multi-group message, if a first group has been seen.
+    tmc_pending: Option<TmcPending>,
     missing_pi: u8,
 }
 
@@ -917,6 +1272,10 @@ impl Pipeline {
             af_cycle: 0,
             af_cycle_open: false,
             oda_last_group: HashMap::new(),
+            oda_last_ms: HashMap::new(),
+            af_seen_ms: HashMap::new(),
+            now_ms: None,
+            tmc_pending: None,
             missing_pi: 0,
         }
     }
@@ -975,9 +1334,19 @@ impl Pipeline {
         self.data.eon.clear();
         self.data.oda.clear();
         self.oda_last_group.clear();
+        self.oda_last_ms.clear();
         self.data.rt_plus = None;
+        self.data.tmc = None;
+        self.data.tmc_fields.clear();
+        self.tmc_pending = None;
         self.data.clock = None;
         self.missing_pi = 0;
+    }
+
+    /// Inject the current wall-clock time in milliseconds.  When set, AF and
+    /// ODA entries expire by elapsed time instead of by RDS group count.
+    fn set_now_ms(&mut self, now_ms: Option<u64>) {
+        self.now_ms = now_ms;
     }
 
     fn set_tuned_frequency_mhz(&mut self, mhz: Option<f32>) {
@@ -995,22 +1364,31 @@ impl Pipeline {
     fn prune_af(&mut self) {
         let group = self.group_count;
         let cycle = self.af_cycle;
+        let now = self.now_ms;
         {
             let seen_group = &self.af_seen_group;
             let seen_cycle = &self.af_seen_cycle;
+            let seen_ms = &self.af_seen_ms;
             self.data.af.retain(|code| {
-                let fresh_group = seen_group
-                    .get(code)
-                    .map_or(true, |&at| group.saturating_sub(at) < AF_EXPIRY_GROUPS);
+                // With an injected clock, elapsed time replaces the group
+                // count; either way a list cycle that omits a code also ages
+                // it out.
+                let fresh_age = match (now, seen_ms.get(code)) {
+                    (Some(now), Some(&at)) => now.saturating_sub(at) < AF_EXPIRY_MS,
+                    _ => seen_group
+                        .get(code)
+                        .map_or(true, |&at| group.saturating_sub(at) < AF_EXPIRY_GROUPS),
+                };
                 let fresh_cycle = seen_cycle
                     .get(code)
                     .map_or(true, |&at| cycle.saturating_sub(at) < AF_EXPIRY_CYCLES);
-                fresh_group && fresh_cycle
+                fresh_age && fresh_cycle
             });
         }
         let present: HashSet<AfCode> = self.data.af.iter().copied().collect();
         self.af_seen_group.retain(|code, _| present.contains(code));
         self.af_seen_cycle.retain(|code, _| present.contains(code));
+        self.af_seen_ms.retain(|code, _| present.contains(code));
         let live: HashSet<AfCode> = self
             .af_pending
             .iter()
@@ -1023,14 +1401,19 @@ impl Pipeline {
     /// Drop ODA registrations that have not been refreshed in time.
     fn prune_oda(&mut self) {
         let group = self.group_count;
+        let now = self.now_ms;
         let seen = &self.oda_last_group;
-        self.data.oda.retain(|entry| {
-            seen.get(&entry.group)
-                .map_or(true, |&at| group.saturating_sub(at) < ODA_EXPIRY_GROUPS)
+        let seen_ms = &self.oda_last_ms;
+        self.data.oda.retain(|entry| match (now, seen_ms.get(&entry.group)) {
+            (Some(now), Some(&at)) => now.saturating_sub(at) < ODA_EXPIRY_MS,
+            _ => seen
+                .get(&entry.group)
+                .map_or(true, |&at| group.saturating_sub(at) < ODA_EXPIRY_GROUPS),
         });
         let present: HashSet<u8> = self.data.oda.iter().map(|entry| entry.group).collect();
         self.oda_last_group
             .retain(|group, _| present.contains(group));
+        self.oda_last_ms.retain(|group, _| present.contains(group));
         self.clear_rt_plus_if_unregistered();
     }
 
@@ -1044,6 +1427,7 @@ impl Pipeline {
         self.af_pending.clear();
         self.af_seen_group.clear();
         self.af_seen_cycle.clear();
+        self.af_seen_ms.clear();
         self.af_cycle_codes.clear();
         self.af_cycle = 0;
         self.af_cycle_open = false;
@@ -1054,6 +1438,9 @@ impl Pipeline {
         let cycle = self.af_cycle;
         self.af_seen_group.insert(code, group);
         self.af_seen_cycle.insert(code, cycle);
+        if let Some(now) = self.now_ms {
+            self.af_seen_ms.insert(code, now);
+        }
         self.af_cycle_codes.insert(code);
     }
 
@@ -1140,7 +1527,7 @@ impl Pipeline {
         }
 
         self.capture_oda_data(group_code, b, c, d, version == 1);
-        if self.data.is_oda_group(group_code) {
+        if self.data.is_oda_group(group_code) && !self.tmc_owns_group(group_code) {
             // The group has been reassigned to an ODA, so blocks C/D are
             // application data and the standard handler must not consume
             // them.  For version-B groups block C is the PI (C').
@@ -1152,10 +1539,18 @@ impl Pipeline {
             (1, _) => self.parse_group1(version, c, d),
             (2, _) => self.parse_group2(b, version, c, d),
             (4, 0) => self.parse_group4a(b, c, d),
+            (8, 0) => self.parse_group8a(b, c, d),
             (10, 0) => self.parse_group10a(b, c, d),
             (14, 0) => self.parse_group14a(b, c, d),
             _ => {}
         }
+    }
+
+    /// True when group 8A is registered to TMC (Alert-C) and should still be
+    /// decoded by the built-in handler.  8A is also decoded when no ODA
+    /// claims it, which covers stations that predate the 3A registration.
+    fn tmc_owns_group(&self, group: u8) -> bool {
+        group == GROUP_8A && self.data.oda_app_for(group) == Some(ODA_TMC)
     }
 
     fn update_pi(&mut self, pi: u16) {
@@ -1322,6 +1717,9 @@ impl Pipeline {
             self.data.oda.sort_by_key(|entry| entry.group);
         }
         self.oda_last_group.insert(group, self.group_count);
+        if let Some(now) = self.now_ms {
+            self.oda_last_ms.insert(group, now);
+        }
         self.clear_rt_plus_if_unregistered();
     }
 
@@ -1465,6 +1863,9 @@ impl Pipeline {
         if self.rt_ab != Some(ab) {
             if self.rt_ab.is_some() {
                 self.rt_buf = [b' '; 64];
+                // RT+ markers point into the RadioText message that was
+                // current when they were transmitted.
+                self.data.rt_plus = None;
             }
             self.rt_ab = Some(ab);
         }
@@ -1530,6 +1931,90 @@ impl Pipeline {
             minute,
             offset_half_hours,
         });
+    }
+
+    /// Decode the basic Alert-C fields of a TMC group 8A and frame
+    /// multi-group messages.
+    ///
+    /// The first group of a multi-group message carries the same basic fields
+    /// as a single-group message; later groups carry a 28-bit free-format
+    /// chunk (12 bits from block C and all of block D) plus a group sequence
+    /// indicator.  The sequence completes when the last group's GSI is zero.
+    fn parse_group8a(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
+        let (c, d) = match (c, d) {
+            (Some(c), Some(d)) => (c, d),
+            // A TMC message is unusable without both data blocks.
+            _ => return,
+        };
+        let raw = (((b & 0x1f) as u64) << 32) | ((c as u64) << 16) | d as u64;
+        let tuning = (b & 0x10) != 0;
+        let single = (b & 0x08) != 0;
+        let dp = (b & 0x07) as u8;
+
+        // A continuation group of an open multi-group message carries the
+        // sequence flags and free-format data instead of the basic fields.
+        // The first group of a multi-group message has the block-C top bit
+        // set as its first-group flag; later groups clear it and use the top
+        // two bits plus the 2-bit GSI for framing.
+        if !single && !tuning && (c & 0x8000) == 0 {
+            if let Some(mut pending) = self.tmc_pending.take() {
+                if pending.continuity_index == dp {
+                    let gsi = ((c >> 12) & 0x3) as u8;
+                    let free = (((c & 0x0fff) as u32) << 16) | d as u32;
+                    if pending.groups.len() < MAX_TMC_GROUPS {
+                        pending.groups.push((gsi, free));
+                    }
+                    if gsi == 0 {
+                        self.data.tmc_fields = decode_tmc_fields(&pending.groups);
+                    } else {
+                        self.tmc_pending = Some(pending);
+                    }
+                    return;
+                }
+                // A new continuity index starts a different message.
+            }
+            // The first group of this message was missed, so there is no
+            // usable event/location data in a continuation group.
+            self.tmc_pending = None;
+            return;
+        }
+
+        let message = TmcMessage {
+            raw,
+            tuning_information: tuning,
+            single_group: single,
+            duration_persistence: dp,
+            // The diversion bit is only defined for single-group messages.
+            diversion: single && (c & 0x8000) != 0,
+            direction: if (c & 0x4000) != 0 {
+                TmcDirection::Negative
+            } else {
+                TmcDirection::Positive
+            },
+            extent: ((c >> 11) & 0x7) as u8,
+            event: c & 0x07ff,
+            location: d,
+        };
+
+        // A tuning-information group advertises the service and alternative
+        // frequencies; it is not a user message.
+        if tuning {
+            return;
+        }
+
+        self.data.tmc = Some(message);
+        if single {
+            self.tmc_pending = None;
+            self.data.tmc_fields.clear();
+        } else {
+            // First group of a multi-group message; the optional content
+            // arrives in the following groups.
+            self.data.tmc_fields.clear();
+            self.tmc_pending = Some(TmcPending {
+                continuity_index: dp,
+                groups: Vec::new(),
+            });
+        }
     }
 
     fn parse_group10a(&mut self, b: u16, c: Option<u16>, d: Option<u16>) {
@@ -1625,6 +2110,54 @@ fn decode_text(bytes: &[u8], stop_at_cr: bool) -> String {
         .to_string()
 }
 
+/// Parse the optional-content stream of a TMC multi-group message.
+///
+/// Each group contributes a 28-bit free-format chunk.  Concatenated in
+/// reception order, the stream is a sequence of four-bit labels followed by
+/// the label's fixed-length value (ISO 14819-1).  A zero label with a zero
+/// value marks the end of the data; a separator or reserved label has no
+/// value.
+fn decode_tmc_fields(groups: &[(u8, u32)]) -> Vec<TmcField> {
+    let mut bits: Vec<bool> = Vec::with_capacity(groups.len() * 28);
+    for &(_, free) in groups {
+        for i in (0..28).rev() {
+            bits.push((free >> i) & 1 != 0);
+        }
+    }
+
+    let mut fields = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= bits.len() {
+        let mut label = 0u8;
+        for _ in 0..4 {
+            label = (label << 1) | bits[pos] as u8;
+            pos += 1;
+        }
+        let len = TMC_FIELD_LENGTHS[label as usize] as usize;
+        if len == 0 {
+            // Separator and reserved labels carry no value.
+            continue;
+        }
+        if pos + len > bits.len() {
+            break;
+        }
+        let mut value = 0u32;
+        for _ in 0..len {
+            value = (value << 1) | bits[pos] as u32;
+            pos += 1;
+        }
+        if label == 0 && value == 0 {
+            break;
+        }
+        fields.push(TmcField {
+            label,
+            name: TMC_FIELD_NAMES[label as usize],
+            value,
+        });
+    }
+    fields
+}
+
 fn syndrome(mut block: u32) -> u16 {
     for i in (10..26).rev() {
         if block & (1 << i) != 0 {
@@ -1649,6 +2182,9 @@ pub fn mjd_to_date(mjd: u32) -> (i32, u8, u8) {
     (year as i32, month as u8, day as u8)
 }
 
+/// Wall-clock source used to age AF and ODA state.
+type ClockFn = Box<dyn FnMut() -> u64 + Send>;
+
 /// Multi-phase RDS demodulator.
 pub struct RdsDecoder {
     fs: f64,
@@ -1660,6 +2196,13 @@ pub struct RdsDecoder {
     phase_alpha: f32,
     pipelines: Vec<Pipeline>,
     best: usize,
+    /// Optional injected wall-clock source, sampled once per completed group.
+    clock: Option<ClockFn>,
+    /// Last sampled wall-clock time in milliseconds.
+    now_ms: Option<u64>,
+    /// Group count at the last clock sample, so the source is polled only
+    /// when a group has actually been decoded.
+    last_clock_groups: u64,
 }
 
 impl RdsDecoder {
@@ -1685,6 +2228,9 @@ impl RdsDecoder {
             phase_alpha,
             pipelines,
             best: 0,
+            clock: None,
+            now_ms: None,
+            last_clock_groups: 0,
         }
     }
 
@@ -1706,6 +2252,76 @@ impl RdsDecoder {
             *p = Pipeline::with_parity(phase, skip_first);
             p.data.tuned_frequency_mhz = tuned;
             p.data.af_region = region;
+            p.set_now_ms(self.now_ms);
+        }
+        self.last_clock_groups = 0;
+    }
+
+    /// Inject a wall-clock source returning milliseconds since an arbitrary
+    /// epoch.  It is sampled once per completed RDS group and drives AF and
+    /// ODA expiry, replacing the group-count fallback.  The closure runs on
+    /// the decoding thread; keep it cheap.
+    pub fn set_time_source<F>(&mut self, source: F)
+    where
+        F: FnMut() -> u64 + Send + 'static,
+    {
+        self.clock = Some(Box::new(source));
+        self.sample_clock();
+        let now = self.now_ms;
+        for p in &mut self.pipelines {
+            p.set_now_ms(now);
+        }
+        self.last_clock_groups = self.pipelines[self.best].group_count;
+    }
+
+    /// Remove an injected wall-clock source.  Expiry falls back to the
+    /// group-count time base.
+    pub fn clear_time_source(&mut self) {
+        self.clock = None;
+        self.now_ms = None;
+        for p in &mut self.pipelines {
+            p.set_now_ms(None);
+        }
+    }
+
+    /// Inject an explicit wall-clock value in milliseconds.  This is for
+    /// hosts that already own a clock and for tests.  An active source set
+    /// with [`RdsDecoder::set_time_source`] takes precedence at the next
+    /// completed group.
+    pub fn set_wall_clock_ms(&mut self, now_ms: Option<u64>) {
+        self.now_ms = now_ms;
+        for p in &mut self.pipelines {
+            p.set_now_ms(now_ms);
+        }
+        self.last_clock_groups = self.pipelines[self.best].group_count;
+    }
+
+    /// Current wall-clock time in milliseconds, when one is available.
+    pub fn wall_clock_ms(&self) -> Option<u64> {
+        self.now_ms
+    }
+
+    fn sample_clock(&mut self) {
+        if let Some(clock) = self.clock.as_mut() {
+            self.now_ms = Some(clock());
+        }
+    }
+
+    /// Poll the injected clock when a group has been decoded, then hand the
+    /// time to every pipeline so expiry sees a consistent value.
+    fn poll_clock(&mut self) {
+        if self.clock.is_none() {
+            return;
+        }
+        let groups = self.pipelines[self.best].group_count;
+        if groups == self.last_clock_groups {
+            return;
+        }
+        self.last_clock_groups = groups;
+        self.sample_clock();
+        let now = self.now_ms;
+        for p in &mut self.pipelines {
+            p.set_now_ms(now);
         }
     }
 
@@ -1775,6 +2391,7 @@ impl RdsDecoder {
             }
         }
         self.best = best;
+        self.poll_clock();
     }
 
     pub fn data(&self) -> &RdsData {
@@ -2945,5 +3562,316 @@ mod tests {
         assert!(pipeline.data.rt_plus.is_some());
         register_oda(&mut pipeline, 22, 0);
         assert!(pipeline.data.rt_plus.is_none());
+    }
+
+    /// Build an RT+ ODA group (group type code `group`) from its 37 bits.
+    fn rt_plus_group(pi: u16, group: u8, bits: u64) -> Vec<(u16, Offset)> {
+        vec![
+            (pi, Offset::A),
+            (
+                block_b(group >> 1, group & 1, false, 0, (bits >> 32) as u16),
+                Offset::B,
+            ),
+            (((bits >> 16) & 0xffff) as u16, Offset::C),
+            ((bits & 0xffff) as u16, Offset::D),
+        ]
+    }
+
+    fn rt_plus_bits(t1: (u8, u8, u8), t2: (u8, u8, u8)) -> u64 {
+        (t1.0 as u64) << 29
+            | (t1.1 as u64) << 23
+            | (t1.2 as u64) << 17
+            | (t2.0 as u64) << 11
+            | (t2.1 as u64) << 5
+            | t2.2 as u64
+    }
+
+    #[test]
+    fn rt_plus_tag_slices_current_radiotext() {
+        let mut pipeline = Pipeline::new(0.0);
+        for (segment, text) in [(0, *b"HELL"), (1, *b"O RD"), (2, *b"S WO"), (3, *b"RLD ")] {
+            feed_group(&mut pipeline, &group2a(0x1234, false, segment, &text));
+        }
+        assert_eq!(pipeline.data.rt, "HELLO RDS WORLD");
+
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        // Tag 1: item title at 0 with a 4 length marker ("HELLO").
+        // Tag 2: item album at 6 with an 8 length marker ("RDS WORLD").
+        let bits = rt_plus_bits((1, 0, 4), (2, 6, 8));
+        feed_group(&mut pipeline, &rt_plus_group(0x1234, 22, bits));
+
+        let tags = pipeline.data.rt_plus_tags();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].content_type, 1);
+        assert_eq!(tags[0].content_type_name, "item.title");
+        assert_eq!(tags[0].range, 0..5);
+        assert_eq!(tags[0].text.as_deref(), Some("HELLO"));
+        assert!(tags[0].is_valid());
+        assert_eq!(tags[1].content_type, 2);
+        assert_eq!(tags[1].content_type_name, "item.album");
+        assert_eq!(tags[1].range, 6..15);
+        assert_eq!(tags[1].text.as_deref(), Some("RDS WORLD"));
+        assert!(tags[1].is_valid());
+        assert_eq!(
+            pipeline.data.rt_plus_tag_text(1).as_deref(),
+            Some("HELLO")
+        );
+        assert_eq!(pipeline.data.rt_plus_tag_text(9), None);
+    }
+
+    #[test]
+    fn rt_plus_tag_out_of_range_is_unavailable() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group2a(0x1234, false, 0, b"TEST"));
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        // Start 60 is far beyond the four-character message.
+        let bits = rt_plus_bits((1, 60, 10), (0, 0, 0));
+        feed_group(&mut pipeline, &rt_plus_group(0x1234, 22, bits));
+
+        let tags = pipeline.data.rt_plus_tags();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].text, None);
+        assert!(!tags[0].is_valid());
+        assert_eq!(pipeline.data.rt_plus_tag_text(1), None);
+
+        let tag = RtPlusTag {
+            content_type: 1,
+            start: 60,
+            length: 10,
+        };
+        assert!(!tag.fits("TEST"));
+        assert_eq!(tag.text("TEST"), None);
+
+        // Character positions, not bytes, so an accented text still slices.
+        let accented = RtPlusTag {
+            content_type: 1,
+            start: 1,
+            length: 1,
+        };
+        assert!(accented.fits("áéí"));
+        assert_eq!(accented.text("áéí"), Some("éí"));
+
+        assert_eq!(rt_plus_content_type_name(1), "item.title");
+        assert_eq!(rt_plus_content_type_name(63), "get_data");
+        assert_eq!(rt_plus_content_type_name(64), "unknown");
+    }
+
+    #[test]
+    fn rt_plus_tags_clear_when_radiotext_message_changes() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group2a(0x1234, false, 0, b"OLD "));
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        feed_group(
+            &mut pipeline,
+            &rt_plus_group(0x1234, 22, rt_plus_bits((1, 0, 2), (0, 0, 0))),
+        );
+        assert!(pipeline.data.rt_plus.is_some());
+
+        // The A/B flag starts a new RadioText message, so the old markers no
+        // longer describe the current text.
+        feed_group(&mut pipeline, &group2a(0x1234, true, 0, b"NEW "));
+        assert!(pipeline.data.rt_plus.is_none());
+    }
+
+    /// Build a TMC group 8A from its five low block-B bits and blocks C/D.
+    fn group8a(pi: u16, b_low: u16, c: u16, d: u16) -> Vec<(u16, Offset)> {
+        vec![
+            (pi, Offset::A),
+            (block_b(8, 0, false, 0, b_low & 0x1f), Offset::B),
+            (c, Offset::C),
+            (d, Offset::D),
+        ]
+    }
+
+    #[test]
+    fn tmc_single_group_decodes_basic_fields() {
+        let mut pipeline = Pipeline::new(0.0);
+        // T = 0, F = 1 (single group), DP = 1 (15 minutes).  Block C has the
+        // diversion bit, negative direction, extent 2 and event 0x123.
+        let b_low = 0x09;
+        let c = 0xd123;
+        let d = 0xc350;
+        feed_group(&mut pipeline, &group8a(0x1234, b_low, c, d));
+
+        let tmc = pipeline.data.tmc.expect("TMC message");
+        assert!(tmc.single_group);
+        assert!(!tmc.tuning_information);
+        assert!(!tmc.is_multi_group());
+        assert_eq!(tmc.duration_persistence, 1);
+        assert_eq!(tmc.continuity_index(), 1);
+        assert_eq!(tmc.duration_name(), "15 minutes");
+        assert_eq!(tmc.duration_minutes(), Some(15));
+        assert!(tmc.diversion);
+        assert_eq!(tmc.direction, TmcDirection::Negative);
+        assert!(tmc.direction.is_negative());
+        assert_eq!(tmc.extent, 2);
+        assert_eq!(tmc.event, 0x123);
+        assert_eq!(tmc.location, 0xc350);
+        assert_eq!(tmc.raw, (0x09u64 << 32) | (0xd123u64 << 16) | 0xc350);
+        assert!(pipeline.data.tmc_fields.is_empty());
+
+        // No duration and a positive direction.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0021, 7));
+        let tmc = pipeline.data.tmc.expect("TMC message");
+        assert_eq!(tmc.duration_minutes(), None);
+        assert_eq!(tmc.direction, TmcDirection::Positive);
+        assert!(!tmc.diversion);
+        assert_eq!(tmc.duration_name(), "no duration given");
+    }
+
+    #[test]
+    fn tmc_tuning_group_is_not_a_user_message() {
+        let mut pipeline = Pipeline::new(0.0);
+        // T = 1: tuning information.  No user message should be produced.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x18, 0, 0x4321));
+        assert!(pipeline.data.tmc.is_none());
+    }
+
+    #[test]
+    fn tmc_multi_group_frames_optional_content() {
+        let mut pipeline = Pipeline::new(0.0);
+        // First group: F = 0 (multi), continuity index 2, first-group flag
+        // set, positive direction, extent 1, event 0x100, location 1000.
+        let start_c = 0x8000 | (1 << 11) | 0x0100;
+        feed_group(&mut pipeline, &group8a(0x1234, 0x02, start_c, 1000));
+        let tmc = pipeline.data.tmc.expect("TMC start group");
+        assert!(tmc.is_multi_group());
+        assert_eq!(tmc.continuity_index(), 2);
+        assert_eq!(tmc.event, 0x100);
+        assert_eq!(tmc.location, 1000);
+        assert_eq!(tmc.extent, 1);
+        assert!(pipeline.data.tmc_fields.is_empty());
+
+        // Optional content: label 2 (length of route affected, 5 bits) = 3,
+        // then label 7 (explicit start time, 8 bits) = 100, zero padded to
+        // the 28-bit free-format chunk.
+        let mut bits = Vec::new();
+        for (value, len) in [(2u32, 4u32), (3, 5), (7, 4), (100, 8)] {
+            for i in (0..len).rev() {
+                bits.push((value >> i) & 1 != 0);
+            }
+        }
+        while bits.len() < 28 {
+            bits.push(false);
+        }
+        let word = bits.iter().fold(0u32, |acc, &bit| (acc << 1) | bit as u32);
+        // First continuation group: second-group flag, GSI 1.
+        let cont_c = 0x4000 | (1 << 12) | ((word >> 16) as u16 & 0x0fff);
+        let cont_d = (word & 0xffff) as u16;
+        feed_group(&mut pipeline, &group8a(0x1234, 0x02, cont_c, cont_d));
+        // GSI 1 is not the last group, so nothing is published yet.
+        assert!(pipeline.data.tmc_fields.is_empty());
+
+        // Last group: GSI 0, all-zero free format terminates the field list.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x02, 0, 0));
+        assert_eq!(
+            pipeline.data.tmc_fields,
+            vec![
+                TmcField {
+                    label: 2,
+                    name: "Length of route affected",
+                    value: 3,
+                },
+                TmcField {
+                    label: 7,
+                    name: "Explicit start time",
+                    value: 100,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tmc_oda_registration_routes_group_8a() {
+        let mut pipeline = Pipeline::new(0.0);
+        register_oda(&mut pipeline, GROUP_8A, ODA_TMC);
+        assert_eq!(pipeline.data.tmc_app(), Some(ODA_TMC));
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0001, 42));
+        assert_eq!(pipeline.data.tmc.expect("TMC message").location, 42);
+
+        // A different ODA on 8A suppresses the built-in TMC handler.
+        let mut pipeline = Pipeline::new(0.0);
+        register_oda(&mut pipeline, GROUP_8A, 0x1234);
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0001, 42));
+        assert!(pipeline.data.tmc.is_none());
+    }
+
+    #[test]
+    fn tmc_state_clears_on_station_change() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0001, 42));
+        assert!(pipeline.data.tmc.is_some());
+        feed_group(&mut pipeline, &group0(0x4321, 0, b"AB", None, false));
+        assert!(pipeline.data.tmc.is_none());
+        assert!(pipeline.data.tmc_fields.is_empty());
+    }
+
+    #[test]
+    fn af_entries_expire_with_injected_wall_clock() {
+        let mut pipeline = Pipeline::new(0.0);
+        pipeline.set_now_ms(Some(1_000));
+        feed_af_pair(&mut pipeline, 0x1234, 95, 100);
+        assert_eq!(pipeline.data.af.len(), 2);
+
+        // Just inside the wall-clock window the entries survive even though
+        // only one group has passed.
+        pipeline.set_now_ms(Some(1_000 + AF_EXPIRY_MS - 1));
+        feed_filler_groups(&mut pipeline, 1);
+        assert_eq!(pipeline.data.af.len(), 2);
+
+        // Past the window they expire by time, without AF_EXPIRY_GROUPS.
+        pipeline.set_now_ms(Some(1_000 + AF_EXPIRY_MS + 1));
+        feed_filler_groups(&mut pipeline, 1);
+        assert!(pipeline.data.af.is_empty());
+    }
+
+    #[test]
+    fn oda_registration_expires_with_injected_wall_clock() {
+        let mut pipeline = Pipeline::new(0.0);
+        pipeline.set_now_ms(Some(1_000));
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        assert!(pipeline.data.is_oda_group(22));
+
+        pipeline.set_now_ms(Some(1_000 + ODA_EXPIRY_MS - 1));
+        feed_filler_groups(&mut pipeline, 1);
+        assert!(pipeline.data.is_oda_group(22));
+
+        pipeline.set_now_ms(Some(1_000 + ODA_EXPIRY_MS + 1));
+        feed_filler_groups(&mut pipeline, 1);
+        assert!(!pipeline.data.is_oda_group(22));
+    }
+
+    #[test]
+    fn decoder_clock_source_drives_expiry() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let source = clock.clone();
+        let mut decoder = RdsDecoder::new(1_200_000.0);
+        decoder.set_time_source(move || source.load(Ordering::Relaxed));
+        assert_eq!(decoder.wall_clock_ms(), Some(1_000));
+
+        feed_af_pair(&mut decoder.pipelines[0], 0x1234, 95, 100);
+        assert_eq!(decoder.pipelines[0].data.af.len(), 2);
+
+        clock.store(1_000 + AF_EXPIRY_MS + 1, Ordering::Relaxed);
+        decoder.poll_clock();
+        assert_eq!(decoder.wall_clock_ms(), Some(1_000 + AF_EXPIRY_MS + 1));
+        feed_filler_groups(&mut decoder.pipelines[0], 1);
+        assert!(decoder.pipelines[0].data.af.is_empty());
+
+        decoder.clear_time_source();
+        assert_eq!(decoder.wall_clock_ms(), None);
+        assert_eq!(decoder.pipelines[0].now_ms, None);
+    }
+
+    #[test]
+    fn wall_clock_survives_decoder_reset() {
+        let mut decoder = RdsDecoder::new(1_200_000.0);
+        decoder.set_wall_clock_ms(Some(5_000));
+        decoder.reset();
+        assert_eq!(decoder.wall_clock_ms(), Some(5_000));
+        assert_eq!(decoder.pipelines[0].now_ms, Some(5_000));
     }
 }
