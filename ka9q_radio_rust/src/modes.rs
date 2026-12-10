@@ -763,10 +763,28 @@ impl ChannelConfig {
     /// Derive the multicast destination from `data =` when it is not a literal
     /// address, using the same stable hash as ka9q-radio.
     pub fn resolve_dest(&mut self, default_port: u16) {
+        self.resolve_dest_with_dns(default_port, true);
+    }
+
+    /// Resolve `data =`; when DNS is disabled, hash non-literal names like C.
+    pub fn resolve_dest_with_dns(&mut self, default_port: u16, dns: bool) {
         let Some(data) = &self.data else { return };
-        if let Ok(sa) = crate::multicast::parse_dest(data, default_port) {
+        if let Ok(mut sa) = data.parse::<SocketAddr>() {
+            if sa.port() == 0 {
+                sa.set_port(default_port);
+            }
             self.dest = Some(sa);
             return;
+        }
+        if let Ok(ip) = data.parse::<std::net::IpAddr>() {
+            self.dest = Some(SocketAddr::new(ip, default_port));
+            return;
+        }
+        if dns {
+            if let Ok(sa) = crate::multicast::parse_dest(data, default_port) {
+                self.dest = Some(sa);
+                return;
+            }
         }
         let addr = make_maddr(data);
         let ip = std::net::Ipv4Addr::from(addr);

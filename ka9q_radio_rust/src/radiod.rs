@@ -126,7 +126,12 @@ impl PollScheduler {
                 }
             }
         }
-        if self.queue.front().map(|p| p.pending.is_empty()).unwrap_or(true) {
+        if self
+            .queue
+            .front()
+            .map(|p| p.pending.is_empty())
+            .unwrap_or(true)
+        {
             self.queue.pop_front();
         }
         self.next_at = if self.queue.is_empty() {
@@ -168,6 +173,7 @@ pub struct Radiod {
     raw_decoders: Option<RawDecoders>,
     decoder_persistence: Option<Arc<DecoderPersistence>>,
     iface: Option<String>,
+    dns: bool,
     fft_threads: usize,
     source_rate: f64,
     source_cmd_tx: Option<Sender<SourceCommand>>,
@@ -188,6 +194,7 @@ impl Radiod {
         {
             crate::multicast::set_default_tos(tos);
         }
+        let dns = dict.get_bool("global", "dns", false);
         let mut blocktime = dict
             .get("global", "blocktime")
             .and_then(parse_number)
@@ -251,10 +258,22 @@ impl Radiod {
         frontend.if_power = 0.0;
 
         let status_spec = dict.get_string("global", "status", "radiod.local");
-        let status_addr = parse_dest(status_spec, DEFAULT_STAT_PORT).or_else(|_| {
+        let status_addr = if dns {
+            parse_dest(status_spec, DEFAULT_STAT_PORT).or_else(|_| {
+                let ip = std::net::Ipv4Addr::from(make_maddr(status_spec));
+                Ok::<_, Error>(SocketAddr::new(ip.into(), DEFAULT_STAT_PORT))
+            })?
+        } else if let Ok(mut sa) = status_spec.parse::<std::net::SocketAddr>() {
+            if sa.port() == 0 {
+                sa.set_port(DEFAULT_STAT_PORT);
+            }
+            sa
+        } else if let Ok(ip) = status_spec.parse::<std::net::IpAddr>() {
+            SocketAddr::new(ip, DEFAULT_STAT_PORT)
+        } else {
             let ip = std::net::Ipv4Addr::from(make_maddr(status_spec));
-            Ok::<_, Error>(SocketAddr::new(ip.into(), DEFAULT_STAT_PORT))
-        })?;
+            SocketAddr::new(ip.into(), DEFAULT_STAT_PORT)
+        };
         frontend.metadata_dest = Some(status_addr);
         let status_sender =
             UdpSender::new(status_addr, 0, true, frontend_cfg.iface.as_deref()).ok();
@@ -315,6 +334,7 @@ impl Radiod {
             cfg,
             dict,
             preset_table,
+            dns,
             source: Some(source),
             input: Some(input),
             spec,
@@ -456,7 +476,7 @@ impl Radiod {
                 if c.data.is_none() {
                     c.data = section_data.clone();
                 }
-                c.resolve_dest(crate::DEFAULT_RTP_PORT);
+                c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, self.dns);
                 let ssrc = self.alloc_ssrc(c.freq);
                 self.add_channel(c, ssrc)?;
                 count += 1;
@@ -471,7 +491,7 @@ impl Radiod {
             c.high = 5000.0;
             c.samprate = 12_000;
             c.data = Some("default.local".into());
-            c.resolve_dest(crate::DEFAULT_RTP_PORT);
+            c.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, self.dns);
             let ssrc = self.alloc_ssrc(c.freq);
             self.add_channel(c, ssrc)?;
         }
@@ -762,7 +782,7 @@ impl Radiod {
         cfg.apply_demod_defaults();
         if cfg.dest.is_none() {
             cfg.data = Some(format!("ssrc-{ssrc:08x}.local"));
-            cfg.resolve_dest(crate::DEFAULT_RTP_PORT);
+            cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, self.dns);
         }
         let fe = self.frontend.lock().unwrap().clone();
         let mut runtime = ChannelRuntime::new(
@@ -1208,25 +1228,17 @@ mod tests {
         polls.schedule(0xabc, 1..=10u32, now);
 
         let first = polls.due(now, blocktime);
-        assert_eq!(
-            first,
-            vec![(1, 0xabc), (2, 0xabc), (3, 0xabc), (4, 0xabc)]
-        );
+        assert_eq!(first, vec![(1, 0xabc), (2, 0xabc), (3, 0xabc), (4, 0xabc)]);
         // The next group waits one block time.
         assert!(polls
             .due(now + Duration::from_millis(5), blocktime)
             .is_empty());
         let second = polls.due(now + blocktime, blocktime);
-        assert_eq!(
-            second,
-            vec![(5, 0xabc), (6, 0xabc), (7, 0xabc), (8, 0xabc)]
-        );
+        assert_eq!(second, vec![(5, 0xabc), (6, 0xabc), (7, 0xabc), (8, 0xabc)]);
         let third = polls.due(now + blocktime * 2, blocktime);
         assert_eq!(third, vec![(9, 0xabc), (10, 0xabc)]);
         assert!(polls.is_empty());
-        assert!(polls
-            .due(now + blocktime * 3, blocktime)
-            .is_empty());
+        assert!(polls.due(now + blocktime * 3, blocktime).is_empty());
     }
 
     /// A newer all-channel poll replaces the queued one, like C overwriting
