@@ -90,20 +90,23 @@ Working rules for this pass:
 - `cef5346` dns=no destination/status resolution.
 - `c411f28` radiod Avahi/DNS-SD advertisements.
 - `7c80863` packetd RTCP RR/BYE + Avahi.
+- `745ba0d` nonblocking packetd/sub-12k decoders.
+- `b042be1` monitor/pcmcat output + control selection.
+- `ad19e03` live cfg, Opus rebuilds, RDS status TLVs.
 
 ## Open items
 
-1. RDS: EON/ODA/AF/RT+ and TMC event/location/system-info subsets are in;
-   full ISO event/location databases, TMC decryption, RDS2/UCS-2 and
-   wire/standalone `rdsd` remain.
+1. RDS: EON/ODA/AF/RT+/TMC subsets are in and core PI/PTY/PS/RT/AF/clock are
+   exposed via extension TLVs; full ISO databases, TMC decryption, RDS2/UCS-2
+   and a standalone `rdsd` remain.
 2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
    not used by the single-input filter, and `advertise`/`dns`/`static` have no
    Avahi consumer.
 3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump now cover the main
-   C flows; pcmrecord defaults to Ogg for Opus with exact raw/exec/pad, packetd
-   has RTCP/SAP/status sessions, metadump has C-style locale formatting.
-   Remaining: no Avahi, packetd no RTCP RR/BYE, F16 WAV uses C's nonstandard
-   format, locale grouping is approximate.
+   C flows, including packetd RTCP RR/BYE/SAP/Avahi, monitor format rotation,
+   pcmcat exact payloads, control real delete/deterministic selection, and
+   metadump locale/TLV formatting. Remaining: F16 WAV uses C's nonstandard
+   format and locale grouping is approximate.
 4. Front-end backends: Soapy rate snapping/per-element gain and scale_AD are
    in; SDRplay/Airspy HF+/ELAD remain attenuator-only, and Airspy real-ADC
    absolute IF-power accounting differs by 3 dB.  `if_power_max` has no C TLV.
