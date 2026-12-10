@@ -1404,12 +1404,14 @@ impl Pipeline {
         let now = self.now_ms;
         let seen = &self.oda_last_group;
         let seen_ms = &self.oda_last_ms;
-        self.data.oda.retain(|entry| match (now, seen_ms.get(&entry.group)) {
-            (Some(now), Some(&at)) => now.saturating_sub(at) < ODA_EXPIRY_MS,
-            _ => seen
-                .get(&entry.group)
-                .map_or(true, |&at| group.saturating_sub(at) < ODA_EXPIRY_GROUPS),
-        });
+        self.data
+            .oda
+            .retain(|entry| match (now, seen_ms.get(&entry.group)) {
+                (Some(now), Some(&at)) => now.saturating_sub(at) < ODA_EXPIRY_MS,
+                _ => seen
+                    .get(&entry.group)
+                    .map_or(true, |&at| group.saturating_sub(at) < ODA_EXPIRY_GROUPS),
+            });
         let present: HashSet<u8> = self.data.oda.iter().map(|entry| entry.group).collect();
         self.oda_last_group
             .retain(|group, _| present.contains(group));
@@ -3612,10 +3614,7 @@ mod tests {
         assert_eq!(tags[1].range, 6..15);
         assert_eq!(tags[1].text.as_deref(), Some("RDS WORLD"));
         assert!(tags[1].is_valid());
-        assert_eq!(
-            pipeline.data.rt_plus_tag_text(1).as_deref(),
-            Some("HELLO")
-        );
+        assert_eq!(pipeline.data.rt_plus_tag_text(1).as_deref(), Some("HELLO"));
         assert_eq!(pipeline.data.rt_plus_tag_text(9), None);
     }
 

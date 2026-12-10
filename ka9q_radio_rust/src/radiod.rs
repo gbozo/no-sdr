@@ -780,6 +780,15 @@ impl Radiod {
                 fe.rf_gain = gain;
             }
         }
+        // Attenuation set through a hardware-specific key (an SDRplay LNA
+        // state, an ELAD switch, `hf-att`) is already in force; seed the
+        // status so `scale_AD` charges it against the samples.
+        if let Some(atten) = source.attenuation_db() {
+            let mut fe = self.frontend.lock().unwrap();
+            if fe.rf_atten.is_nan() {
+                fe.rf_atten = atten;
+            }
+        }
         self.frontend.lock().unwrap().rf_agc = source.agc_enabled();
         self.send_frontend_status(None);
         let input = self

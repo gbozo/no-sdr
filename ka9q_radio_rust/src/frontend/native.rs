@@ -18,9 +18,26 @@
 //! | Airspy | 22-step LNA/mixer/VGA curve (`0x30`) | nearest step, see [`gain`] |
 //! | HydraSDR | 22-step LNA/mixer/VGA curve (`0x30`) | nearest step, see [`gain`] |
 //! | Fobos | LNA 0/16/33 dB + 2 dB VGA step (`0x30`/`0x31`) | yes, see [`gain`] |
-//! | Airspy HF+ | attenuator only (`0x32`) | no gain stage |
-//! | ELAD | on/off attenuator (`0x30`) | no gain stage |
-//! | SDRplay | LNA state + IF gain reduction (`0x21`/`0x20`) | no generic dB gain |
+//! | Airspy HF+ | attenuator only (`0x32`), 6 dB steps | no gain stage |
+//! | ELAD | 12 dB on/off attenuator (`0x30`) | no gain stage |
+//! | SDRplay | LNA state (`0x21`) or IF gain reduction (`0x20`) | no calibrated system gain |
+//!
+//! For the three receivers with no dB-calibrated gain register, a generic
+//! `RF_ATTEN` request is mapped onto the attenuator / LNA-state / IFGR control
+//! and the *applied* loss is reported so `scale_AD` matches the hardware:
+//!
+//! * Airspy HF+ requests are snapped up to the next 6 dB step, exactly like
+//!   the driver's own `snap_attenuator()`.
+//! * ELAD's switch is worth 12 dB whenever it is closed.
+//! * SDRplay uses the model/band LNA table from the API specification when the
+//!   driver reported a known model, otherwise the decibel-accurate IF gain
+//!   reduction register.  The LNA state is what C calls `RF_ATTEN`; IFGR is
+//!   only a fallback because its normal 20 dB floor cannot express small
+//!   attenuation requests.
+//!
+//! `RF_GAIN` stays unavailable for all three: none of them exposes a
+//! gain *increase* that can be calibrated in dB, and inventing one would make
+//! the front-end level report lie.
 
 use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
 use std::thread::{self, JoinHandle};
@@ -50,6 +67,16 @@ pub struct NativeSource {
     pending: Vec<u8>,
     pending_pos: usize,
     calibrate: f64,
+    /// SDRplay model label, used to select the LNA gain-reduction table.
+    sdrplay_model: Option<String>,
+    /// RSP2 / RSPduo Hi-Z input and RSPdx HDR path change which LNA table the
+    /// hardware uses.
+    sdrplay_hiz: bool,
+    sdrplay_hdr: bool,
+    sdrplay_extended_if_gr: bool,
+    /// Attenuation the source configured (or the hardware setting implies),
+    /// used to seed status before any RF_ATTEN command arrives.
+    attenuation: Option<f32>,
 }
 
 impl NativeSource {
@@ -61,6 +88,7 @@ impl NativeSource {
             sample_rate: rate as i32,
             ..DongleProfile::default()
         };
+        let mut sdrplay_model = None;
         let (source, cmd, description, bits): (Box<dyn NativeTrait>, CommandHandle, String, u32) =
             match cfg.hardware.as_str() {
                 "rtlsdr" | "rtl" | "rtl-sdr" => {
@@ -158,6 +186,7 @@ impl NativeSource {
                     let s = serverrs::dongle::sdrplay::SdrPlaySource::open(c, cfg.frequency)
                         .map_err(|e| Error::frontend(e.to_string()))?;
                     let desc = s.description();
+                    sdrplay_model = s.model_label();
                     let cmd = s
                         .command_handle()
                         .ok_or_else(|| Error::frontend("sdrplay command handle missing"))?;
@@ -232,6 +261,13 @@ impl NativeSource {
                 });
             })
             .map_err(|e| Error::frontend(e.to_string()))?;
+        let sdrplay_hiz = cfg.antenna.as_deref().is_some_and(|antenna| {
+            let antenna = antenna.to_ascii_lowercase();
+            antenna.contains("hi-z") || antenna.contains("hiz")
+        });
+        let sdrplay_hdr = cfg.setting_bool("hdr").unwrap_or(false);
+        let attenuation =
+            initial_attenuation(cfg, sdrplay_model.as_deref(), sdrplay_hiz, sdrplay_hdr);
         Ok(Self {
             rx: out_rx,
             cmd: Some(cmd),
@@ -248,22 +284,87 @@ impl NativeSource {
             pending: Vec::new(),
             pending_pos: 0,
             calibrate: cfg.calibrate,
+            sdrplay_model,
+            sdrplay_hiz,
+            sdrplay_hdr,
+            sdrplay_extended_if_gr: cfg.setting_bool("extendedIfGr").unwrap_or(false),
+            attenuation,
         })
+    }
+
+    /// LNA state for an SDRplay attenuation request, when the model and band
+    /// selected a table.  `None` falls back to the IF reduction register.
+    fn sdrplay_lna_state(&self, db: f32) -> Option<(u8, u8)> {
+        let model = self.sdrplay_model.as_deref()?;
+        // C uses 200 MHz when no initial frequency is known, because the LNA
+        // table depends on the band even before the first tune.
+        let freq = if self.frequency.is_finite() && self.frequency > 0.0 {
+            self.frequency
+        } else {
+            200e6
+        };
+        gain::sdrplay_lna_state_for_reduction(model, freq, self.sdrplay_hiz, self.sdrplay_hdr, db)
+    }
+}
+
+/// Attenuation implied by the configuration before any command is sent.
+///
+/// Sources that take their loss from a hardware setting (`hf-att`, ELAD's
+/// switch, an SDRplay LNA state or IF reduction) need this seed so the
+/// front-end status does not claim 0 dB while the hardware is padded down.
+fn initial_attenuation(
+    cfg: &FrontendConfig,
+    sdrplay_model: Option<&str>,
+    sdrplay_hiz: bool,
+    sdrplay_hdr: bool,
+) -> Option<f32> {
+    match cfg.hardware.as_str() {
+        "airspyhf" => cfg
+            .setting("attenuatorDb")
+            .and_then(serde_json::Value::as_f64)
+            .map(|db| db.abs() as f32)
+            .or_else(|| cfg.atten.map(f32::abs)),
+        "elad" => match cfg.setting_bool("attenuator") {
+            Some(true) => Some(gain::ELAD_ATTENUATOR_DB),
+            Some(false) => Some(0.0),
+            None => cfg.atten.map(f32::abs),
+        },
+        "sdrplay" => {
+            if let Some(state) = cfg
+                .setting_i64("lnaState")
+                .and_then(|state| usize::try_from(state).ok())
+            {
+                return sdrplay_model
+                    .and_then(|model| {
+                        gain::sdrplay_lna_states(model, cfg.frequency, sdrplay_hiz, sdrplay_hdr)
+                    })
+                    .and_then(|table| table.get(state))
+                    .map(|&db| f32::from(db));
+            }
+            cfg.setting_i64("ifGrDb")
+                .map(|db| db as f32)
+                .or_else(|| cfg.atten.map(f32::abs))
+        }
+        _ => cfg.atten.map(f32::abs),
     }
 }
 
 fn dongle_config(cfg: &FrontendConfig, rate: u32) -> DongleConfig {
+    let mut source = SourceConfig {
+        kind: cfg.hardware.clone(),
+        device_index: cfg.device_index as i32,
+        serial: cfg.serial.clone().unwrap_or_default(),
+        ..SourceConfig::default()
+    };
+    for (key, value) in &cfg.settings {
+        source.settings.insert(key.clone(), value.clone());
+    }
     DongleConfig {
         id: "ka9q".into(),
         name: cfg.description.clone(),
         enabled: true,
         auto_start: true,
-        source: SourceConfig {
-            kind: cfg.hardware.clone(),
-            device_index: cfg.device_index as i32,
-            serial: cfg.serial.clone().unwrap_or_default(),
-            ..SourceConfig::default()
-        },
+        source,
         sample_rate: rate as i32,
         gain: cfg.gain.unwrap_or(0.0) as f64,
         ppm: cfg.ppm,
@@ -319,7 +420,9 @@ fn apply_ppm(hardware: &str, cmd: &CommandHandle, ppm: i32) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{gain, ppm_command};
+    use super::{gain, initial_attenuation, ppm_command};
+    use crate::config::Dictionary;
+    use crate::frontend::FrontendConfig;
     use crate::Error;
 
     #[test]
@@ -356,6 +459,43 @@ mod tests {
             ppm_command("airspy", 3),
             Err(Error::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn hardware_attenuation_settings_seed_the_status() {
+        let d =
+            Dictionary::parse("[global]\nhardware = airspyhf\n[airspyhf]\natten = 3\n").unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(initial_attenuation(&cfg, None, false, false), Some(3.0));
+
+        let d = Dictionary::parse("[global]\nhardware = elad\n[elad]\nattenuator = yes\n").unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(
+            initial_attenuation(&cfg, None, false, false),
+            Some(gain::ELAD_ATTENUATOR_DB)
+        );
+
+        // RSP1A on 145 MHz: state 4 is 20 dB of gain reduction.
+        let d =
+            Dictionary::parse("[global]\nhardware = sdrplay\n[sdrplay]\nlna-state = 4\n").unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(
+            initial_attenuation(&cfg, Some("RSP1A"), false, false),
+            Some(20.0)
+        );
+
+        let d = Dictionary::parse("[global]\nhardware = sdrplay\n[sdrplay]\nif-gr = 37\n").unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(
+            initial_attenuation(&cfg, Some("RSP1A"), false, false),
+            Some(37.0)
+        );
+
+        // No loss setting and no `atten =`: leave the status unknown rather
+        // than claiming 0 dB the hardware may not be at.
+        let d = Dictionary::parse("[global]\nhardware = sdrplay\n[sdrplay]\n").unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(initial_attenuation(&cfg, Some("RSP1A"), false, false), None);
     }
 
     #[test]
@@ -554,12 +694,23 @@ impl Source for NativeSource {
             // and IF gain reduction respectively), so a generic RF_GAIN
             // request is refused instead of being echoed into the status
             // where scale_AD would scale samples for a gain that was never
-            // applied.
-            "airspyhf" | "elad" | "sdrplay" => {
-                return Err(Error::Unavailable(format!(
-                    "{} has no dB-calibrated gain control",
-                    self.hardware
-                )))
+            // applied.  Attenuation is the control that exists; see
+            // `set_attenuation`.
+            "airspyhf" => {
+                return Err(Error::Unavailable(
+                    "Airspy HF+ has an attenuator only; use RF_ATTEN".into(),
+                ))
+            }
+            "elad" => {
+                return Err(Error::Unavailable(
+                    "ELAD has only a 12 dB attenuator switch; use RF_ATTEN".into(),
+                ))
+            }
+            "sdrplay" => {
+                return Err(Error::Unavailable(
+                    "SDRplay gain is an LNA state / IF reduction without a calibrated dB value; use RF_ATTEN"
+                        .into(),
+                ))
             }
             _ => return Err(Error::Unavailable("gain control not supported".into())),
         };
@@ -571,25 +722,54 @@ impl Source for NativeSource {
             return Ok(0.0);
         }
         let db = db.abs();
-        let Some(cmd) = &self.cmd else {
+        let Some(cmd) = self.cmd.clone() else {
             return Ok(0.0);
         };
+        let cmd = &cmd;
         let tenths = (db * 10.0).round() as u32;
-        match self.hardware.as_str() {
-            // Airspy HF+ and RX-888 carry the step magnitude in tenths, with
-            // the driver applying the sign.
-            "airspyhf" => cmd_ok(cmd.command(0x32, tenths))?,
-            "rx888" => cmd_ok(cmd.command(0x31, tenths))?,
-            // ELAD's attenuator is a switch, not a dB value.
-            "elad" => {
-                let on = db > 0.0;
-                cmd_ok(cmd.command(0x30, on as u32))?;
-                return Ok(if on { db } else { 0.0 });
+        let applied = match self.hardware.as_str() {
+            // Airspy HF+ carries the step magnitude in tenths, with the driver
+            // applying the sign.  Report the step the hardware actually
+            // selected: asking for 1 dB closes a 6 dB pad.
+            "airspyhf" => {
+                // The attenuator is only obeyed with the AGC off.
+                self.set_agc(false)?;
+                let (_, applied) = gain::airspyhf_attenuator_step(db);
+                cmd_ok(cmd.command(0x32, (applied * 10.0).round() as u32))?;
+                applied
             }
-            // The RTL-SDR has no front-end attenuator.
-            _ => return Ok(0.0),
-        }
-        Ok(db)
+            "rx888" => {
+                cmd_ok(cmd.command(0x31, tenths))?;
+                db
+            }
+            // ELAD's attenuator is a 12 dB switch, not a dB value.
+            "elad" => {
+                let (on, applied) = gain::elad_attenuator(db);
+                cmd_ok(cmd.command(0x30, on as u32))?;
+                applied
+            }
+            // SDRplay has two loss controls.  Prefer the model/band LNA table
+            // (C's `RF_ATTEN`); fall back to the dB-accurate IF gain-reduction
+            // register when the driver did not report a known model.
+            "sdrplay" => {
+                self.set_agc(false)?;
+                if let Some((state, applied)) = self.sdrplay_lna_state(db) {
+                    cmd_ok(cmd.command(0x21, u32::from(state)))?;
+                    f32::from(applied)
+                } else {
+                    let applied = gain::sdrplay_if_gr_db(db, self.sdrplay_extended_if_gr);
+                    cmd_ok(cmd.command(0x20, applied as u32))?;
+                    applied as f32
+                }
+            }
+            // The RTL-SDR and other drivers have no front-end attenuator.
+            _ => 0.0,
+        };
+        self.attenuation = Some(applied);
+        Ok(applied)
+    }
+    fn attenuation_db(&self) -> Option<f32> {
+        self.attenuation
     }
     fn set_bias_tee(&mut self, on: bool) -> Result<()> {
         if let Some(cmd) = &self.cmd {

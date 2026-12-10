@@ -82,6 +82,12 @@ pub trait Source: Send {
     fn gain_db(&self) -> Option<f32> {
         None
     }
+    /// Current attenuation in dB, where the source tracks it.  Used to seed
+    /// the front-end status when the loss came from a hardware setting rather
+    /// than an explicit `atten =` request.
+    fn attenuation_db(&self) -> Option<f32> {
+        None
+    }
     /// Set attenuation in dB (RX-888 style).
     fn set_attenuation(&mut self, _db: f32) -> Result<f32> {
         Ok(0.0)
@@ -142,6 +148,19 @@ pub struct FrontendConfig {
     pub soapy_format: Option<String>,
     /// SoapySDR antenna name (`antenna =`).
     pub antenna: Option<String>,
+    /// Explicit SoapySDR library path (`library =`), overriding the built-in
+    /// search list.
+    pub library: Option<String>,
+    /// Requested device bandwidth in Hz (`bandwidth =`), applied through
+    /// `SoapySDRDevice_setBandwidth` or a driver-specific setting.
+    pub bandwidth: Option<f64>,
+    /// Per-element gain requests (`gain-stages = LNA=24,IF=40`), applied in
+    /// order after the generic gain/attenuation for devices whose gain is
+    /// split across named stages.
+    pub gain_stages: Vec<(String, f64)>,
+    /// Hardware-specific settings handed to the vendored native drivers
+    /// unchanged (the keys their `config_from_dongle()` functions read).
+    pub settings: Vec<(String, serde_json::Value)>,
     pub file: Option<PathBuf>,
     pub loop_file: bool,
     pub rtl_tcp: Option<SocketAddr>,
@@ -178,6 +197,10 @@ impl Default for FrontendConfig {
             soapy_channel: 0,
             soapy_format: None,
             antenna: None,
+            library: None,
+            bandwidth: None,
+            gain_stages: Vec::new(),
+            settings: Vec::new(),
             file: None,
             loop_file: true,
             rtl_tcp: None,
@@ -264,13 +287,15 @@ impl FrontendConfig {
                 cfg.if_fraction = v as f32;
             }
         }
-        for key in ["gain", "rfgain", "rxgain", "fegain"] {
+        for key in ["gain", "rfgain", "rxgain", "fegain", "rf-gain", "rf_gain"] {
             if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
                 cfg.gain = Some(v as f32);
                 break;
             }
         }
-        for key in ["atten", "att", "rfatten", "featten"] {
+        for key in [
+            "atten", "att", "rfatten", "featten", "rf-att", "rf_att", "rf-gr", "rf_gr",
+        ] {
             if let Some(v) = dict.get(&hardware, key).and_then(parse_number) {
                 cfg.atten = Some(v as f32);
                 break;
@@ -326,6 +351,28 @@ impl FrontendConfig {
                 cfg.antenna = Some(v.to_string());
             }
         }
+        if let Some(v) = dict.get(&hardware, "library") {
+            if !v.is_empty() {
+                cfg.library = Some(v.to_string());
+            }
+        }
+        if let Some(v) = dict
+            .get(&hardware, "bandwidth")
+            .or_else(|| dict.get(&hardware, "bw"))
+            .and_then(parse_number)
+        {
+            if v.is_finite() && v > 0.0 {
+                cfg.bandwidth = Some(v);
+            }
+        }
+        if let Some(v) = dict
+            .get(&hardware, "gain-stages")
+            .or_else(|| dict.get(&hardware, "gain_stages"))
+            .or_else(|| dict.get(&hardware, "gain-elements"))
+            .or_else(|| dict.get(&hardware, "gainstages"))
+        {
+            cfg.gain_stages = parse_gain_stages(v)?;
+        }
         if let Some(v) = dict
             .get(&hardware, "file")
             .or_else(|| dict.get(&hardware, "path"))
@@ -371,9 +418,26 @@ impl FrontendConfig {
                 }
             }
         }
+        cfg.settings = driver_settings(dict, &hardware, &cfg);
         cfg.siggen =
             sig_gen::SigGenConfig::from_dictionary(dict, &hardware, cfg.samprate, cfg.frequency);
         Ok(cfg)
+    }
+
+    /// First hardware-specific setting with the given name, if present.
+    pub fn setting(&self, name: &str) -> Option<&serde_json::Value> {
+        self.settings
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }
+
+    pub fn setting_bool(&self, name: &str) -> Option<bool> {
+        self.setting(name).and_then(serde_json::Value::as_bool)
+    }
+
+    pub fn setting_i64(&self, name: &str) -> Option<i64> {
+        self.setting(name).and_then(serde_json::Value::as_i64)
     }
 
     /// Front-end passband edges reported in status.  C uses
@@ -390,6 +454,191 @@ impl FrontendConfig {
     pub fn max_if_hz(&self) -> f32 {
         self.fe_high_edge_hz()
     }
+}
+
+/// Parse a `gain-stages = NAME=DB, ...` list.
+///
+/// The names are matched case-insensitively against the driver's
+/// `SoapySDRDevice_listGains` output.  Entries are comma-separated in the INI
+/// file (a semicolon would start a comment); the parser also accepts
+/// semicolons for callers that build the list programmatically.
+pub fn parse_gain_stages(text: &str) -> Result<Vec<(String, f64)>> {
+    let mut stages = Vec::new();
+    for part in text.split([',', ';']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, value) = part.split_once('=').ok_or_else(|| {
+            Error::config(format!(
+                "invalid gain-stages entry '{part}' (expected NAME=DB)"
+            ))
+        })?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::config(format!(
+                "invalid gain-stages entry '{part}': empty element name"
+            )));
+        }
+        let value = parse_number(value.trim()).ok_or_else(|| {
+            Error::config(format!(
+                "invalid gain-stages value '{}' for {name}",
+                value.trim()
+            ))
+        })?;
+        stages.push((name.to_string(), value));
+    }
+    Ok(stages)
+}
+
+/// First value for any of `keys` in the hardware section.
+fn first<'a>(dict: &'a Dictionary, section: &str, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| dict.get(section, k))
+}
+
+fn first_number(dict: &Dictionary, section: &str, keys: &[&str]) -> Option<f64> {
+    first(dict, section, keys).and_then(parse_number)
+}
+
+fn first_bool(dict: &Dictionary, section: &str, keys: &[&str]) -> Option<bool> {
+    first(dict, section, keys).map(crate::config::parse_bool)
+}
+
+/// Translate the C-style hardware keys into the names the vendored native
+/// drivers read through `SourceConfig::settings`.
+///
+/// Only the drivers that have settings at all are covered; a key that neither
+/// the generic parser nor the driver understands stays a harmless unknown.
+fn driver_settings(
+    dict: &Dictionary,
+    hardware: &str,
+    cfg: &FrontendConfig,
+) -> Vec<(String, serde_json::Value)> {
+    use serde_json::json;
+    let mut out: Vec<(String, serde_json::Value)> = Vec::new();
+    match hardware {
+        "sdrplay" => {
+            let extended = first_bool(
+                dict,
+                hardware,
+                &["extended-if-gr", "extended_if_gr", "extendedIfGr"],
+            )
+            .unwrap_or(false);
+            out.push(("extendedIfGr".into(), json!(extended)));
+            // `bandwidth` is a frequency in Hz (parse_number handles `k`/`m`);
+            // the driver wants the API's kHz enum value.
+            let bw_khz = first_number(dict, hardware, &["bwKhz"])
+                .or_else(|| cfg.bandwidth)
+                .map(|bw| if bw >= 100_000.0 { bw / 1000.0 } else { bw })
+                .map(|khz| khz.round() as u32);
+            if let Some(khz) = bw_khz {
+                out.push(("bwKhz".into(), json!(khz)));
+            }
+            let floor = if extended { 0 } else { 20 };
+            if let Some(gr) = first_number(
+                dict,
+                hardware,
+                &["if-gr", "if_gr", "if-att", "if_att", "ifGrDb"],
+            ) {
+                out.push(("ifGrDb".into(), json!((gr.round() as i64).clamp(floor, 59))));
+            }
+            if let Some(state) =
+                first_number(dict, hardware, &["lna-state", "lna_state", "lnaState"])
+            {
+                out.push((
+                    "lnaState".into(),
+                    json!(state.round().clamp(0.0, 255.0) as u8),
+                ));
+            }
+            // C defaults `if-agc` off, and the AGC overrides the IF reduction
+            // register when it is on.  The vendored driver's own default is
+            // 50 Hz, so the port has to say "off" explicitly unless asked.
+            let agc_code = if let Some(on) = first_bool(dict, hardware, &["if-agc", "if_agc"]) {
+                // SdrPlayAgc::Hz50 is code 2; off is 0.
+                if on {
+                    2
+                } else {
+                    0
+                }
+            } else if let Some(code) = first_number(dict, hardware, &["if-agc", "if_agc"]) {
+                code.round() as i64
+            } else if cfg.agc {
+                2
+            } else {
+                0
+            };
+            out.push(("agc".into(), json!(agc_code)));
+            if let Some(setpoint) =
+                first_number(dict, hardware, &["if-agc-setpoint-dbfs", "agcSetpointDbfs"])
+            {
+                out.push(("agcSetpointDbfs".into(), json!(setpoint.round() as i64)));
+            }
+            if let Some(antenna) = &cfg.antenna {
+                out.push(("antenna".into(), json!(antenna)));
+            }
+            if let Some(duo) = first_number(dict, hardware, &["duo-tuner", "duoTuner"]) {
+                out.push(("duoTuner".into(), json!(duo.round().clamp(0.0, 1.0) as u8)));
+            }
+            for (key, aliases) in [
+                ("hdr", &["hdr"][..]),
+                ("rfNotch", &["rf-notch", "rf_notch", "rfNotch"][..]),
+                ("dabNotch", &["dab-notch", "dab_notch", "dabNotch"][..]),
+            ] {
+                if let Some(value) = first_bool(dict, hardware, aliases) {
+                    out.push((key.into(), json!(value)));
+                }
+            }
+            if let Some(bw) = first_number(dict, hardware, &["hdr-bw", "hdr_bw", "hdrBw"]) {
+                out.push(("hdrBw".into(), json!(bw.round().clamp(0.0, 3.0) as u8)));
+            }
+        }
+        "airspyhf" => {
+            // C defaults hf-agc off and lib-dsp on; the vendored driver's
+            // defaults differ, so make the port's defaults explicit.
+            let agc = first_bool(dict, hardware, &["hf-agc", "agc"]).unwrap_or(cfg.agc);
+            out.push(("agc".into(), json!(agc)));
+            if let Some(high) = first_bool(dict, hardware, &["agc-thresh", "agcThresholdHigh"]) {
+                out.push(("agcThresholdHigh".into(), json!(high)));
+            }
+            // `hf-att` is the C boolean attenuator (one 6 dB step).
+            let atten_db = first_bool(dict, hardware, &["hf-att"])
+                .map(|on| {
+                    if on {
+                        -f64::from(gain::AIRSPYHF_ATTENUATOR_STEP_DB)
+                    } else {
+                        0.0
+                    }
+                })
+                .or_else(|| {
+                    first_number(dict, hardware, &["attenuatorDb", "attenuator-db", "atten"])
+                        .map(|db| -db.abs())
+                })
+                .or_else(|| cfg.atten.map(|db| -f64::from(db.abs())));
+            if let Some(db) = atten_db {
+                out.push(("attenuatorDb".into(), json!(db)));
+            }
+            if let Some(lna) = first_bool(dict, hardware, &["hf-lna", "lna"]) {
+                out.push(("lna".into(), json!(lna)));
+            }
+            if let Some(lib_dsp) = first_bool(dict, hardware, &["lib-dsp", "libDsp"]) {
+                out.push(("libDsp".into(), json!(lib_dsp)));
+            }
+            if let Some(ppb) = first_number(dict, hardware, &["calibration-ppb", "calibrationPpb"])
+            {
+                out.push(("calibrationPpb".into(), json!(ppb.round() as i32)));
+            }
+        }
+        "elad" => {
+            let attenuator = first_bool(dict, hardware, &["attenuator"])
+                .unwrap_or_else(|| cfg.atten.map(|db| db > 0.0).unwrap_or(false));
+            out.push(("attenuator".into(), json!(attenuator)));
+            if let Some(preselector) = first_bool(dict, hardware, &["preselector"]) {
+                out.push(("preselector".into(), json!(preselector)));
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Convert normalised mean sample power (full-scale ±1 per component) to the
@@ -523,6 +772,127 @@ mod tests {
             .soapy_args
             .iter()
             .any(|(k, v)| k == "serial" && v == "00000001"));
+    }
+
+    #[test]
+    fn soapy_library_bandwidth_and_gain_stages_are_parsed() {
+        let d = Dictionary::parse(
+            "[global]\nhardware = soapy\n\
+             [soapy]\ndriver = sdrplay\n\
+             library = /opt/soapy/libSoapySDR.so\n\
+             bandwidth = 1536k\n\
+             gain-stages = LNA=24, IF = 37, AUX=2\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.library.as_deref(), Some("/opt/soapy/libSoapySDR.so"));
+        assert_eq!(cfg.bandwidth, Some(1_536_000.0));
+        assert_eq!(
+            cfg.gain_stages,
+            vec![
+                ("LNA".to_string(), 24.0),
+                ("IF".to_string(), 37.0),
+                ("AUX".to_string(), 2.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn gain_stage_syntax_rejects_malformed_entries() {
+        assert!(parse_gain_stages("LNA=24,IF=37").is_ok());
+        assert!(matches!(parse_gain_stages("LNA"), Err(Error::Config(_))));
+        assert!(matches!(parse_gain_stages("=12"), Err(Error::Config(_))));
+        assert!(matches!(
+            parse_gain_stages("LNA=abc"),
+            Err(Error::Config(_))
+        ));
+        assert_eq!(parse_gain_stages(" , ; ").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn sdrplay_driver_settings_translate_c_style_keys() {
+        let d = Dictionary::parse(
+            "[global]\nhardware = sdrplay\n\
+             [sdrplay]\n\
+             bandwidth = 600k\n\
+             if-gr = 31\n\
+             lna-state = 5\n\
+             extended-if-gr = no\n\
+             if-agc = yes\n\
+             antenna = Antenna B\n\
+             rf-notch = on\n\
+             dab-notch = off\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.setting("bwKhz").and_then(|v| v.as_u64()), Some(600));
+        assert_eq!(cfg.setting_i64("ifGrDb"), Some(31));
+        assert_eq!(cfg.setting_i64("lnaState"), Some(5));
+        assert_eq!(cfg.setting_bool("extendedIfGr"), Some(false));
+        assert_eq!(cfg.setting_i64("agc"), Some(2));
+        assert_eq!(
+            cfg.setting("antenna").and_then(|v| v.as_str()),
+            Some("Antenna B")
+        );
+        assert_eq!(cfg.setting_bool("rfNotch"), Some(true));
+        assert_eq!(cfg.setting_bool("dabNotch"), Some(false));
+    }
+
+    #[test]
+    fn sdrplay_if_gr_is_clamped_to_the_configured_floor() {
+        let d = Dictionary::parse(
+            "[global]\nhardware = sdrplay\n[sdrplay]\nif-gr = 3\nlna-state = 0\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.setting_i64("ifGrDb"), Some(20));
+        // The AGC would otherwise override the IF reduction; C defaults it off.
+        assert_eq!(cfg.setting_i64("agc"), Some(0));
+        let d = Dictionary::parse(
+            "[global]\nhardware = sdrplay\n[sdrplay]\nextended-if-gr = yes\nif-gr = 3\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.setting_i64("ifGrDb"), Some(3));
+    }
+
+    #[test]
+    fn sdrplay_rf_and_if_att_synonyms_reach_the_right_controls() {
+        let d = Dictionary::parse(
+            "[global]\nhardware = sdrplay\n[sdrplay]\nrf-att = 18\nif-att = 31\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        // RF attenuation is the generic control (LNA state) ...
+        assert_eq!(cfg.atten, Some(18.0));
+        // ... while IF attenuation is the decibel-accurate IF reduction.
+        assert_eq!(cfg.setting_i64("ifGrDb"), Some(31));
+    }
+
+    #[test]
+    fn airspyhf_and_elad_settings_are_translated() {
+        let d = Dictionary::parse(
+            "[global]\nhardware = airspyhf\n\
+             [airspyhf]\n\
+             hf-agc = no\nhf-att = yes\nhf-lna = yes\nlib-dsp = no\nagc-thresh = yes\n",
+        )
+        .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.setting_bool("agc"), Some(false));
+        assert_eq!(
+            cfg.setting("attenuatorDb").and_then(|v| v.as_f64()),
+            Some(-6.0)
+        );
+        assert_eq!(cfg.setting_bool("lna"), Some(true));
+        assert_eq!(cfg.setting_bool("libDsp"), Some(false));
+        assert_eq!(cfg.setting_bool("agcThresholdHigh"), Some(true));
+
+        let d =
+            Dictionary::parse("[global]\nhardware = elad\n[elad]\natten = 12\npreselector = no\n")
+                .unwrap();
+        let cfg = FrontendConfig::from_dictionary(&d).unwrap();
+        assert_eq!(cfg.setting_bool("attenuator"), Some(true));
+        assert_eq!(cfg.setting_bool("preselector"), Some(false));
     }
 
     #[test]

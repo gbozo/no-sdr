@@ -173,6 +173,17 @@ impl Source for SdrPlaySource {
     }
 }
 
+impl SdrPlaySource {
+    /// Model label (`RSP1A`, `RSPdx R2`, ...) while the handle is still owned
+    /// by this adapter.  The ka9q front-end uses it to select the API's
+    /// gain-reduction table for `RF_ATTEN`.
+    pub fn model_label(&self) -> Option<String> {
+        self.handle
+            .as_ref()
+            .map(|handle| handle.model().label().to_string())
+    }
+}
+
 fn run_stream(
     mut handle: SdrPlayHandle,
     mut cmd_rx: mpsc::UnboundedReceiver<SourceCommand>,

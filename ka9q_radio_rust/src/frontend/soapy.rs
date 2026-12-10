@@ -125,6 +125,11 @@ type GetGainFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> f64;
 type SetGainModeFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, bool) -> c_int;
 type HasGainModeFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> bool;
 type SetAntennaFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char) -> c_int;
+type SetFrequencyCorrectionFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, f64) -> c_int;
+type HasFrequencyCorrectionFn = unsafe extern "C" fn(*const c_void, c_int, c_size_t) -> bool;
+type GetFrequencyCorrectionFn = unsafe extern "C" fn(*const c_void, c_int, c_size_t) -> f64;
+type SetBandwidthFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, f64) -> c_int;
+type GetBandwidthFn = unsafe extern "C" fn(*const c_void, c_int, c_size_t) -> f64;
 type GetNumChannelsFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_size_t;
 type GetStreamFormatsFn =
     unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *mut c_size_t) -> *mut *mut c_char;
@@ -183,6 +188,11 @@ struct Api {
     set_gain_mode: Option<SetGainModeFn>,
     has_gain_mode: Option<HasGainModeFn>,
     set_antenna: Option<SetAntennaFn>,
+    set_frequency_correction: Option<SetFrequencyCorrectionFn>,
+    has_frequency_correction: Option<HasFrequencyCorrectionFn>,
+    get_frequency_correction: Option<GetFrequencyCorrectionFn>,
+    set_bandwidth: Option<SetBandwidthFn>,
+    get_bandwidth: Option<GetBandwidthFn>,
     get_num_channels: Option<GetNumChannelsFn>,
     get_stream_formats: Option<GetStreamFormatsFn>,
     strings_clear: Option<StringsClearFn>,
@@ -196,14 +206,19 @@ struct Api {
 }
 
 impl Api {
-    fn load() -> Result<Self> {
-        let names = [
-            "libSoapySDR.so.0.8",
-            "libSoapySDR.so.0",
-            "libSoapySDR.so",
-            "/usr/lib/x86_64-linux-gnu/libSoapySDR.so.0",
-            "/usr/local/lib/libSoapySDR.so",
-        ];
+    /// Load `libSoapySDR`, either from an explicit `library =` path or from
+    /// the usual distribution names.
+    fn load(path: Option<&str>) -> Result<Self> {
+        let names: Vec<&str> = match path {
+            Some(path) => vec![path],
+            None => vec![
+                "libSoapySDR.so.0.8",
+                "libSoapySDR.so.0",
+                "libSoapySDR.so",
+                "/usr/lib/x86_64-linux-gnu/libSoapySDR.so.0",
+                "/usr/local/lib/libSoapySDR.so",
+            ],
+        };
         let mut lib = None;
         let mut last = None;
         for n in names {
@@ -216,10 +231,16 @@ impl Api {
             }
         }
         let lib = lib.ok_or_else(|| {
-            Error::Unavailable(format!(
-                "SoapySDR not found ({}); install libsoapysdr0.8 or use sig_gen",
-                last.map(|e| e.to_string()).unwrap_or_default()
-            ))
+            Error::Unavailable(match path {
+                Some(path) => format!(
+                    "SoapySDR library '{path}' could not be loaded: {}",
+                    last.map(|e| e.to_string()).unwrap_or_default()
+                ),
+                None => format!(
+                    "SoapySDR not found ({}); install libsoapysdr0.8 or use sig_gen",
+                    last.map(|e| e.to_string()).unwrap_or_default()
+                ),
+            })
         })?;
         unsafe {
             Ok(Self {
@@ -242,6 +263,20 @@ impl Api {
                 set_gain_mode: lib.get(b"SoapySDRDevice_setGainMode").ok().map(|s| *s),
                 has_gain_mode: lib.get(b"SoapySDRDevice_hasGainMode").ok().map(|s| *s),
                 set_antenna: lib.get(b"SoapySDRDevice_setAntenna").ok().map(|s| *s),
+                set_frequency_correction: lib
+                    .get(b"SoapySDRDevice_setFrequencyCorrection")
+                    .ok()
+                    .map(|s| *s),
+                has_frequency_correction: lib
+                    .get(b"SoapySDRDevice_hasFrequencyCorrection")
+                    .ok()
+                    .map(|s| *s),
+                get_frequency_correction: lib
+                    .get(b"SoapySDRDevice_getFrequencyCorrection")
+                    .ok()
+                    .map(|s| *s),
+                set_bandwidth: lib.get(b"SoapySDRDevice_setBandwidth").ok().map(|s| *s),
+                get_bandwidth: lib.get(b"SoapySDRDevice_getBandwidth").ok().map(|s| *s),
                 get_num_channels: lib.get(b"SoapySDRDevice_getNumChannels").ok().map(|s| *s),
                 get_stream_formats: lib.get(b"SoapySDRDevice_getStreamFormats").ok().map(|s| *s),
                 strings_clear: lib.get(b"SoapySDRStrings_clear").ok().map(|s| *s),
@@ -421,11 +456,13 @@ enum SampleFormat {
 }
 
 impl SampleFormat {
+    /// Parse a Soapy format name or one of the common aliases used in config
+    /// files and driver documentation.
     fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_uppercase().as_str() {
-            "CS16" => Some(Self::Cs16),
-            "CF32" => Some(Self::Cf32),
-            "CS8" => Some(Self::Cs8),
+            "CS16" | "C16" | "I16" | "S16" | "INT16" | "COMPLEX_INT16" => Some(Self::Cs16),
+            "CF32" | "C32" | "F32" | "FLOAT32" | "COMPLEX_FLOAT32" => Some(Self::Cf32),
+            "CS8" | "C8" | "I8" | "S8" | "INT8" | "COMPLEX_INT8" => Some(Self::Cs8),
             _ => None,
         }
     }
@@ -473,6 +510,8 @@ pub struct SoapySource {
     gain_mode_supported: bool,
     gain_elements: Vec<GainElement>,
     calibrate: f64,
+    ppm: i32,
+    bandwidth: Option<f64>,
     raw: Vec<u8>,
     samples: u64,
     overranges: u64,
@@ -483,7 +522,7 @@ unsafe impl Send for SoapySource {}
 
 impl SoapySource {
     pub fn open(cfg: &FrontendConfig) -> Result<Self> {
-        let api = Api::load()?;
+        let api = Api::load(cfg.library.as_deref())?;
         let mut pairs = cfg.soapy_args.clone();
         if !pairs.iter().any(|(k, _)| k == "driver") {
             let driver = soapy_driver_name(&cfg.hardware);
@@ -559,6 +598,8 @@ impl SoapySource {
             gain_mode_supported: false,
             gain_elements: Vec::new(),
             calibrate: cfg.calibrate,
+            ppm: 0,
+            bandwidth: None,
             raw: Vec::new(),
             samples: 0,
             overranges: 0,
@@ -608,6 +649,34 @@ impl SoapySource {
                 let actual = get(s.dev, SOAPY_SDR_RX, channel);
                 if actual.is_finite() && actual > 0.0 {
                     s.samprate = actual;
+                }
+            }
+            // A configured bandwidth is an explicit operator request, like
+            // the antenna.  Some drivers refuse a width their sample rate
+            // cannot carry, so a failure is reported rather than ignored.
+            if let Some(bw) = cfg.bandwidth {
+                match s.api.set_bandwidth {
+                    Some(set) => {
+                        let rc = set(s.dev, SOAPY_SDR_RX, channel, bw);
+                        if rc != 0 {
+                            let error = s.api.error_text();
+                            (s.api.unmake)(s.dev);
+                            s.dev = std::ptr::null_mut();
+                            return Err(Error::frontend(format!(
+                                "SoapySDR setBandwidth({bw:.0} Hz): {error}"
+                            )));
+                        }
+                        s.bandwidth = Some(
+                            s.api
+                                .get_bandwidth
+                                .map(|get| get(s.dev, SOAPY_SDR_RX, channel))
+                                .filter(|actual| actual.is_finite() && *actual > 0.0)
+                                .unwrap_or(bw),
+                        );
+                    }
+                    None => eprintln!(
+                        "SoapySDR bandwidth {bw:.0} Hz requested but setBandwidth is unavailable"
+                    ),
                 }
             }
         }
@@ -709,6 +778,9 @@ impl SoapySource {
             s.apply_gain()?;
         } else {
             s.rf_gain = s.nominal_gain as f32;
+        }
+        if !cfg.gain_stages.is_empty() {
+            s.apply_gain_stages(&cfg.gain_stages)?;
         }
 
         // Pick the stream format: explicit config first, then CS16, CF32 and
@@ -839,6 +911,67 @@ impl SoapySource {
         Ok(self.rf_gain)
     }
 
+    /// Program `gain-stages = NAME=DB, ...` through the per-element API.
+    ///
+    /// Explicit stage values are applied after the generic gain/attenuation,
+    /// so on a device that exposes both the stage request wins.  A name the
+    /// driver did not report is an error: silently dropping a gain setting is
+    /// how a receiver ends up deaf for reasons nobody can see.
+    fn apply_gain_stages(&mut self, stages: &[(String, f64)]) -> Result<()> {
+        if self.agc {
+            self.set_gain_mode(false)?;
+        }
+        let Some(set) = self.api.set_gain_element else {
+            return Err(Error::Unavailable(
+                "SoapySDR setGainElement is unavailable; gain-stages cannot be applied".into(),
+            ));
+        };
+        for (name, db) in stages {
+            let element = self
+                .gain_elements
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| {
+                    let available: Vec<&str> =
+                        self.gain_elements.iter().map(|e| e.name.as_str()).collect();
+                    Error::config(format!(
+                        "SoapySDR gain stage '{name}' was not reported (available: {})",
+                        if available.is_empty() {
+                            "none".to_string()
+                        } else {
+                            available.join(", ")
+                        }
+                    ))
+                })?
+                .clone();
+            let value = snap_gain_to_element(&element, *db);
+            let c_name = CString::new(element.name.as_str()).unwrap_or_default();
+            let rc = unsafe { set(self.dev, SOAPY_SDR_RX, self.channel, c_name.as_ptr(), value) };
+            if rc != 0 {
+                return Err(Error::frontend(format!(
+                    "SoapySDR setGainElement({}={value:.1} dB): {}",
+                    element.name,
+                    self.api.error_text()
+                )));
+            }
+            eprintln!(
+                "SoapySDR gain stage {} = {value:.1} dB (requested {db:.1})",
+                element.name
+            );
+        }
+        // The stage split is now the driver's state; publish the overall gain
+        // it reports so scale_AD uses the same number the device does.
+        if let Some(get) = self.api.get_gain {
+            let actual = unsafe { get(self.dev, SOAPY_SDR_RX, self.channel) };
+            if actual.is_finite() {
+                self.nominal_gain = actual;
+                self.attenuation = 0.0;
+                self.rf_gain = actual as f32;
+            }
+        }
+        Ok(())
+    }
+
     fn apply_gain_generic(&mut self, requested: f64) -> Result<f64> {
         let rc = unsafe { (self.api.set_gain)(self.dev, SOAPY_SDR_RX, self.channel, requested) };
         if rc != 0 {
@@ -858,6 +991,16 @@ impl SoapySource {
     /// or driver does not expose them).
     pub fn gain_elements(&self) -> &[GainElement] {
         &self.gain_elements
+    }
+
+    /// Crystal correction last accepted by the driver, ppm.
+    pub fn ppm(&self) -> i32 {
+        self.ppm
+    }
+
+    /// Bandwidth the driver reported after `bandwidth =` was applied, Hz.
+    pub fn bandwidth(&self) -> Option<f64> {
+        self.bandwidth
     }
 }
 
@@ -951,6 +1094,47 @@ impl Source for SoapySource {
         }
         Ok(())
     }
+    /// Apply a crystal correction through the Soapy API's own
+    /// `setFrequencyCorrection`, which is separate from `calibrate`.
+    ///
+    /// Not every driver implements it: a probe (`hasFrequencyCorrection`)
+    /// when the symbol exists, and an `Unavailable` result otherwise, so the
+    /// startup path can leave the setting alone instead of aborting.
+    fn set_ppm(&mut self, ppm: i32) -> Result<()> {
+        let Some(set) = self.api.set_frequency_correction else {
+            return Err(Error::Unavailable(
+                "SoapySDR setFrequencyCorrection is not available".into(),
+            ));
+        };
+        if let Some(has) = self.api.has_frequency_correction {
+            if !unsafe { has(self.dev, SOAPY_SDR_RX, self.channel) } {
+                return Err(Error::Unavailable(format!(
+                    "{} does not support frequency correction",
+                    self.description
+                )));
+            }
+        }
+        let rc = unsafe { set(self.dev, SOAPY_SDR_RX, self.channel, f64::from(ppm)) };
+        if rc != 0 {
+            return Err(Error::Unavailable(format!(
+                "SoapySDR setFrequencyCorrection({ppm} ppm): {}",
+                self.api.error_text()
+            )));
+        }
+        self.ppm = ppm;
+        let actual = self
+            .api
+            .get_frequency_correction
+            .map(|get| unsafe { get(self.dev, SOAPY_SDR_RX, self.channel) })
+            .filter(|v| v.is_finite());
+        if let Some(actual) = actual {
+            eprintln!(
+                "SoapySDR frequency correction {} applied ({} ppm requested)",
+                actual, ppm
+            );
+        }
+        Ok(())
+    }
     fn set_agc(&mut self, on: bool) -> Result<()> {
         self.set_gain_mode(on)
     }
@@ -969,6 +1153,11 @@ impl Source for SoapySource {
     }
     fn gain_db(&self) -> Option<f32> {
         self.rf_gain.is_finite().then_some(self.rf_gain)
+    }
+    fn attenuation_db(&self) -> Option<f32> {
+        self.attenuation
+            .is_finite()
+            .then_some(self.attenuation as f32)
     }
     fn set_attenuation(&mut self, db: f32) -> Result<f32> {
         if !db.is_finite() {
@@ -1059,7 +1248,7 @@ fn convert_samples(format: SampleFormat, raw: &[u8], out: &mut [Complex32]) -> (
 
 /// Enumerate available Soapy devices (for diagnostics).
 pub fn enumerate() -> Vec<String> {
-    let Ok(api) = Api::load() else {
+    let Ok(api) = Api::load(None) else {
         return Vec::new();
     };
     let Some(en) = api.enumerate else {
@@ -1100,6 +1289,28 @@ mod tests {
         assert_eq!(SampleFormat::parse("CS16"), Some(SampleFormat::Cs16));
         assert_eq!(SampleFormat::parse("cs8"), Some(SampleFormat::Cs8));
         assert_eq!(SampleFormat::parse("nope"), None);
+        // Common aliases seen in driver documentation and config files.
+        for alias in ["c16", "i16", "s16", "int16", "complex_int16"] {
+            assert_eq!(
+                SampleFormat::parse(alias),
+                Some(SampleFormat::Cs16),
+                "{alias}"
+            );
+        }
+        for alias in ["c32", "f32", "float32", "complex_float32"] {
+            assert_eq!(
+                SampleFormat::parse(alias),
+                Some(SampleFormat::Cf32),
+                "{alias}"
+            );
+        }
+        for alias in ["c8", "i8", "s8", "int8", "complex_int8"] {
+            assert_eq!(
+                SampleFormat::parse(alias),
+                Some(SampleFormat::Cs8),
+                "{alias}"
+            );
+        }
         assert_eq!(SampleFormat::Cf32.bits(), 1);
         assert_eq!(SampleFormat::Cs16.bits(), 16);
         assert_eq!(SampleFormat::Cs8.bits(), 8);
