@@ -77,6 +77,7 @@ Working rules for this pass:
 - `210a41b` config/global/preset completeness + beam weights.
 - `5cb8816` global TOS on sockets.
 - `2ecd2c5` control filter2/sweep/ISB options.
+- `df7875c` HDLC/AFSK/decoder/packetd parity.
 
 ## Open items
 
@@ -94,10 +95,11 @@ Working rules for this pass:
 4. Front-end backends: Soapy rate snapping/per-element gain and scale_AD are
    in; SDRplay/Airspy HF+/ELAD remain attenuator-only, and Airspy real-ADC
    absolute IF-power accounting differs by 3 dB.  `if_power_max` has no C TLV.
-5. Packetd now follows input SSRC and learns the first packet's rate; later
-   rate changes are not handled.
+5. Packetd now follows per-SSRC sessions, status-driven input joins and rate
+   changes; RTCP/SAP/Avahi and name/TOS options remain.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
-   full reorder/resequence queues are not.
+   full reorder/resequence queues are not.  AFSK has no analytic bandpass and
+   native decoder results are not persisted to SQLite.
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
    averaging clamps and full-span groups; it still reconstructs history from
    overlap-save blocks rather than a front-end raw-A/D ring.
