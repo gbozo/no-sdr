@@ -5,8 +5,9 @@
 //! slices the 2375 baud biphase symbols with several timing phases, and
 //! searches for the four-block group sync words using the RDS (26,16) BCH
 //! syndrome.  Once synced it extracts PI, PTY, TP, PS, RadioText,
-//! alternative frequencies, decoder identification bits and the 4A clock
-//! group.
+//! alternative frequencies (including AF Method B regional pairs and the
+//! LF/MF code tables), decoder identification bits, the 4A clock group and
+//! the 3A Open Data Application registry.
 //!
 //! Group sync follows the block offset words rather than assuming a group
 //! always starts at block A.  Every block is checked individually, short
@@ -31,6 +32,10 @@ const MAX_BLOCK_ERRORS: u32 = 3;
 /// keeping the false-correction rate low (the same trade-off the reference
 /// decoder documents).
 const MAX_BURST: usize = 2;
+/// Longest alternative-frequency list the standard allows.
+const MAX_AF_CODES: usize = 25;
+/// Group type code for 3A (applications identification for ODA).
+const GROUP_3A: u8 = 6;
 
 /// Generator polynomial x^10 + x^8 + x^7 + x^5 + x^4 + x^3 + 1.
 const POLY: u32 = 0x5B9;
@@ -75,6 +80,81 @@ const PTY_NAMES: [&str; 32] = [
     "Alarm",
 ];
 
+/// Frequency band used by an alternative-frequency code (EN 50067 3.2.1.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfBand {
+    /// FM band, AF codes 1..=204 (87.6..=107.9 MHz).
+    #[default]
+    Fm,
+    /// LF/MF bands, AF codes 1..=135 after an LF/MF marker (code 250).
+    LfMf,
+}
+
+/// One alternative-frequency code together with the band it was coded in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfCode {
+    pub code: u8,
+    pub band: AfBand,
+}
+
+impl AfCode {
+    /// Carrier frequency in kHz using the AF code tables, or `None` for an
+    /// unassigned code.
+    pub fn frequency_khz(self) -> Option<u32> {
+        match self.band {
+            AfBand::Fm if (1..=204).contains(&self.code) => Some(87_500 + 100 * self.code as u32),
+            // LF: code 1 = 153 kHz, code 15 = 279 kHz, 9 kHz spacing.
+            AfBand::LfMf if (1..=15).contains(&self.code) => Some(144 + 9 * self.code as u32),
+            // MF: code 16 = 531 kHz, code 135 = 1602 kHz, 9 kHz spacing.
+            AfBand::LfMf if (16..=135).contains(&self.code) => {
+                Some(522 + 9 * (self.code as u32 - 15))
+            }
+            _ => None,
+        }
+    }
+
+    /// Carrier frequency in MHz.
+    pub fn frequency_mhz(self) -> Option<f32> {
+        self.frequency_khz().map(|khz| khz as f32 / 1000.0)
+    }
+
+    fn matches_mhz(self, mhz: f32) -> bool {
+        let khz = (mhz * 1000.0).round();
+        khz >= 0.0 && self.frequency_khz() == Some(khz as u32)
+    }
+}
+
+/// How an alternative frequency relates to the programme being received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfRole {
+    /// AF Method B pair transmitted in ascending order: the paired
+    /// alternative carries the same programme as the tuned transmitter.
+    SameProgramme,
+    /// AF Method B pair transmitted in descending order: the paired
+    /// alternative carries a regional variant.
+    RegionalVariant,
+    /// Method A entry, or a list that could not be resolved to Method B
+    /// pairs.
+    Unpaired,
+}
+
+/// One resolved AF Method B pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfPair {
+    /// Frequency of the tuned transmitter repeated in this pair.
+    pub tuned: AfCode,
+    /// The frequency paired with [`AfPair::tuned`].
+    pub alternative: AfCode,
+    pub role: AfRole,
+}
+
+/// One alternative-frequency candidate tagged relative to the tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfAlternative {
+    pub code: AfCode,
+    pub role: AfRole,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RdsData {
     pub pi: u16,
@@ -86,9 +166,12 @@ pub struct RdsData {
     pub ms: bool,
     pub ps: String,
     pub rt: String,
-    /// Alternative-frequency channel codes (1..=204).  Use
-    /// [`RdsData::af_frequencies_mhz`] for the corresponding frequencies.
-    pub af: Vec<u8>,
+    /// Alternative-frequency codes in transmission order, with the band
+    /// taken from an LF/MF marker when present.  Method B lists keep their
+    /// repeated tuned frequency so the pairs can be reconstructed; use
+    /// [`RdsData::af_codes`], [`RdsData::af_frequencies_mhz`] or
+    /// [`RdsData::af_alternatives`] for deduplicated views.
+    pub af: Vec<AfCode>,
     /// True once an AF Method B list header (AF count or LF/MF marker) is seen.
     pub af_method_b: bool,
     /// Number of AFs advertised by an AF Method B header (1..=25).
@@ -113,6 +196,9 @@ pub struct RdsData {
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
     pub groups: u64,
+    /// Frequency the receiver is tuned to in MHz, when known.  AF Method B
+    /// pairs are resolved relative to this frequency.
+    pub tuned_frequency_mhz: Option<f32>,
 }
 
 impl RdsData {
@@ -120,21 +206,174 @@ impl RdsData {
         PTY_NAMES.get(self.pty as usize).copied().unwrap_or("None")
     }
 
-    /// Decode the stored AF channel codes to MHz.
+    /// Alternative-frequency channel codes in transmission order.
+    pub fn af_codes(&self) -> Vec<u8> {
+        self.af.iter().map(|code| code.code).collect()
+    }
+
+    /// Decode the stored AF codes to kHz, deduplicated and in list order.
+    pub fn af_frequencies_khz(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for code in &self.af {
+            if let Some(khz) = code.frequency_khz() {
+                if !out.contains(&khz) {
+                    out.push(khz);
+                }
+            }
+        }
+        out
+    }
+
+    /// Decode the stored AF codes to MHz, deduplicated and in list order.
     pub fn af_frequencies_mhz(&self) -> Vec<f32> {
-        decode_af_frequencies(&self.af)
+        self.af_frequencies_khz()
+            .into_iter()
+            .map(|khz| khz as f32 / 1000.0)
+            .collect()
+    }
+
+    /// Resolve the stored AF Method B list into (tuned, alternative) pairs.
+    /// The list's first frequency is the tuned transmitter (EN 50067
+    /// 3.2.1.6.3); an ascending pair carries the same programme while a
+    /// descending pair carries a regional variant.
+    pub fn af_method_b_pairs(&self) -> Vec<AfPair> {
+        let Some(tuned) = self.af.first().copied() else {
+            return Vec::new();
+        };
+        self.af_pairs_around(tuned)
+    }
+
+    /// Same-programme alternatives from the Method B pairs, in list order.
+    pub fn af_same_programme(&self) -> Vec<AfCode> {
+        self.af_method_b_pairs()
+            .into_iter()
+            .filter(|pair| pair.role == AfRole::SameProgramme)
+            .map(|pair| pair.alternative)
+            .collect()
+    }
+
+    /// Regional-variant alternatives from the Method B pairs, in list order.
+    pub fn af_regional_variants(&self) -> Vec<AfCode> {
+        self.af_method_b_pairs()
+            .into_iter()
+            .filter(|pair| pair.role == AfRole::RegionalVariant)
+            .map(|pair| pair.alternative)
+            .collect()
+    }
+
+    /// Alternative frequencies ordered relative to the saved tuning.
+    pub fn af_alternatives(&self) -> Vec<AfAlternative> {
+        self.af_alternatives_for(self.tuned_frequency_mhz)
+    }
+
+    /// Alternative frequencies ordered relative to `tuned_mhz`: resolved
+    /// same-programme AFs first, then regional variants, then unpaired
+    /// entries.  When a supplied tuning is not the list's own tuned
+    /// frequency the pairing is meaningless, so every code is returned as
+    /// [`AfRole::Unpaired`].
+    pub fn af_alternatives_for(&self, tuned_mhz: Option<f32>) -> Vec<AfAlternative> {
+        let explicit =
+            tuned_mhz.and_then(|mhz| self.af.iter().copied().find(|c| c.matches_mhz(mhz)));
+        // The pairing is only meaningful when the tuned frequency is the
+        // list's own first frequency; a list received on some other tuning
+        // cannot be related to it without guessing.
+        let relative_known = match (tuned_mhz, self.af.first()) {
+            (None, _) => true,
+            (Some(_), Some(list_tuned)) => explicit == Some(*list_tuned),
+            (Some(_), None) => false,
+        };
+        let mut out: Vec<AfAlternative> = Vec::new();
+
+        if relative_known {
+            if let Some(list_tuned) = self.af.first().copied() {
+                let pairs = self.af_pairs_around(list_tuned);
+                if !pairs.is_empty() {
+                    for role in [AfRole::SameProgramme, AfRole::RegionalVariant] {
+                        for pair in pairs.iter().filter(|pair| pair.role == role) {
+                            if Some(pair.alternative) == explicit
+                                || out.iter().any(|entry| entry.code == pair.alternative)
+                            {
+                                continue;
+                            }
+                            out.push(AfAlternative {
+                                code: pair.alternative,
+                                role,
+                            });
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+
+        for code in &self.af {
+            if Some(*code) == explicit || out.iter().any(|entry| entry.code == *code) {
+                continue;
+            }
+            out.push(AfAlternative {
+                code: *code,
+                role: AfRole::Unpaired,
+            });
+        }
+        out
+    }
+
+    fn af_pairs_around(&self, tuned: AfCode) -> Vec<AfPair> {
+        if !self.af_method_b || self.af.len() < 3 || self.af.len() % 2 == 0 {
+            return Vec::new();
+        }
+        let mut pairs = Vec::with_capacity(self.af.len() / 2);
+        let mut i = 1;
+        while i + 1 < self.af.len() {
+            let first = self.af[i];
+            let second = self.af[i + 1];
+            let alternative = if first == tuned {
+                second
+            } else if second == tuned {
+                first
+            } else {
+                // Both entries of a Method B pair include the tuned
+                // frequency; anything else is not a pair list.
+                return Vec::new();
+            };
+            let role = match (first.frequency_khz(), second.frequency_khz()) {
+                (Some(a), Some(b)) if a < b => AfRole::SameProgramme,
+                (Some(a), Some(b)) if a > b => AfRole::RegionalVariant,
+                _ => return Vec::new(),
+            };
+            pairs.push(AfPair {
+                tuned,
+                alternative,
+                role,
+            });
+            i += 2;
+        }
+        pairs
+    }
+
+    /// ODA registration for a group type code, if any.
+    pub fn oda_entry(&self, group: u8) -> Option<&OdaEntry> {
+        self.oda.iter().find(|entry| entry.group == group)
+    }
+
+    /// Generic ODA payload last seen in a group assigned to an application.
+    pub fn oda_payload(&self, group: u8) -> Option<&OdaPayload> {
+        self.oda_entry(group)?.last_data.as_ref()
+    }
+
+    /// True when a group type code has been reassigned to an ODA.
+    pub fn is_oda_group(&self, group: u8) -> bool {
+        self.oda_entry(group).is_some()
     }
 
     /// ODA application id assigned to a group type code, if any.
     pub fn oda_app_for(&self, group: u8) -> Option<u16> {
-        self.oda
-            .iter()
-            .find(|entry| entry.group == group)
-            .map(|entry| entry.app_id)
+        self.oda_entry(group).map(|entry| entry.app_id)
     }
 }
 
-fn decode_af_frequencies(codes: &[u8]) -> Vec<f32> {
+/// Decode FM-only AF codes (EON mapped lists are always FM).
+fn decode_fm_af_frequencies(codes: &[u8]) -> Vec<f32> {
     // AF code 1 is 87.6 MHz; code 204 is 107.9 MHz.
     codes
         .iter()
@@ -162,11 +401,11 @@ pub struct EonEntry {
 
 impl EonEntry {
     pub fn af_frequencies_mhz(&self) -> Vec<f32> {
-        decode_af_frequencies(&self.af)
+        decode_fm_af_frequencies(&self.af)
     }
 
     pub fn mapped_frequencies_mhz(&self) -> Vec<f32> {
-        decode_af_frequencies(&self.mapped_frequencies)
+        decode_fm_af_frequencies(&self.mapped_frequencies)
     }
 
     pub fn pty_name(&self) -> &'static str {
@@ -192,16 +431,65 @@ pub struct OdaEntry {
     pub group: u8,
     /// Application identifier from block D.
     pub app_id: u16,
-    /// Application-specific message bits from block C.
+    /// Application-specific message bits from block C of the 3A group.
     pub message: u16,
     pub last_data: Option<OdaPayload>,
 }
 
+impl OdaEntry {
+    /// Last raw payload captured in the group assigned to this application.
+    pub fn last_payload(&self) -> Option<&OdaPayload> {
+        self.last_data.as_ref()
+    }
+}
+
+/// Generic view of the application data carried by an ODA-assigned group.
+///
+/// The payload is the five low bits of block B plus block C and block D (37
+/// bits, version A), or the five low bits of block B plus block D (21 bits,
+/// version B).  In a version-B group block C carries the PI (C'), not
+/// application data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OdaPayload {
     pub block_b: u16,
     pub block_c: Option<u16>,
     pub block_d: Option<u16>,
+    /// True when block C is the PI (C') rather than application data.
+    pub version_b: bool,
+}
+
+impl OdaPayload {
+    /// The five application data bits at the bottom of block B.
+    pub fn block_b_low(&self) -> u8 {
+        (self.block_b & 0x1f) as u8
+    }
+
+    /// Number of application data bits carried by this group.
+    pub fn bit_len(&self) -> u8 {
+        if self.version_b {
+            21
+        } else {
+            37
+        }
+    }
+
+    /// True when every block carrying application data was received.
+    pub fn is_complete(&self) -> bool {
+        self.block_d.is_some() && (self.version_b || self.block_c.is_some())
+    }
+
+    /// Application data bits packed most-significant first.  Missing blocks
+    /// read as zero; block C is omitted for version-B payloads.
+    pub fn bits(&self) -> u64 {
+        let block_b = self.block_b_low() as u64;
+        if self.version_b {
+            (block_b << 16) | self.block_d.unwrap_or(0) as u64
+        } else {
+            (block_b << 32)
+                | ((self.block_c.unwrap_or(0) as u64) << 16)
+                | self.block_d.unwrap_or(0) as u64
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -544,6 +832,10 @@ impl Pipeline {
         self.missing_pi = 0;
     }
 
+    fn set_tuned_frequency_mhz(&mut self, mhz: Option<f32>) {
+        self.data.tuned_frequency_mhz = mhz.filter(|mhz| mhz.is_finite() && *mhz > 0.0);
+    }
+
     fn parse_group(&mut self, blocks: [Option<u16>; 4]) {
         let [a, b, c, d] = blocks;
 
@@ -580,13 +872,25 @@ impl Pipeline {
         self.data.pty = pty;
         let group_code = (group_type << 1) | version;
         self.data.last_group = Some(group_code);
-        self.capture_oda_data(group_code, b, c, d);
+
+        // Group 3A is the ODA registry itself and is always decoded.
+        if group_code == GROUP_3A {
+            self.parse_group3a(b, c, d);
+            return;
+        }
+
+        self.capture_oda_data(group_code, b, c, d, version == 1);
+        if self.data.is_oda_group(group_code) {
+            // The group has been reassigned to an ODA, so blocks C/D are
+            // application data and the standard handler must not consume
+            // them.  For version-B groups block C is the PI (C').
+            return;
+        }
 
         match (group_type, version) {
             (0, _) => self.parse_group0(b, c, d),
             (1, _) => self.parse_group1(version, c, d),
             (2, _) => self.parse_group2(b, version, c, d),
-            (3, 0) => self.parse_group3a(b, c, d),
             (4, 0) => self.parse_group4a(b, c, d),
             (10, 0) => self.parse_group10a(b, c, d),
             (14, 0) => self.parse_group14a(b, c, d),
@@ -637,8 +941,29 @@ impl Pipeline {
     fn add_af_code(&mut self, code: u8) {
         match code {
             1..=204 => {
-                if !self.data.af.contains(&code) {
-                    self.data.af.push(code);
+                let band = if self.data.af_lf_mf {
+                    AfBand::LfMf
+                } else {
+                    AfBand::Fm
+                };
+                let af = AfCode { code, band };
+                if af.frequency_khz().is_none() {
+                    return;
+                }
+                if self.data.af_method_b {
+                    // A Method B list repeats the tuned frequency in every
+                    // pair, so keep transmission order (and duplicates) up
+                    // to the advertised count.
+                    let limit = self
+                        .data
+                        .af_count
+                        .unwrap_or(MAX_AF_CODES as u8)
+                        .min(MAX_AF_CODES as u8) as usize;
+                    if self.data.af.len() < limit {
+                        self.data.af.push(af);
+                    }
+                } else if self.data.af.len() < MAX_AF_CODES && !self.data.af.contains(&af) {
+                    self.data.af.push(af);
                 }
             }
             205 => {} // filler
@@ -650,12 +975,22 @@ impl Pipeline {
                 self.data.af_lf_mf = false;
             }
             225..=249 => {
-                // AF Method B header: number of AFs in the list.
+                // AF Method B header: the list starts over and the count
+                // includes the tuned frequency.
+                self.data.af.clear();
                 self.data.af_method_b = true;
                 self.data.af_count = Some(code - 224);
+                self.data.af_lf_mf = false;
             }
             250 => {
-                // AF Method B: LF/MF frequencies follow.
+                // LF/MF frequencies follow.  When the marker starts a list it
+                // replaces any previous one; when it follows an AF-count
+                // header the header's limit still applies.  Codes already in
+                // the list keep their FM interpretation.
+                if !self.data.af_method_b {
+                    self.data.af.clear();
+                    self.data.af_count = None;
+                }
                 self.data.af_method_b = true;
                 self.data.af_lf_mf = true;
             }
@@ -669,7 +1004,16 @@ impl Pipeline {
             _ => return,
         };
         let group = (b & 0x1f) as u8;
+        // 3A is the registry itself and cannot be reassigned to an ODA.
+        if group == GROUP_3A {
+            return;
+        }
         if let Some(entry) = self.data.oda.iter_mut().find(|entry| entry.group == group) {
+            if entry.app_id != d {
+                // A different application owns the group now, so the old
+                // application's payload is stale.
+                entry.last_data = None;
+            }
             entry.app_id = d;
             entry.message = c;
         } else {
@@ -683,12 +1027,21 @@ impl Pipeline {
         }
     }
 
-    fn capture_oda_data(&mut self, group: u8, b: u16, c: Option<u16>, d: Option<u16>) {
+    fn capture_oda_data(
+        &mut self,
+        group: u8,
+        b: u16,
+        c: Option<u16>,
+        d: Option<u16>,
+        version_b: bool,
+    ) {
         if let Some(entry) = self.data.oda.iter_mut().find(|entry| entry.group == group) {
             entry.last_data = Some(OdaPayload {
                 block_b: b,
-                block_c: c,
+                // In a version-B group block C is the PI (C'), not data.
+                block_c: if version_b { None } else { c },
                 block_d: d,
+                version_b,
             });
         }
     }
@@ -1026,10 +1379,24 @@ impl RdsDecoder {
     pub fn reset(&mut self) {
         self.lp = Complex32::new(0.0, 0.0);
         self.phase_avg = Complex32::new(0.0, 0.0);
+        let tuned = self
+            .pipelines
+            .first()
+            .and_then(|p| p.data.tuned_frequency_mhz);
         for p in &mut self.pipelines {
             let phase = p.phase;
             let skip_first = p.skip_first;
             *p = Pipeline::with_parity(phase, skip_first);
+            p.data.tuned_frequency_mhz = tuned;
+        }
+    }
+
+    /// Record the frequency the receiver is tuned to so AF Method B lists can
+    /// be resolved into same-programme and regional-variant alternatives.
+    /// Pass `None` to clear it.
+    pub fn set_tuned_frequency_mhz(&mut self, mhz: Option<f32>) {
+        for p in &mut self.pipelines {
+            p.set_tuned_frequency_mhz(mhz);
         }
     }
 
@@ -1149,6 +1516,17 @@ mod tests {
         out
     }
 
+    /// Feed the two AF codes carried in block C of a 0A group.
+    fn feed_af_pair(pipeline: &mut Pipeline, pi: u16, first: u8, second: u8) {
+        let group = vec![
+            (pi, Offset::A),
+            (block_b(0, 0, true, 10, 0), Offset::B),
+            (((first as u16) << 8) | second as u16, Offset::C),
+            (0, Offset::D),
+        ];
+        feed_group(pipeline, &group);
+    }
+
     fn group0(
         pi: u16,
         segment: u8,
@@ -1228,7 +1606,7 @@ mod tests {
         feed_group(&mut pipeline, &group0(0x1234, 1, b"ST", None, false));
         feed_group(&mut pipeline, &group0(0x1234, 3, b"  ", None, false));
         assert_eq!(pipeline.data.pi, 0x1234);
-        assert_eq!(pipeline.data.af, vec![95, 100]);
+        assert_eq!(pipeline.data.af_codes(), vec![95, 100]);
         assert_eq!(pipeline.data.ps, "TESTEF");
     }
 
@@ -1267,7 +1645,7 @@ mod tests {
         feed_group(&mut pipeline, &group0(0x1234, 3, b"  ", None, false));
         assert_eq!(pipeline.data.ps, "TESTFM");
         assert_eq!(pipeline.data.di, 0b0010); // d1 from segment 2
-        assert_eq!(pipeline.data.af, vec![95, 100]);
+        assert_eq!(pipeline.data.af_codes(), vec![95, 100]);
         assert_eq!(pipeline.data.af_frequencies_mhz(), vec![97.0, 97.5]);
         assert!(pipeline.data.tp);
         assert_eq!(pipeline.data.pty, 10);
@@ -1275,38 +1653,258 @@ mod tests {
     }
 
     #[test]
-    fn af_ignores_special_codes() {
+    fn af_special_codes_and_lf_mf_marker() {
         let mut pipeline = Pipeline::new(0.0);
-        let group = vec![
-            (0x1234, Offset::A),
-            (block_b(0, 0, false, 0, 0), Offset::B),
-            // 205 filler, 224 no-AF, 225 AF-count, 250 LF/MF marker and one
-            // real code.
-            ((205u16 << 8) | 224, Offset::C),
-            (0, Offset::D),
-        ];
-        feed_group(&mut pipeline, &group);
+        // 205 filler and 224 no-AF clear the list.
+        feed_af_pair(&mut pipeline, 0x1234, 205, 224);
         assert_eq!(pipeline.data.af_count, Some(0));
         assert!(!pipeline.data.af_method_b);
-        let group = vec![
-            (0x1234, Offset::A),
-            (block_b(0, 0, false, 0, 0), Offset::B),
-            ((225u16 << 8) | 250, Offset::C),
-            (0, Offset::D),
-        ];
-        feed_group(&mut pipeline, &group);
+        assert!(pipeline.data.af.is_empty());
+
+        // 226 is a Method B header advertising two AFs; 250 makes the two
+        // codes that follow LF/MF frequencies.
+        feed_af_pair(&mut pipeline, 0x1234, 226, 250);
         assert!(pipeline.data.af_method_b);
-        assert_eq!(pipeline.data.af_count, Some(1));
+        assert_eq!(pipeline.data.af_count, Some(2));
         assert!(pipeline.data.af_lf_mf);
-        let group = vec![
-            (0x1234, Offset::A),
-            (block_b(0, 0, false, 0, 0), Offset::B),
-            ((1u16 << 8) | 2, Offset::C),
-            (0, Offset::D),
+        feed_af_pair(&mut pipeline, 0x1234, 1, 2);
+        assert_eq!(pipeline.data.af_codes(), vec![1, 2]);
+        assert_eq!(
+            pipeline.data.af,
+            vec![
+                AfCode {
+                    code: 1,
+                    band: AfBand::LfMf
+                },
+                AfCode {
+                    code: 2,
+                    band: AfBand::LfMf
+                },
+            ]
+        );
+        // LF/MF code 1 is 153 kHz and code 2 is 162 kHz, not 87.6/87.7 MHz.
+        assert_eq!(pipeline.data.af_frequencies_khz(), vec![153, 162]);
+        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![0.153, 0.162]);
+    }
+
+    #[test]
+    fn lf_mf_af_code_table_ranges() {
+        assert_eq!(
+            AfCode {
+                code: 1,
+                band: AfBand::Fm
+            }
+            .frequency_khz(),
+            Some(87_600)
+        );
+        assert_eq!(
+            AfCode {
+                code: 204,
+                band: AfBand::Fm
+            }
+            .frequency_khz(),
+            Some(107_900)
+        );
+        assert_eq!(
+            AfCode {
+                code: 1,
+                band: AfBand::LfMf
+            }
+            .frequency_khz(),
+            Some(153)
+        );
+        assert_eq!(
+            AfCode {
+                code: 15,
+                band: AfBand::LfMf
+            }
+            .frequency_khz(),
+            Some(279)
+        );
+        assert_eq!(
+            AfCode {
+                code: 16,
+                band: AfBand::LfMf
+            }
+            .frequency_khz(),
+            Some(531)
+        );
+        assert_eq!(
+            AfCode {
+                code: 100,
+                band: AfBand::LfMf
+            }
+            .frequency_khz(),
+            Some(1_287)
+        );
+        assert_eq!(
+            AfCode {
+                code: 135,
+                band: AfBand::LfMf
+            }
+            .frequency_khz(),
+            Some(1_602)
+        );
+        assert_eq!(
+            AfCode {
+                code: 136,
+                band: AfBand::LfMf
+            }
+            .frequency_khz(),
+            None
+        );
+        assert_eq!(
+            AfCode {
+                code: 0,
+                band: AfBand::Fm
+            }
+            .frequency_khz(),
+            None
+        );
+    }
+
+    #[test]
+    fn lf_mf_marker_can_start_a_list() {
+        let mut pipeline = Pipeline::new(0.0);
+        // No AF-count header: code 250 on its own starts an LF/MF list.
+        feed_af_pair(&mut pipeline, 0x1234, 250, 1);
+        feed_af_pair(&mut pipeline, 0x1234, 16, 205);
+        assert!(pipeline.data.af_method_b);
+        assert_eq!(pipeline.data.af_count, None);
+        assert!(pipeline.data.af_lf_mf);
+        assert_eq!(pipeline.data.af_frequencies_khz(), vec![153, 531]);
+    }
+
+    #[test]
+    fn af_mixed_fm_and_lf_mf_bands_keep_positions() {
+        let mut pipeline = Pipeline::new(0.0);
+        // Two AFs: the first is FM code 95 (97.0 MHz), then an LF/MF marker
+        // and code 1 (153 kHz).
+        for (first, second) in [(226, 95), (250, 1)] {
+            feed_af_pair(&mut pipeline, 0x1234, first, second);
+        }
+        assert_eq!(pipeline.data.af_frequencies_khz(), vec![97_000, 153]);
+    }
+
+    #[test]
+    fn af_method_b_pairs_ascending_and_descending() {
+        let mut pipeline = Pipeline::new(0.0);
+        // YLE Helsinki-style Method B list: header 247 = 23 AFs, the tuned
+        // 94.0 MHz frequency followed by eleven (tuned, alternative) pairs.
+        // Ascending pairs carry the same programme; descending pairs carry a
+        // regional variant.
+        let codes: [u8; 24] = [
+            247, 65, // header, tuned 94.0
+            65, 95, // 94.0 -> 97.0, same programme
+            68, 65, // 94.3 -> 94.0 descending, regional variant
+            85, 65, // 96.0 -> 94.0 descending, regional variant
+            28, 65, // 90.3 -> 94.0, same programme
+            104, 65, // 97.9 -> 94.0 descending, regional variant
+            94, 65, // 96.9 -> 94.0 descending, regional variant
+            65, 75, // 94.0 -> 95.0, same programme
+            65, 86, // 94.0 -> 96.1, same programme
+            203, 65, // 107.8 -> 94.0 descending, regional variant
+            183, 65, // 105.8 -> 94.0 descending, regional variant
+            65, 116, // 94.0 -> 99.1, same programme
         ];
-        feed_group(&mut pipeline, &group);
-        assert_eq!(pipeline.data.af, vec![1, 2]);
-        assert_eq!(pipeline.data.af_frequencies_mhz(), vec![87.6, 87.7]);
+        for pair in codes.chunks_exact(2) {
+            feed_af_pair(&mut pipeline, 0x6403, pair[0], pair[1]);
+        }
+
+        assert!(pipeline.data.af_method_b);
+        assert_eq!(pipeline.data.af_count, Some(23));
+        assert_eq!(pipeline.data.af.len(), 23);
+
+        let pairs = pipeline.data.af_method_b_pairs();
+        assert_eq!(pairs.len(), 11);
+        assert!(pairs
+            .iter()
+            .all(|pair| pair.tuned.frequency_khz() == Some(94_000)));
+
+        let khz = |role: AfRole| -> Vec<u32> {
+            pairs
+                .iter()
+                .filter(|pair| pair.role == role)
+                .map(|pair| pair.alternative.frequency_khz().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            khz(AfRole::SameProgramme),
+            vec![97_000, 90_300, 95_000, 96_100, 99_100]
+        );
+        assert_eq!(
+            khz(AfRole::RegionalVariant),
+            vec![94_300, 96_000, 97_900, 96_900, 107_800, 105_800]
+        );
+        assert_eq!(
+            pipeline
+                .data
+                .af_same_programme()
+                .iter()
+                .map(|code| code.frequency_khz().unwrap())
+                .collect::<Vec<_>>(),
+            vec![97_000, 90_300, 95_000, 96_100, 99_100]
+        );
+        assert_eq!(
+            pipeline
+                .data
+                .af_regional_variants()
+                .iter()
+                .map(|code| code.frequency_khz().unwrap())
+                .collect::<Vec<_>>(),
+            vec![94_300, 96_000, 97_900, 96_900, 107_800, 105_800]
+        );
+
+        // The tuned-relative list puts same-programme AFs first, then
+        // regional variants, and never repeats the tuned frequency.
+        pipeline.data.tuned_frequency_mhz = Some(94.0);
+        let alternatives = pipeline.data.af_alternatives();
+        assert_eq!(
+            alternatives
+                .iter()
+                .map(|entry| entry.code.frequency_khz().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                97_000, 90_300, 95_000, 96_100, 99_100, 94_300, 96_000, 97_900, 96_900, 107_800,
+                105_800
+            ]
+        );
+        assert_eq!(
+            alternatives
+                .iter()
+                .map(|entry| entry.role)
+                .collect::<Vec<_>>(),
+            vec![
+                AfRole::SameProgramme,
+                AfRole::SameProgramme,
+                AfRole::SameProgramme,
+                AfRole::SameProgramme,
+                AfRole::SameProgramme,
+                AfRole::RegionalVariant,
+                AfRole::RegionalVariant,
+                AfRole::RegionalVariant,
+                AfRole::RegionalVariant,
+                AfRole::RegionalVariant,
+                AfRole::RegionalVariant,
+            ]
+        );
+
+        // A tuning that is not in the list cannot be related to the pairs.
+        let unrelated = pipeline.data.af_alternatives_for(Some(89.3));
+        assert_eq!(unrelated.len(), 12);
+        assert!(unrelated.iter().all(|entry| entry.role == AfRole::Unpaired));
+    }
+
+    #[test]
+    fn af_method_a_stays_unpaired() {
+        let mut pipeline = Pipeline::new(0.0);
+        feed_af_pair(&mut pipeline, 0x1234, 95, 100);
+        assert!(!pipeline.data.af_method_b);
+        assert!(pipeline.data.af_method_b_pairs().is_empty());
+        let alternatives = pipeline.data.af_alternatives_for(Some(97.5));
+        assert_eq!(alternatives.len(), 1);
+        assert_eq!(alternatives[0].code.frequency_khz(), Some(97_000));
+        assert_eq!(alternatives[0].role, AfRole::Unpaired);
     }
 
     #[test]
@@ -1643,12 +2241,31 @@ mod tests {
             (0xef01, Offset::D),
         ];
         feed_group(&mut pipeline, &group);
-        let data = pipeline.data.oda[0].last_data.as_ref().unwrap();
-        assert_eq!(data.block_b, block_b(11, 0, false, 0, 0x1f));
-        assert_eq!(data.block_c, Some(0xabcd));
-        assert_eq!(data.block_d, Some(0xef01));
+        let payload = pipeline.data.oda_payload(22).expect("ODA payload");
+        assert_eq!(payload.block_b, block_b(11, 0, false, 0, 0x1f));
+        assert_eq!(payload.block_b_low(), 0x1f);
+        assert_eq!(payload.block_c, Some(0xabcd));
+        assert_eq!(payload.block_d, Some(0xef01));
+        assert!(!payload.version_b);
+        assert_eq!(payload.bit_len(), 37);
+        assert!(payload.is_complete());
+        assert_eq!(payload.bits(), (0x1fu64 << 32) | (0xabcd << 16) | 0xef01);
+        assert!(pipeline.data.is_oda_group(22));
 
-        // Re-registering the same group updates the assignment and keeps data.
+        // Re-registering the same application keeps the captured payload.
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(3, 0, false, 0, 22), Offset::B),
+            (0x5678, Offset::C),
+            (0x4bd7, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        assert_eq!(pipeline.data.oda[0].app_id, 0x4bd7);
+        assert_eq!(pipeline.data.oda[0].message, 0x5678);
+        assert!(pipeline.data.oda[0].last_data.is_some());
+
+        // A different application owns the group now, so the old payload is
+        // stale and must be dropped.
         let group = vec![
             (0x1234, Offset::A),
             (block_b(3, 0, false, 0, 22), Offset::B),
@@ -1657,12 +2274,78 @@ mod tests {
         ];
         feed_group(&mut pipeline, &group);
         assert_eq!(pipeline.data.oda[0].app_id, 0x1234);
-        assert_eq!(pipeline.data.oda[0].message, 0x5678);
-        assert!(pipeline.data.oda[0].last_data.is_some());
+        assert!(pipeline.data.oda[0].last_data.is_none());
 
         // New PI clears the ODA registry.
         feed_group(&mut pipeline, &group0(0x9999, 0, b"AB", None, false));
         assert!(pipeline.data.oda.is_empty());
+    }
+
+    fn register_oda(pipeline: &mut Pipeline, group: u8, app_id: u16) {
+        let assignment = vec![
+            (0x1234, Offset::A),
+            (block_b(3, 0, false, 0, group as u16), Offset::B),
+            (0, Offset::C),
+            (app_id, Offset::D),
+        ];
+        feed_group(pipeline, &assignment);
+    }
+
+    #[test]
+    fn oda_reassignment_suppresses_builtin_group_handler() {
+        let mut pipeline = Pipeline::new(0.0);
+        // 10A (group code 20) would normally carry PTYN; reassign it to an
+        // ODA and verify the built-in handler no longer consumes blocks C/D.
+        register_oda(&mut pipeline, 20, 0x4bd7);
+        assert_eq!(pipeline.data.oda_app_for(20), Some(0x4bd7));
+
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(10, 0, false, 0, 0x1f), Offset::B),
+            (0x5350, Offset::C), // "SP"
+            (0x4f52, Offset::D), // "OR"
+        ];
+        feed_group(&mut pipeline, &group);
+        assert!(pipeline.data.ptyn.is_empty());
+        let payload = pipeline.data.oda_payload(20).expect("ODA payload");
+        assert_eq!(payload.block_b_low(), 0x1f);
+        assert_eq!(payload.block_c, Some(0x5350));
+        assert_eq!(payload.block_d, Some(0x4f52));
+    }
+
+    #[test]
+    fn oda_version_b_payload_omits_pi_block() {
+        let mut pipeline = Pipeline::new(0.0);
+        // 11B (group code 23) is a valid ODA group.
+        register_oda(&mut pipeline, 23, 0x1234);
+
+        let group = vec![
+            (0x1234, Offset::A),
+            (block_b(11, 1, false, 0, 0x05), Offset::B),
+            // In a version-B group block C is the PI (C'), not ODA data.
+            (0x1234, Offset::CPrime),
+            (0xabcd, Offset::D),
+        ];
+        feed_group(&mut pipeline, &group);
+        let payload = pipeline.data.oda_payload(23).expect("ODA payload");
+        assert!(payload.version_b);
+        assert_eq!(payload.block_c, None);
+        assert_eq!(payload.block_b_low(), 0x05);
+        assert_eq!(payload.bit_len(), 21);
+        assert!(payload.is_complete());
+        assert_eq!(payload.bits(), (0x05u64 << 16) | 0xabcd);
+        assert_eq!(pipeline.data.pi, 0x1234);
+    }
+
+    #[test]
+    fn decoder_tuned_frequency_survives_reset() {
+        let mut decoder = RdsDecoder::new(1_200_000.0);
+        decoder.set_tuned_frequency_mhz(Some(94.0));
+        assert_eq!(decoder.data().tuned_frequency_mhz, Some(94.0));
+        decoder.reset();
+        assert_eq!(decoder.data().tuned_frequency_mhz, Some(94.0));
+        decoder.set_tuned_frequency_mhz(None);
+        assert_eq!(decoder.data().tuned_frequency_mhz, None);
     }
 
     #[test]
