@@ -113,6 +113,12 @@ pub struct Radiod {
 impl Radiod {
     pub fn new(cfg: RadiodConfig) -> Result<Self> {
         let dict = Dictionary::load_with_dropins(&cfg.config_file)?;
+        if let Some(tos) = dict
+            .get("global", "tos")
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            crate::multicast::set_default_tos(tos);
+        }
         let mut blocktime = dict
             .get("global", "blocktime")
             .and_then(parse_number)

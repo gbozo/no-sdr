@@ -9,6 +9,7 @@ use std::ffi::CString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -17,6 +18,16 @@ use crate::{Error, Result};
 
 /// Default Expedited Forwarding DSCP (`46 << 2`).
 pub const DEFAULT_IP_TOS: i32 = 46 << 2;
+static IP_TOS: AtomicI32 = AtomicI32::new(DEFAULT_IP_TOS);
+
+/// Override the IP TOS byte used by subsequently created UDP sockets.
+pub fn set_default_tos(tos: i32) {
+    IP_TOS.store(tos, Ordering::Relaxed);
+}
+
+fn default_tos() -> i32 {
+    IP_TOS.load(Ordering::Relaxed)
+}
 
 /// A UDP sender (unicast or multicast) with the ka9q-radio socket options.
 #[derive(Debug)]
@@ -51,7 +62,7 @@ impl UdpSender {
             "[::]:0".parse().unwrap()
         };
         socket.bind(&bind_addr.into())?;
-        set_tos(&socket, DEFAULT_IP_TOS)?;
+        set_tos(&socket, default_tos())?;
         let socket: UdpSocket = socket.into();
         if dest.ip().is_multicast() {
             set_multicast_interface(&socket, dest, iface)?;
@@ -124,7 +135,7 @@ impl UdpReceiver {
         // Large receive buffer for high-rate IQ/FFT streams.
         let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
         bind_to_iface(&socket, iface)?;
-        set_tos(&socket, DEFAULT_IP_TOS)?;
+        set_tos(&socket, default_tos())?;
         let socket: UdpSocket = socket.into();
 
         if let Some(g) = group {
