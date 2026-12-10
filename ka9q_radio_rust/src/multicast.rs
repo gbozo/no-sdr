@@ -50,7 +50,20 @@ impl UdpSender {
     /// positive TTL the output group is joined too, so IGMP-snooping switches
     /// and local listeners see our own transmissions.
     pub fn new(dest: SocketAddr, ttl: u8, loopback: bool, iface: Option<&str>) -> Result<Self> {
-        let socket = Self::open(dest, ttl, loopback, iface)?;
+        Self::with_source_port(dest, ttl, loopback, iface, 0)
+    }
+
+    /// Like [`UdpSender::new`], but tries to bind the local source port
+    /// `port` (0 = ephemeral).  Used when a TTL change rebuilds the socket so
+    /// downstream receivers keep seeing the same source port.
+    fn with_source_port(
+        dest: SocketAddr,
+        ttl: u8,
+        loopback: bool,
+        iface: Option<&str>,
+        port: u16,
+    ) -> Result<Self> {
+        let socket = Self::open(dest, ttl, loopback, iface, port)?;
         Ok(Self {
             socket,
             dest,
@@ -60,7 +73,13 @@ impl UdpSender {
         })
     }
 
-    fn open(dest: SocketAddr, ttl: u8, loopback: bool, iface: Option<&str>) -> Result<UdpSocket> {
+    fn open(
+        dest: SocketAddr,
+        ttl: u8,
+        loopback: bool,
+        iface: Option<&str>,
+        bind_port: u16,
+    ) -> Result<UdpSocket> {
         let domain = if dest.is_ipv4() {
             Domain::IPV4
         } else {
@@ -87,9 +106,9 @@ impl UdpSender {
         };
         bind_to_iface(&socket, bind_iface)?;
         let bind_addr: SocketAddr = if dest.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
+            SocketAddr::from(([0, 0, 0, 0], bind_port))
         } else {
-            "[::]:0".parse().unwrap()
+            SocketAddr::from(([0u16; 8], bind_port))
         };
         socket.bind(&bind_addr.into())?;
         set_tos(&socket, default_tos())?;
@@ -143,8 +162,27 @@ impl UdpSender {
         let local_before = self.ttl == 0;
         let local_after = ttl == 0;
         if local_before != local_after && self.dest.ip().is_multicast() {
-            let fresh = Self::new(self.dest, ttl, self.loopback, self.iface.as_deref())
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            // Keep the local source port stable for SAP/RTCP/downstream
+            // receivers.  SO_REUSEADDR lets the replacement bind the same
+            // port while the old socket is still open; fall back to an
+            // ephemeral port if the platform refuses.
+            let port = self
+                .socket
+                .local_addr()
+                .map(|a| a.port())
+                .unwrap_or_default();
+            let fresh =
+                Self::with_source_port(self.dest, ttl, self.loopback, self.iface.as_deref(), port)
+                    .or_else(|_| {
+                        Self::with_source_port(
+                            self.dest,
+                            ttl,
+                            self.loopback,
+                            self.iface.as_deref(),
+                            0,
+                        )
+                    })
+                    .map_err(|e| io::Error::other(e.to_string()))?;
             *self = fresh;
             return Ok(());
         }
@@ -217,7 +255,26 @@ pub struct UdpReceiver {
 
 impl UdpReceiver {
     /// Bind to `local` and join `group` if it is a multicast address.
+    ///
+    /// A multicast receiver joins the group on the requested interface *and*
+    /// on loopback (C's `listen_mcast()`), so `SO_BINDTODEVICE` is not used:
+    /// it would discard TTL-0 loopback traffic and limit joins to one device.
+    /// Device binding is restricted to unicast receivers, where it means
+    /// "only accept packets from this interface".
     pub fn bind(local: SocketAddr, group: Option<SocketAddr>, iface: Option<&str>) -> Result<Self> {
+        let socket = Self::open(local, iface, receiver_binds_device(group))?;
+        let socket: UdpSocket = socket.into();
+        if let Some(g) = group {
+            join_group_for_input(&socket, g, iface)?;
+        }
+        Ok(Self {
+            socket: Arc::new(socket),
+            group,
+        })
+    }
+
+    /// Open and configure the receiving socket.
+    fn open(local: SocketAddr, iface: Option<&str>, bind_device: bool) -> Result<socket2::Socket> {
         let domain = if local.is_ipv4() {
             Domain::IPV4
         } else {
@@ -229,17 +286,11 @@ impl UdpReceiver {
         socket.bind(&local.into())?;
         // Large receive buffer for high-rate IQ/FFT streams.
         let _ = socket.set_recv_buffer_size(8 * 1024 * 1024);
-        bind_to_iface(&socket, iface)?;
-        set_tos(&socket, default_tos())?;
-        let socket: UdpSocket = socket.into();
-
-        if let Some(g) = group {
-            join_group_for_input(&socket, g, iface)?;
+        if bind_device {
+            bind_to_iface(&socket, iface)?;
         }
-        Ok(Self {
-            socket: Arc::new(socket),
-            group,
-        })
+        set_tos(&socket, default_tos())?;
+        Ok(socket)
     }
 
     /// Bind to a port on the wildcard address and join `group`.
@@ -261,22 +312,23 @@ impl UdpReceiver {
         source: Option<IpAddr>,
         iface: Option<&str>,
     ) -> Result<Self> {
-        let recv = Self::bind(local, None, iface)?;
+        let multicast = group.map(|g| g.ip().is_multicast()).unwrap_or(false);
+        let socket: UdpSocket = Self::open(local, iface, receiver_binds_device(group))?.into();
         if let Some(g) = group {
-            if g.ip().is_multicast() {
+            if multicast {
                 let ssm = match (g, source) {
                     (SocketAddr::V4(a), Some(IpAddr::V4(s))) => {
-                        join_ssm(recv.socket(), *a.ip(), s, iface).is_ok()
+                        join_ssm(&socket, *a.ip(), s, iface).is_ok()
                     }
                     _ => false,
                 };
                 if !ssm {
-                    join_group_for_input(recv.socket(), g, iface)?;
+                    join_group_for_input(&socket, g, iface)?;
                 }
             }
         }
         Ok(Self {
-            socket: recv.socket,
+            socket: Arc::new(socket),
             group,
         })
     }
@@ -392,16 +444,32 @@ pub fn set_multicast_interface(
 }
 
 /// Join a multicast group, optionally on a specific interface.
+///
+/// An explicitly named interface must resolve; silently joining the default
+/// interface would hide a typo in `,iface` (and made a failed join look
+/// successful).  `None`, `""` and `"any"` mean the default interface.
 pub fn join_group(socket: &UdpSocket, group: SocketAddr, iface: Option<&str>) -> io::Result<()> {
+    let iface = iface.filter(|name| !name.is_empty() && *name != "any");
     match group {
         SocketAddr::V4(a) => {
-            let if_addr = iface
-                .and_then(resolve_iface_addr)
-                .and_then(|ip| match ip {
-                    IpAddr::V4(v4) => Some(v4),
-                    _ => None,
-                })
-                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            let if_addr = match iface {
+                Some(name) => match resolve_iface_addr(name) {
+                    Some(IpAddr::V4(v4)) => v4,
+                    Some(IpAddr::V6(_)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("interface {name} has no IPv4 address"),
+                        ))
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("unknown interface {name}"),
+                        ))
+                    }
+                },
+                None => Ipv4Addr::UNSPECIFIED,
+            };
             let rc = socket.join_multicast_v4(a.ip(), &if_addr);
             match rc {
                 Ok(()) => Ok(()),
@@ -410,7 +478,15 @@ pub fn join_group(socket: &UdpSocket, group: SocketAddr, iface: Option<&str>) ->
             }
         }
         SocketAddr::V6(a) => {
-            let idx = iface.and_then(iface_index).unwrap_or(0);
+            let idx = match iface {
+                Some(name) => iface_index(name).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unknown interface {name}"),
+                    )
+                })?,
+                None => 0,
+            };
             let rc = socket.join_multicast_v6(a.ip(), idx);
             match rc {
                 Ok(()) => Ok(()),
@@ -486,6 +562,17 @@ pub fn join_ssm(
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Should a receiving socket be bound to `iface` with `SO_BINDTODEVICE`?
+///
+/// Multicast joins are already per-interface and C also joins the group on
+/// loopback (for TTL-0 output), so binding the socket to one device would
+/// discard the loopback copy and break host-local receivers.  Unicast
+/// receivers keep the restriction: there it really means "this interface
+/// only".
+fn receiver_binds_device(group: Option<SocketAddr>) -> bool {
+    !group.map(|g| g.ip().is_multicast()).unwrap_or(false)
 }
 
 /// Bind the socket to a named interface (`SO_BINDTODEVICE`).
@@ -771,11 +858,15 @@ mod tests {
         let (n, _) = recv.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"ttl0");
 
-        // TTL 0 -> 1 -> 0: the second packet must still arrive on loopback.
+        // TTL 0 -> 1 -> 0: the second packet must still arrive on loopback,
+        // and the rebuilt socket keeps its local source port.
+        let source_port = sender.local_addr().unwrap().port();
         sender.set_ttl(1).unwrap();
         assert_eq!(sender.ttl, 1);
+        assert_eq!(sender.local_addr().unwrap().port(), source_port);
         sender.set_ttl(0).unwrap();
         assert_eq!(sender.ttl, 0);
+        assert_eq!(sender.local_addr().unwrap().port(), source_port);
         sender.send(b"again").unwrap();
         let (n, _) = recv.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"again");
@@ -797,6 +888,69 @@ mod tests {
         let mut buf = [0u8; 32];
         let (n, _) = recv.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"local");
+    }
+
+    /// C's `listen_mcast()` joins per interface and on loopback; binding the
+    /// receiving socket with `SO_BINDTODEVICE` would throw the loopback copy
+    /// away (and break TTL-0 channels).  Only unicast receivers keep the
+    /// device restriction.
+    #[test]
+    fn only_unicast_receivers_bind_to_a_device() {
+        let group: SocketAddr = "239.1.2.3:5004".parse().unwrap();
+        let unicast: SocketAddr = "192.0.2.1:5004".parse().unwrap();
+        assert!(!receiver_binds_device(Some(group)));
+        assert!(receiver_binds_device(Some(unicast)));
+        assert!(receiver_binds_device(None));
+    }
+
+    /// A named receive interface must resolve instead of silently falling
+    /// back to the default interface.  `"any"` keeps meaning "default".
+    #[test]
+    fn unknown_multicast_interface_is_an_error() {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let group: SocketAddr = "239.1.2.3:5004".parse().unwrap();
+        let err = join_group(&socket, group, Some("nosuchif0")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(join_group(&socket, group, Some("any")).is_ok());
+    }
+
+    /// A receiver configured with a real (non-loopback) interface still hears
+    /// TTL-0 output, which is sent over loopback.  Before device binding was
+    /// restricted to unicast, `SO_BINDTODEVICE` filtered that packet out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn iface_configured_multicast_receiver_hears_ttl_zero_loopback() {
+        let Some(iface) = non_loopback_iface_with_ipv4() else {
+            return; // No usable secondary interface in this environment.
+        };
+        let group0: SocketAddr = "239.255.42.44:0".parse().unwrap();
+        let recv = UdpReceiver::join(group0, Some(&iface)).unwrap();
+        recv.set_read_timeout(Some(Duration::from_millis(1_000)))
+            .unwrap();
+        let port = recv.local_addr().unwrap().port();
+        let group = SocketAddr::new(group0.ip(), port);
+
+        // TTL 0 ignores the configured interface and sends on loopback.
+        let sender = UdpSender::new(group, 0, true, Some(&iface)).unwrap();
+        sender.send(b"loopback").unwrap();
+        let mut buf = [0u8; 32];
+        let (n, _) = recv.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"loopback");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn non_loopback_iface_with_ipv4() -> Option<String> {
+        let entries = std::fs::read_dir("/sys/class/net").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if iface_is_loopback(Some(&name)) {
+                continue;
+            }
+            if matches!(resolve_iface_addr(&name), Some(IpAddr::V4(_))) {
+                return Some(name);
+            }
+        }
+        None
     }
 }
 

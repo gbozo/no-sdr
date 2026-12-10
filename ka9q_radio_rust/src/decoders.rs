@@ -392,6 +392,13 @@ impl NativeDecoder {
     pub fn slot_index(&self) -> i64 {
         self.next_slot
     }
+
+    /// Samples currently buffered for the slot under construction.  Used by
+    /// the channel tests to verify that a retune drops the partial slot.
+    #[cfg(test)]
+    pub(crate) fn buffered_samples(&self) -> usize {
+        self.audio.len()
+    }
 }
 
 /// Convert interleaved stereo or mono complex audio to mono `f32`.

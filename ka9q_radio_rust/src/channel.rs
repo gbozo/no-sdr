@@ -628,6 +628,12 @@ pub struct ChannelRuntime {
     pub decoder: Option<NativeDecoder>,
     /// Shared SQLite persistence for this channel's native decoder results.
     pub decoder_persistence: Option<Arc<DecoderPersistence>>,
+    /// Tuning the foreground decoder's current slot belongs to.  A change in
+    /// `freq`/`shift` (or a non-sweep retune) resets it so a slot never
+    /// straddles two frequencies.
+    decoder_freq: f64,
+    decoder_shift: f64,
+    decoder_tuned: f64,
     pub last_decodes: Vec<Decode>,
     pub source_socket: Option<SocketAddr>,
     pub frontend_description: String,
@@ -783,14 +789,14 @@ impl ChannelRuntime {
         if matches!(cfg.demod, DemodType::Spectrum | DemodType::Spectrum2) {
             cfg.update = 0;
         }
-        let mut payload_table = crate::rtp::PayloadMap::new();
-        let payload_type =
-            if let Some(pt) = payload_table.find_or_alloc(audio_rate, cfg.channels, cfg.encoding) {
-                pt
-            } else {
-                // Fall back to 16-bit mono at the audio rate.
-                122
-            };
+        let payload_type = if let Some(pt) =
+            crate::rtp::PayloadMap::find_or_alloc_global(audio_rate, cfg.channels, cfg.encoding)
+        {
+            pt
+        } else {
+            // Fall back to 16-bit mono at the audio rate.
+            122
+        };
         let (opus, resampler, opus_rate, opus_channels) =
             build_opus_encoder(&cfg, audio_rate, cfg.channels)?;
         // Build the decoder before taking over reused sockets: nothing after
@@ -883,6 +889,9 @@ impl ChannelRuntime {
             decoder,
             last_decodes: Vec::new(),
             decoder_persistence: None,
+            decoder_freq: f64::NAN,
+            decoder_shift: f64::NAN,
+            decoder_tuned: f64::NAN,
             source_socket,
             frontend_description: frontend.description.clone(),
             cfg,
@@ -893,6 +902,42 @@ impl ChannelRuntime {
     /// construction so `ChannelRuntime::new` stays usable in tests/tools.
     pub fn set_decoder_persistence(&mut self, persistence: Arc<DecoderPersistence>) {
         self.decoder_persistence = Some(persistence);
+    }
+
+    /// Drop the foreground decoder's partially accumulated slot and re-align
+    /// to the next UTC boundary.  `tuned` records the RF centre the new slot
+    /// belongs to.
+    fn reset_decoder_slot(&mut self, tuned: f64) {
+        if let Some(decoder) = &mut self.decoder {
+            decoder.reset();
+        }
+        self.decoder_freq = self.cfg.freq;
+        self.decoder_shift = self.cfg.shift;
+        self.decoder_tuned = tuned;
+    }
+
+    /// Reset the foreground decoder when the channel moved since the last
+    /// block.  During a sweep the centre changes every block, so only an
+    /// explicit `freq`/`shift` change counts there; outside a sweep any change
+    /// of the tuned centre is a retune.
+    fn observe_decoder_tuning(&mut self, tuned: f64, sweep_active: bool) {
+        if self.decoder.is_none() {
+            self.decoder_freq = f64::NAN;
+            self.decoder_shift = f64::NAN;
+            self.decoder_tuned = f64::NAN;
+            return;
+        }
+        let retuned = self.decoder_tuned.is_finite()
+            && (self.cfg.freq != self.decoder_freq
+                || self.cfg.shift != self.decoder_shift
+                || (!sweep_active && (tuned - self.decoder_tuned).abs() > 0.5));
+        if retuned {
+            self.reset_decoder_slot(tuned);
+        } else {
+            self.decoder_freq = self.cfg.freq;
+            self.decoder_shift = self.cfg.shift;
+            self.decoder_tuned = tuned;
+        }
     }
 
     /// Doppler/linear sweep offset at the start of a block, like radio.c.
@@ -965,6 +1010,8 @@ impl ChannelRuntime {
             return Ok(None);
         }
         let sweep = self.sweep_offset(frame.jobnum);
+        let sweep_active = self.cfg.sweep_rate != 0.0 && self.cfg.sweep_duration != 0.0;
+        self.observe_decoder_tuning(self.cfg.freq + sweep, sweep_active);
         self.filter.set_sweep_rate(self.cfg.sweep_rate);
         self.tune_to(frontend_freq, sweep);
         let offset = self.cfg.freq + sweep - frontend_freq;
@@ -1118,7 +1165,7 @@ impl ChannelRuntime {
             self.audio_rate
         };
         if let Some(pt) =
-            crate::rtp::PayloadMap::new().find_or_alloc(rate, channels, self.cfg.encoding)
+            crate::rtp::PayloadMap::find_or_alloc_global(rate, channels, self.cfg.encoding)
         {
             // wfm.c updates `chan->output.rtp.type` in the same step as the
             // output channel count, so the status beacon and the packets carry
@@ -1473,16 +1520,33 @@ impl ChannelRuntime {
     /// the output sockets, RTP timing and filter state survive.
     pub fn apply(&mut self, cmd: ChannelCommand, blocktime: f64) -> bool {
         match cmd {
-            ChannelCommand::SetFrequency(f) => self.cfg.freq = f.abs(),
+            ChannelCommand::SetFrequency(f) => {
+                let f = f.abs();
+                if f != self.cfg.freq {
+                    self.cfg.freq = f;
+                    // The foreground decoder's slot buffer belongs to the old
+                    // frequency; start a fresh UTC-aligned slot.
+                    self.reset_decoder_slot(f);
+                }
+            }
             ChannelCommand::SetShift(f) => {
                 // radio_status.c moves the tuned frequency by the shift delta
                 // and keeps the post-demod NCO offset.
+                let old_freq = self.cfg.freq;
+                let old_shift = self.cfg.shift;
                 self.cfg.freq += f - self.cfg.shift;
                 self.cfg.shift = f;
                 self.demod.apply_config(&self.cfg);
+                if self.cfg.freq != old_freq || self.cfg.shift != old_shift {
+                    self.reset_decoder_slot(self.cfg.freq);
+                }
             }
             ChannelCommand::SetFirstLo(f) => {
-                self.cfg.freq = f.abs();
+                let f = f.abs();
+                if f != self.cfg.freq {
+                    self.cfg.freq = f;
+                    self.reset_decoder_slot(f);
+                }
             }
             ChannelCommand::SetSamprate(s) => {
                 // WFM output is fixed by its filter bank; out-of-range rates
@@ -1693,11 +1757,17 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetTtl(v) => {
                 self.cfg.ttl = v;
+                let mut rebound = false;
                 if let Some(out) = &mut self.out {
-                    let _ = out.set_ttl(v);
+                    // Crossing zero rebuilds the sender (loopback <-> network
+                    // egress); refresh the reported source from it.
+                    rebound |= out.set_ttl(v).is_ok();
                 }
                 if let Some(out) = &mut self.status_out {
                     let _ = out.set_ttl(v);
+                }
+                if rebound {
+                    self.source_socket = self.out.as_ref().and_then(|s| s.local_addr().ok());
                 }
             }
             ChannelCommand::SetMaxDelay(v) => {
@@ -1857,6 +1927,9 @@ impl ChannelRuntime {
             }
         };
         let mut fresh = fresh;
+        // The foreground decoder is rebuilt for the new demodulator/rate, but
+        // the SQLite persistence handle is shared and must survive a restart.
+        fresh.decoder_persistence = self.decoder_persistence.clone();
         // Keep RTP sequence/timestamp continuous across a demod restart.
         fresh.rtp.seq = self.rtp.seq;
         fresh.rtp.timestamp = self.rtp.timestamp;
@@ -1870,6 +1943,9 @@ impl ChannelRuntime {
         self.input_rate = fresh.input_rate;
         self.demod = fresh.demod;
         self.decoder = fresh.decoder;
+        self.decoder_freq = f64::NAN;
+        self.decoder_shift = f64::NAN;
+        self.decoder_tuned = f64::NAN;
         self.last_decodes = fresh.last_decodes;
         self.audio_rate = fresh.audio_rate;
         self.output_channels = fresh.output_channels;
@@ -1881,6 +1957,7 @@ impl ChannelRuntime {
         self.opus_channels = fresh.opus_channels;
         self.rtp = fresh.rtp;
         self.payload_type = fresh.payload_type;
+        self.decoder_persistence = fresh.decoder_persistence;
         self.source_socket = fresh.source_socket;
         // Adopt the normalized configuration (sample-rate clamp, spectrum
         // band, forced ISB stereo/filter2, absolute status interval).
@@ -2383,6 +2460,152 @@ mod stream_tests {
         assert!(!rt.apply(ChannelCommand::SetIndependentSideband(false), 0.02));
         assert!(!rt.apply(ChannelCommand::SetIndependentSideband(true), 0.02));
         assert!(rt.filter2.as_ref().unwrap().output.isb);
+    }
+
+    /// Dynamic RTP payload types are scoped to the data group, so channels
+    /// that share `[global] data` must allocate from one process-wide table.
+    /// Two different encodings can never receive the same dynamic PT.
+    #[test]
+    fn channels_sharing_a_group_use_one_global_payload_map() {
+        let mut f32_cfg = ChannelConfig::default();
+        f32_cfg.demod = DemodType::Linear;
+        f32_cfg.encoding = Encoding::F32Le;
+        f32_cfg.channels = 1;
+        let first = runtime_with(f32_cfg.clone());
+        let pt = first.payload_type;
+        assert!((77..128).contains(&pt) && pt != 100, "dynamic PT {pt}");
+
+        // Same rate/channels but a different encoding in a second channel:
+        // a per-channel map would have handed out the same 77 here.
+        let mut mulaw_cfg = f32_cfg.clone();
+        mulaw_cfg.encoding = Encoding::MuLaw;
+        let mut second = runtime_with(mulaw_cfg);
+        assert_ne!(second.payload_type, pt, "payload types must not collide");
+        // Reallocating during an encoder rebuild must keep using the shared
+        // table too, not start a fresh per-channel 77.
+        let second_pt = second.payload_type;
+        second.rebuild_output_encoder(1).unwrap();
+        assert_eq!(second.payload_type, second_pt);
+
+        // A later channel with the original encoding finds the first entry
+        // again instead of allocating another PT for the same format.
+        let third = runtime_with(f32_cfg);
+        assert_eq!(third.payload_type, pt);
+    }
+
+    /// Attach a foreground decoder and prove a restart keeps its shared
+    /// SQLite handle (the decoder itself is rebuilt with the runtime).
+    #[test]
+    fn rebuild_preserves_decoder_persistence() {
+        use serverrs::decoders::store::DecoderStore;
+        let path = std::env::temp_dir().join(format!(
+            "ka9q-channel-persistence-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = DecoderStore::open(&path);
+        let persistence = Arc::new(DecoderPersistence::new(store, "test", 0, Vec::new()));
+
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        cfg.decoder = Some("ft8".into());
+        let mut rt = runtime_with(cfg);
+        assert!(rt.decoder.is_some());
+        rt.set_decoder_persistence(persistence.clone());
+        assert!(Arc::ptr_eq(
+            rt.decoder_persistence.as_ref().unwrap(),
+            &persistence
+        ));
+
+        rt.rebuild(&test_spec(), 0.02, &test_frontend(), None)
+            .unwrap();
+
+        assert!(rt.decoder.is_some(), "decoder rebuilt with the channel");
+        let kept = rt.decoder_persistence.as_ref().expect("persistence kept");
+        assert!(Arc::ptr_eq(kept, &persistence));
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    fn decoder_runtime() -> ChannelRuntime {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        cfg.decoder = Some("ft8".into());
+        runtime_with(cfg)
+    }
+
+    /// `SetFrequency`/`SetShift` are in-place commands, but they move the
+    /// channel.  The partially accumulated decoder slot must be dropped so a
+    /// slot never straddles two frequencies.
+    #[test]
+    fn in_place_retunes_reset_the_foreground_decoder() {
+        let mut rt = decoder_runtime();
+        let decoder = rt.decoder.as_mut().unwrap();
+        decoder.push(&vec![0.0f32; 200_000]);
+        let buffered = rt.decoder.as_ref().unwrap().buffered_samples();
+        assert!(buffered > 0, "expected a partial slot to reset");
+
+        assert!(!rt.apply(ChannelCommand::SetFrequency(10_001_000.0), 0.02));
+        assert_eq!(rt.decoder.as_ref().unwrap().buffered_samples(), 0);
+
+        let decoder = rt.decoder.as_mut().unwrap();
+        decoder.push(&vec![0.0f32; 200_000]);
+        assert!(rt.decoder.as_ref().unwrap().buffered_samples() > 0);
+        assert!(!rt.apply(ChannelCommand::SetShift(250.0), 0.02));
+        assert_eq!(rt.decoder.as_ref().unwrap().buffered_samples(), 0);
+    }
+
+    /// Outside a sweep any move of the tuned centre is a retune.  During a
+    /// sweep the centre changes every block, so only an explicit freq/shift
+    /// change counts there.
+    #[test]
+    fn non_sweep_retunes_reset_the_decoder_but_sweeps_do_not() {
+        let mut rt = decoder_runtime();
+        let decoder = rt.decoder.as_mut().unwrap();
+        decoder.push(&vec![0.0f32; 200_000]);
+        let current = rt.cfg.freq;
+        // Establish the tracker at the current tuning.
+        rt.observe_decoder_tuning(current, false);
+        let buffered = rt.decoder.as_ref().unwrap().buffered_samples();
+        assert!(buffered > 0);
+
+        // A moving sweep centre must not discard the slot every block.
+        rt.observe_decoder_tuning(current + 500.0, true);
+        assert_eq!(rt.decoder.as_ref().unwrap().buffered_samples(), buffered);
+
+        // The same kind of jump without a sweep is a retune.  Use a centre
+        // that the sweep observation above did not already record.
+        rt.observe_decoder_tuning(current + 900.0, false);
+        assert_eq!(rt.decoder.as_ref().unwrap().buffered_samples(), 0);
+    }
+
+    /// Crossing TTL zero rebuilds the output socket (loopback <-> network
+    /// egress).  The runtime must report the new source port, not the old
+    /// pre-rebuild one.
+    #[test]
+    fn ttl_crossing_zero_updates_the_reported_source_socket() {
+        let mut cfg = ChannelConfig::default();
+        cfg.demod = DemodType::Linear;
+        cfg.dest = Some("239.255.42.60:5004".parse().unwrap());
+        let mut rt = runtime_with(cfg);
+        assert_eq!(rt.cfg.ttl, 0);
+        let before = rt.source_socket.expect("source socket reported");
+
+        assert!(!rt.apply(ChannelCommand::SetTtl(1), 0.02));
+        assert_eq!(rt.cfg.ttl, 1);
+        assert_eq!(rt.out.as_ref().unwrap().ttl, 1);
+        let after = rt.source_socket.expect("source socket after TTL=1");
+        assert_eq!(after, rt.out.as_ref().unwrap().local_addr().unwrap());
+        assert_eq!(after.port(), before.port(), "source port stays bound");
+        assert_eq!(rt.status(&test_frontend()).output_source, Some(after));
+
+        assert!(!rt.apply(ChannelCommand::SetTtl(0), 0.02));
+        let back = rt.source_socket.expect("source socket after TTL=0");
+        assert_eq!(back, rt.out.as_ref().unwrap().local_addr().unwrap());
+        assert_eq!(back.port(), before.port(), "source port stays bound");
+        assert_eq!(rt.status(&test_frontend()).output_source, Some(back));
     }
 }
 

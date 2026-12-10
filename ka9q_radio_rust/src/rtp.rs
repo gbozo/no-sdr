@@ -1,6 +1,8 @@
 //! RTP/RTCP support, payload-type table, and companding, matching the wire
 //! formats used by ka9q-radio.
 
+use std::sync::{Mutex, OnceLock};
+
 use crate::NTP_EPOCH;
 
 pub const RTP_VERSION: u8 = 2;
@@ -219,6 +221,25 @@ impl Default for PayloadMap {
 impl PayloadMap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Process-global payload map for **sending** channels.
+    ///
+    /// Dynamic payload types are only meaningful within one data group: two
+    /// channels that share an output group must agree on what PT 77 means.
+    /// A per-channel map would hand 77 to different encodings in each channel,
+    /// so every sending channel allocates from this shared table instead.
+    pub fn global() -> &'static Mutex<Self> {
+        static GLOBAL: OnceLock<Mutex<PayloadMap>> = OnceLock::new();
+        GLOBAL.get_or_init(|| Mutex::new(PayloadMap::new()))
+    }
+
+    /// Allocate (or find) a payload type in the process-global sending map.
+    pub fn find_or_alloc_global(samprate: u32, channels: u8, encoding: Encoding) -> Option<u8> {
+        Self::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .find_or_alloc(samprate, channels, encoding)
     }
 
     pub fn get(&self, pt: u8) -> PayloadInfo {
@@ -1236,6 +1257,20 @@ mod tests {
         assert_eq!(m.find_or_alloc(8000, 3, Encoding::S16Be), None);
         assert_eq!(m.find_or_alloc(8000, 1, Encoding::NoEncoding), None);
         assert_eq!(m.find_or_alloc(8000, 1, Encoding::Unused), None);
+    }
+
+    /// Sending channels share the process-global map: the same format always
+    /// returns the same PT and different formats get different dynamic PTs,
+    /// which is what keeps one data group unambiguous.
+    #[test]
+    fn global_payload_map_is_shared_across_channels() {
+        let s16 = PayloadMap::find_or_alloc_global(12_345, 1, Encoding::S16Le);
+        let s16_again = PayloadMap::find_or_alloc_global(12_345, 1, Encoding::S16Le);
+        assert_eq!(s16, s16_again);
+        assert!(matches!(s16, Some(pt) if (77..128).contains(&pt) && pt != 100));
+
+        let f32 = PayloadMap::find_or_alloc_global(12_345, 1, Encoding::F32Le);
+        assert_ne!(f32, s16, "different encodings need different dynamic PTs");
     }
 
     #[test]
