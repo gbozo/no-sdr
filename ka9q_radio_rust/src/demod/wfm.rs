@@ -82,6 +82,8 @@ pub struct WfmDemod {
     rds_filter: WfmFilter,
     rds: Option<RdsDecoder>,
     stereo_enable: bool,
+    /// Last output channel count, used for squelch-close silence blocks.
+    squelch_channels: u8,
     stats: DemodStats,
 }
 
@@ -144,6 +146,7 @@ impl WfmDemod {
             rds_filter,
             rds: Some(RdsDecoder::new(audio as f32)),
             stereo_enable: cfg.channels != 1,
+            squelch_channels: if cfg.channels == 1 { 1 } else { 2 },
             stats: DemodStats::default(),
         }
     }
@@ -186,7 +189,8 @@ impl WfmDemod {
             self.stats.output_power = 0.0;
             self.stats.gain = self.output_gain;
             self.stats.squelch_open = false;
-            return DemodBlock::silence(self.audio_len, 2);
+            self.stats.output_channels = self.squelch_channels;
+            return DemodBlock::silence(self.audio_len, self.squelch_channels);
         }
         self.stats.squelch_open = true;
 
@@ -291,6 +295,7 @@ impl WfmDemod {
         };
         self.stats.gain = self.output_gain;
         self.stats.output_channels = block_channels;
+        self.squelch_channels = block_channels;
         self.stats.output_samples = self.stats.output_samples.wrapping_add(out_frames as u64);
         // `stats.foffset` and `stats.fm_snr` were updated above.
         DemodBlock {

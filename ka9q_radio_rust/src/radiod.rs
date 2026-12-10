@@ -333,7 +333,7 @@ impl Radiod {
                 continue;
             }
             let presets = self.preset_table.clone();
-            let cfg = ChannelConfig::from_section(
+            let mut cfg = ChannelConfig::from_section(
                 &self.dict,
                 &section,
                 Some(presets.as_ref()),
@@ -344,7 +344,15 @@ impl Radiod {
             if cfg.disable {
                 continue;
             }
-            let fe_freq = self.frontend.lock().unwrap().frequency;
+            let (fe_freq, fe_rate) = {
+                let fe = self.frontend.lock().unwrap();
+                (fe.frequency, fe.samprate)
+            };
+            // modes.c ignores a channel rate above the front-end rate and
+            // keeps the template/default value.
+            if cfg.samprate as f64 > fe_rate {
+                cfg.samprate = self.template.samprate;
+            }
             let mut freqs = section_frequencies(sec);
             if freqs.is_empty() {
                 freqs.push((cfg.freq.max(fe_freq), 0.0));
@@ -612,7 +620,14 @@ impl Radiod {
     fn create_dynamic(&mut self, ssrc: u32, pkt: &CommandPacket) -> Result<()> {
         let template = self.template.clone();
         let mut cfg = dynamic_config(&self.dict, ssrc, &template, self.cfg.blocktime);
-        cfg.freq = self.frontend.lock().unwrap().frequency;
+        let (fe_freq, fe_rate) = {
+            let fe = self.frontend.lock().unwrap();
+            (fe.frequency, fe.samprate)
+        };
+        if cfg.samprate as f64 > fe_rate {
+            cfg.samprate = template.samprate;
+        }
+        cfg.freq = fe_freq;
         for cmd in &pkt.commands {
             if let ChannelCommand::SetFrequency(f) = cmd {
                 cfg.freq = *f;
