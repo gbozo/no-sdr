@@ -204,6 +204,11 @@ impl Source for SigGen {
         self.atten_db = db;
         Ok(db)
     }
+    /// The generator bakes gain and attenuation into its tone amplitudes, so
+    /// the reader must not apply the analog-gain correction on top.
+    fn applies_configured_gain(&self) -> bool {
+        true
+    }
     fn samples(&self) -> u64 {
         self.sample_index
     }

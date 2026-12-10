@@ -4,6 +4,23 @@
 //! I/Q.  This adapter runs each driver in a dedicated Tokio runtime, bridges
 //! its chunk channel to the blocking [`Source`] trait, and forwards tuning /
 //! gain / bias commands through the driver's [`CommandHandle`].
+//!
+//! Gain handling differs per driver and is limited by what the vendored API
+//! exposes:
+//!
+//! | Driver | Control | dB calibrated |
+//! |---|---|---|
+//! | RTL-SDR | tuner gain, tenths of a dB (`0x04`) | yes |
+//! | RX-888 | AD8340 VGA (`0x30`) | yes |
+//! | PlutoSDR | manual gain (`0x30`) | yes |
+//! | LimeSDR | gain (`0x30`) | yes |
+//! | HackRF | VGA only, 0-62 dB (`0x31`) | yes |
+//! | Airspy | 22-step LNA/mixer/VGA curve (`0x30`) | nearest step, see [`gain`] |
+//! | HydraSDR | 22-step LNA/mixer/VGA curve (`0x30`) | nearest step, see [`gain`] |
+//! | Fobos | LNA 0/16/33 dB + 2 dB VGA step (`0x30`/`0x31`) | yes, see [`gain`] |
+//! | Airspy HF+ | attenuator only (`0x32`) | no gain stage |
+//! | ELAD | on/off attenuator (`0x30`) | no gain stage |
+//! | SDRplay | LNA state + IF gain reduction (`0x21`/`0x20`) | no generic dB gain |
 
 use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
 use std::thread::{self, JoinHandle};
@@ -13,7 +30,7 @@ use serverrs::config::{DongleConfig, DongleProfile, SourceConfig};
 use serverrs::dongle::source::{CommandHandle, Source as NativeTrait};
 use tokio::sync::{mpsc, watch};
 
-use super::{FrontendConfig, Source};
+use super::{gain, FrontendConfig, Source};
 use crate::{Error, Result};
 
 /// A native driver running on its own runtime thread.
@@ -177,34 +194,15 @@ impl NativeSource {
         // Static hardware settings that are not exposed through the generic
         // gain/attenuation commands.  They are queued before the reader
         // thread starts, so the driver applies them before arming USB.
-        match cfg.hardware.as_str() {
-            "rtlsdr" | "rtl" | "rtl-sdr" => {
-                if cfg.frequency.is_finite() && cfg.frequency > 0.0 {
-                    let device_hz = (cfg.frequency / (1.0 + cfg.calibrate)).round() as u32;
-                    let _ = cmd.set_frequency(device_hz);
-                }
-                let _ = cmd.set_direct_sampling(cfg.direct_sampling.max(0) as u32);
-                let _ = cmd.set_offset_tuning(cfg.offset_tuning as u32);
-                if cfg.ppm != 0 {
-                    let _ = cmd.set_frequency_correction(cfg.ppm as u32);
-                }
+        if matches!(cfg.hardware.as_str(), "rtlsdr" | "rtl" | "rtl-sdr") {
+            if cfg.frequency.is_finite() && cfg.frequency > 0.0 {
+                let device_hz = (cfg.frequency / (1.0 + cfg.calibrate)).round() as u32;
+                let _ = cmd.set_frequency(device_hz);
             }
-            "airspyhf" => {
-                // The HF+ calibration command carries parts-per-billion.
-                if cfg.ppm != 0 {
-                    let _ = cmd.command(0x35, (cfg.ppm.saturating_mul(1000)) as u32);
-                }
-            }
-            "hackrf" | "pluto" | "sdrplay" => {
-                // These command handlers take the ppm value as an unsigned
-                // number; skip negative corrections rather than programming a
-                // huge positive one.
-                if cfg.ppm > 0 {
-                    let _ = cmd.set_frequency_correction(cfg.ppm as u32);
-                }
-            }
-            _ => {}
+            let _ = cmd.set_direct_sampling(cfg.direct_sampling.max(0) as u32);
+            let _ = cmd.set_offset_tuning(cfg.offset_tuning as u32);
         }
+        let _ = apply_ppm(&cfg.hardware, &cmd, cfg.ppm);
 
         let (out_tx, out_rx) = sync_channel(8);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -283,6 +281,94 @@ fn samprate_hint(source: &Box<dyn NativeTrait>, requested: u32) -> u32 {
     source.sample_rate_hz().unwrap_or(requested)
 }
 
+/// Command byte and payload for a ppm correction, or `None` when no command
+/// is needed.
+///
+/// RTL-SDR takes a signed 32-bit ppm through `0x05`, Airspy HF+ carries
+/// parts-per-billion in `0x35`, and HackRF/Pluto/SDRplay decode `0x05` as an
+/// unsigned number, so a negative correction is refused rather than programmed
+/// as a huge positive one.
+pub(crate) fn ppm_command(hardware: &str, ppm: i32) -> Result<Option<(u8, u32)>> {
+    if ppm == 0 {
+        return Ok(None);
+    }
+    match hardware {
+        "rtlsdr" | "rtl" | "rtl-sdr" => Ok(Some((0x05, ppm as u32))),
+        "airspyhf" => Ok(Some((0x35, ppm.saturating_mul(1000) as u32))),
+        "hackrf" | "pluto" | "sdrplay" => {
+            if ppm < 0 {
+                Err(Error::Unavailable(format!(
+                    "{hardware} frequency correction takes an unsigned ppm value"
+                )))
+            } else {
+                Ok(Some((0x05, ppm as u32)))
+            }
+        }
+        _ => Err(Error::Unavailable(format!(
+            "{hardware} frequency correction is not exposed"
+        ))),
+    }
+}
+
+fn apply_ppm(hardware: &str, cmd: &CommandHandle, ppm: i32) -> Result<()> {
+    match ppm_command(hardware, ppm)? {
+        Some((command, value)) => cmd_ok(cmd.command(command, value)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gain, ppm_command};
+    use crate::Error;
+
+    #[test]
+    fn ppm_uses_the_driver_command_convention() {
+        assert_eq!(ppm_command("rtlsdr", 0).unwrap(), None);
+        assert_eq!(ppm_command("rtlsdr", 7).unwrap(), Some((0x05, 7)));
+        // RTL-SDR takes ppm as a signed 32-bit value.
+        assert_eq!(
+            ppm_command("rtlsdr", -7).unwrap(),
+            Some((0x05, (-7i32) as u32))
+        );
+        // Airspy HF+ calibration is parts-per-billion in 0x35.
+        assert_eq!(ppm_command("airspyhf", 1).unwrap(), Some((0x35, 1_000)));
+        assert_eq!(
+            ppm_command("airspyhf", -1).unwrap(),
+            Some((0x35, (-1_000i32) as u32))
+        );
+        // These drivers decode 0x05 as unsigned.
+        assert_eq!(ppm_command("hackrf", 3).unwrap(), Some((0x05, 3)));
+        assert!(matches!(
+            ppm_command("hackrf", -3),
+            Err(Error::Unavailable(_))
+        ));
+        assert!(matches!(
+            ppm_command("pluto", -3),
+            Err(Error::Unavailable(_))
+        ));
+        assert!(matches!(
+            ppm_command("sdrplay", -3),
+            Err(Error::Unavailable(_))
+        ));
+        // Drivers without a ppm command.
+        assert!(matches!(
+            ppm_command("airspy", 3),
+            Err(Error::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn airspy_and_hydrasdr_map_db_onto_the_combined_curve() {
+        // The gain tables are shared with the vendored GainCurve; 30 dB lands
+        // on the 31 dB step, and both drivers use the same opcodes.
+        let (step, actual) = gain::db_to_combined_gain_step(30.0);
+        assert_eq!((step, actual), (17, 31.0));
+        let (max_step, max_db) = gain::db_to_combined_gain_step(1_000.0);
+        assert_eq!((max_step, max_db), (21, 39.0));
+    }
+}
+
 fn cmd_ok<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| Error::frontend(e.to_string()))
 }
@@ -347,6 +433,12 @@ impl Source for NativeSource {
         self.tune(hz)?;
         Ok(())
     }
+    fn set_ppm(&mut self, ppm: i32) -> Result<()> {
+        let Some(cmd) = &self.cmd else {
+            return Err(Error::Unavailable("front end is closed".into()));
+        };
+        apply_ppm(&self.hardware, cmd, ppm)
+    }
     fn set_agc(&mut self, on: bool) -> Result<()> {
         let Some(cmd) = &self.cmd else {
             self.agc = false;
@@ -408,35 +500,71 @@ impl Source for NativeSource {
             return Ok(db);
         };
         let tenths = (db.max(0.0) * 10.0).round() as u32;
-        match self.hardware.as_str() {
+        let applied = match self.hardware.as_str() {
             "rtlsdr" | "rtl" | "rtl-sdr" => {
                 cmd_ok(cmd.set_gain_mode(1))?;
                 cmd_ok(cmd.set_gain(tenths))?;
+                tenths as f32 / 10.0
             }
             // Drivers whose gain register is calibrated in dB.
             "rx888" => {
                 cmd_ok(cmd.command(0x35, 0))?; // manual
                 cmd_ok(cmd.command(0x30, tenths))?; // AD8340 VGA, as in rx888.c
+                tenths as f32 / 10.0
             }
             "pluto" => {
                 cmd_ok(cmd.command(0x31, 0))?; // manual
                 cmd_ok(cmd.command(0x30, tenths))?;
+                tenths as f32 / 10.0
             }
-            "lime" => cmd_ok(cmd.command(0x30, tenths))?,
+            "lime" => {
+                cmd_ok(cmd.command(0x30, tenths))?;
+                tenths as f32 / 10.0
+            }
             // HackRF has separate LNA/VGA stages; map the single gain to VGA,
             // which has the wider 0-62 dB range.
-            "hackrf" => cmd_ok(cmd.command(0x31, (db.clamp(0.0, 62.0) * 10.0) as u32))?,
-            // Airspy, HydraSDR, SDRplay and Fobos use index-based gain tables,
-            // not dB, so the generic dB gain cannot be applied safely.
-            _ => {}
-        }
-        if matches!(
-            self.hardware.as_str(),
-            "rtlsdr" | "rtl" | "rtl-sdr" | "rx888" | "pluto" | "hackrf"
-        ) {
-            self.agc = false;
-        }
-        Ok(db)
+            "hackrf" => {
+                let clamped = db.clamp(0.0, 62.0);
+                cmd_ok(cmd.command(0x31, (clamped * 10.0) as u32))?;
+                clamped
+            }
+            // Airspy and HydraSDR publish a 22-step combined LNA/mixer/VGA
+            // curve, not a dB register.  Pick the step whose summed stage
+            // values are closest to the request; the sum is what the C
+            // drivers call RF_GAIN, so it is also what scale_AD corrects for.
+            "airspy" | "hydrasdr" => {
+                let (step, actual) = gain::db_to_combined_gain_step(db);
+                // A manual gain step and an AGC fighting each other is never
+                // what the operator asked for.
+                cmd_ok(cmd.command(0x32, 0))?; // LNA AGC off
+                cmd_ok(cmd.command(0x33, 0))?; // mixer AGC off
+                cmd_ok(cmd.command(0x30, step as u32))?;
+                actual
+            }
+            // Fobos is calibrated explicitly in fobos.c: LNA 0/16/33 dB plus a
+            // 2 dB-step VGA.
+            "fobos" => {
+                let g = gain::fobos_gain_steps(db);
+                cmd_ok(cmd.command(0x30, u32::from(g.lna)))?;
+                cmd_ok(cmd.command(0x31, u32::from(g.vga)))?;
+                g.db
+            }
+            // Airspy HF+, ELAD and SDRplay expose no dB-calibrated gain
+            // register through the vendored drivers (attenuator, LNA state
+            // and IF gain reduction respectively), so a generic RF_GAIN
+            // request is refused instead of being echoed into the status
+            // where scale_AD would scale samples for a gain that was never
+            // applied.
+            "airspyhf" | "elad" | "sdrplay" => {
+                return Err(Error::Unavailable(format!(
+                    "{} has no dB-calibrated gain control",
+                    self.hardware
+                )))
+            }
+            _ => return Err(Error::Unavailable("gain control not supported".into())),
+        };
+        self.agc = false;
+        Ok(applied)
     }
     fn set_attenuation(&mut self, db: f32) -> Result<f32> {
         if !db.is_finite() {

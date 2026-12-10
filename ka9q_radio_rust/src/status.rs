@@ -564,6 +564,8 @@ pub struct FrontendStatus {
     pub min_if: f32,
     pub max_if: f32,
     pub if_power: f32, // power ratio, A/D units
+    /// Running peak of `if_power`.  Internal only: C keeps it for the RX-888
+    /// AGC and never encodes it, so there is no status TLV for it.
     pub if_power_max: f32,
     pub phase_error: f32,
     pub gain_error: f32,
@@ -1385,5 +1387,42 @@ mod tests {
             value: &value,
         };
         assert!((tlv.as_f32() - 1234.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn overrange_counters_round_trip() {
+        let mut f = FrontendStatus::default();
+        f.if_power = 0.25;
+        f.if_power_max = 0.5;
+        f.overranges = 7;
+        f.samp_since_over = 12_345;
+        let bytes = encode_frontend_status(&f);
+        let types: Vec<u8> = TlvIter::new(&bytes[1..]).map(|t| t.ty).collect();
+        assert!(types.contains(&(StatusType::AD_OVER as u8)));
+        assert!(types.contains(&(StatusType::SAMPLES_SINCE_OVER as u8)));
+        // IF_POWER stays A/D-referenced; there is no wire field for the peak.
+        let mut f2 = FrontendStatus::default();
+        decode_status(&bytes, &mut f2, &mut ChannelStatus::default()).unwrap();
+        assert_eq!(f2.overranges, 7);
+        assert_eq!(f2.samp_since_over, 12_345);
+        assert!((f2.if_power - 0.25).abs() < 1e-6);
+        // if_power_max is internal state, so a decoded status leaves it unset.
+        assert!(f2.if_power_max.is_nan());
+        assert_eq!(
+            TlvIter::new(&bytes[1..])
+                .filter(|t| t.ty == StatusType::SAMPLES_SINCE_OVER as u8)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn samples_since_over_is_omitted_without_overranges() {
+        // radio_status.c only sends SAMPLES_SINCE_OVER once an overrange has
+        // been counted.
+        let f = FrontendStatus::default();
+        let bytes = encode_frontend_status(&f);
+        let types: Vec<u8> = TlvIter::new(&bytes[1..]).map(|t| t.ty).collect();
+        assert!(!types.contains(&(StatusType::SAMPLES_SINCE_OVER as u8)));
     }
 }

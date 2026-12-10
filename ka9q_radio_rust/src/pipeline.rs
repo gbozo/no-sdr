@@ -29,7 +29,7 @@ use num_complex::Complex32;
 use crate::channel::{ChannelCommand, ChannelRuntime};
 use crate::config::Dictionary;
 use crate::dsp::filter::{FilterInput, InputFrame, InputSpec, TimeBlock};
-use crate::frontend::{if_power_full_scale, Source};
+use crate::frontend::{if_power_full_scale, scale_ad, Source};
 use crate::multicast::UdpSender;
 use crate::rtp::{gen_sdes, gen_sr, RtcpSenderReport, SdesType};
 use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
@@ -259,10 +259,12 @@ pub fn spawn_reader(
             apply_affinity(cpu);
             apply_priority(prio + 2);
             let sample_rate = source.sample_rate().max(1.0);
+            let apply_scale = !source.applies_configured_gain();
             let mut readbuf = vec![Complex32::new(0.0, 0.0); 16384];
             let pace_start = Instant::now();
             let mut paced_samples = 0u64;
             let mut last_overranges = 0u64;
+            let mut scale = 1.0f32;
             let mut shutdown = false;
             while running.load(Ordering::Relaxed) && !shutdown {
                 // Apply pending source commands before blocking on the device.
@@ -309,6 +311,16 @@ pub fn spawn_reader(
                         fe.samp_since_over = fe.samp_since_over.saturating_add(n as u64);
                     }
                     last_overranges = overranges;
+                    // C normalises with scale_AD(); IF_POWER is measured before
+                    // this correction so it stays referenced to A/D full scale.
+                    if apply_scale {
+                        scale = scale_ad(fe.rf_gain, fe.rf_atten, fe.rf_level_cal, fe.isreal);
+                    }
+                }
+                if scale != 1.0 {
+                    for z in readbuf[..n].iter_mut() {
+                        *z *= scale;
+                    }
                 }
                 if let Some(tx) = &raw_tx {
                     let mut raw_iq = Vec::with_capacity(n * 2);

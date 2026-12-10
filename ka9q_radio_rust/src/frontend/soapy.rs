@@ -19,6 +19,92 @@ const SOAPY_SDR_RX: c_int = 2;
 const SOAPY_SDR_TIMEOUT: c_int = -1;
 const SOAPY_SDR_OVERFLOW: c_int = -4;
 
+/// `SoapySDRRange` from `SoapySDR/Types.h` (three doubles, no padding).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SoapyRange {
+    pub minimum: f64,
+    pub maximum: f64,
+    pub step: f64,
+}
+
+/// One named gain stage reported by `SoapySDRDevice_listGains`, plus the range
+/// `SoapySDRDevice_getGainRange` gives for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GainElement {
+    pub name: String,
+    pub minimum: f64,
+    pub maximum: f64,
+    pub step: f64,
+}
+
+/// Clamp `wanted` into `range` and snap it to the range's step grid, exactly
+/// like `candidate_in_range()` in soapy.c.  Half-way values round to even,
+/// which is what C's `nearbyint()` does in the default rounding mode.
+pub(crate) fn candidate_in_range(range: &SoapyRange, wanted: f64) -> f64 {
+    if !wanted.is_finite() || range.maximum < range.minimum {
+        return range.minimum;
+    }
+    let candidate = wanted.clamp(range.minimum, range.maximum);
+    if range.step > 0.0 {
+        let snapped = range.minimum
+            + ((candidate - range.minimum) / range.step).round_ties_even() * range.step;
+        snapped.clamp(range.minimum, range.maximum)
+    } else {
+        candidate
+    }
+}
+
+/// `select_sample_rate()` from soapy.c: take the candidate closest to the
+/// request across every advertised range.  The caller handles an empty list by
+/// passing the request through unchanged.
+pub(crate) fn select_sample_rate(ranges: &[SoapyRange], wanted: f64) -> f64 {
+    let Some((first, rest)) = ranges.split_first() else {
+        return wanted;
+    };
+    let mut selected = candidate_in_range(first, wanted);
+    let mut error = (selected - wanted).abs();
+    for range in rest {
+        let candidate = candidate_in_range(range, wanted);
+        let candidate_error = (candidate - wanted).abs();
+        if candidate_error < error {
+            selected = candidate;
+            error = candidate_error;
+        }
+    }
+    selected
+}
+
+/// Clamp a gain request to a gain element's advertised range and step.
+///
+/// A zero-width range means the library did not report one (some drivers
+/// return `{0, 0, 0}`), in which case the request is passed through so the
+/// driver can clamp it.
+pub(crate) fn snap_gain_to_element(element: &GainElement, wanted: f64) -> f64 {
+    let range = SoapyRange {
+        minimum: element.minimum,
+        maximum: element.maximum,
+        step: element.step,
+    };
+    if element.maximum > element.minimum {
+        candidate_in_range(&range, wanted)
+    } else {
+        wanted
+    }
+}
+
+/// The element and value to program when a device reports exactly one gain
+/// stage; `None` means the generic `setGain` should be used instead.
+pub(crate) fn single_element_target(
+    elements: &[GainElement],
+    wanted: f64,
+) -> Option<(&GainElement, f64)> {
+    match elements {
+        [only] => Some((only, snap_gain_to_element(only, wanted))),
+        _ => None,
+    }
+}
+
 #[repr(C)]
 struct SoapyKwargs {
     size: c_size_t,
@@ -65,6 +151,16 @@ type DeactivateStreamFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t) -> 
 type CloseStreamFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type KwargsClearFn = unsafe extern "C" fn(*mut SoapyKwargs);
 type KwargsListClearFn = unsafe extern "C" fn(*mut SoapyKwargs, c_size_t);
+type GetSampleRateRangeFn =
+    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *mut c_size_t) -> *mut SoapyRange;
+type ListGainsFn =
+    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *mut c_size_t) -> *mut *mut c_char;
+type GetGainRangeFn =
+    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char) -> SoapyRange;
+type SetGainElementFn =
+    unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char, f64) -> c_int;
+type GetGainElementFn = unsafe extern "C" fn(*mut c_void, c_int, c_size_t, *const c_char) -> f64;
+type FreeFn = unsafe extern "C" fn(*mut c_void);
 
 struct Api {
     _lib: Arc<Library>,
@@ -91,6 +187,12 @@ struct Api {
     get_stream_formats: Option<GetStreamFormatsFn>,
     strings_clear: Option<StringsClearFn>,
     last_error: Option<LastErrorFn>,
+    get_sample_rate_range: Option<GetSampleRateRangeFn>,
+    list_gains: Option<ListGainsFn>,
+    get_gain_range: Option<GetGainRangeFn>,
+    set_gain_element: Option<SetGainElementFn>,
+    get_gain_element: Option<GetGainElementFn>,
+    free: Option<FreeFn>,
 }
 
 impl Api {
@@ -144,9 +246,87 @@ impl Api {
                 get_stream_formats: lib.get(b"SoapySDRDevice_getStreamFormats").ok().map(|s| *s),
                 strings_clear: lib.get(b"SoapySDRStrings_clear").ok().map(|s| *s),
                 last_error: lib.get(b"SoapySDRDevice_lastError").ok().map(|s| *s),
+                get_sample_rate_range: lib
+                    .get(b"SoapySDRDevice_getSampleRateRange")
+                    .ok()
+                    .map(|s| *s),
+                list_gains: lib.get(b"SoapySDRDevice_listGains").ok().map(|s| *s),
+                get_gain_range: lib.get(b"SoapySDRDevice_getGainRange").ok().map(|s| *s),
+                set_gain_element: lib.get(b"SoapySDRDevice_setGainElement").ok().map(|s| *s),
+                get_gain_element: lib.get(b"SoapySDRDevice_getGainElement").ok().map(|s| *s),
+                free: lib.get(b"SoapySDR_free").ok().map(|s| *s),
                 _lib: lib,
             })
         }
+    }
+
+    /// Free memory allocated by the library; older SoapySDR builds may not
+    /// export `SoapySDR_free`, but its implementation is plain `free()`.
+    fn free_ptr(&self, ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        unsafe {
+            match self.free {
+                Some(f) => f(ptr),
+                None => libc::free(ptr),
+            }
+        }
+    }
+
+    /// Advertised receive sample-rate ranges.  `None` means the library is too
+    /// old to expose the symbol, so the request is used as-is.
+    fn sample_rate_ranges(&self, dev: *mut c_void, channel: c_size_t) -> Option<Vec<SoapyRange>> {
+        let get = self.get_sample_rate_range?;
+        let mut count: c_size_t = 0;
+        let list = unsafe { get(dev, SOAPY_SDR_RX, channel, &mut count) };
+        if list.is_null() {
+            return Some(Vec::new());
+        }
+        let ranges = if count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(list, count) }.to_vec()
+        };
+        self.free_ptr(list as *mut c_void);
+        Some(ranges)
+    }
+
+    /// Named gain stages and their ranges.  Empty when the library does not
+    /// expose `listGains` or the driver reports no named elements.
+    fn gain_elements(&self, dev: *mut c_void, channel: c_size_t) -> Vec<GainElement> {
+        let Some(list_fn) = self.list_gains else {
+            return Vec::new();
+        };
+        let mut count: c_size_t = 0;
+        let mut list = unsafe { list_fn(dev, SOAPY_SDR_RX, channel, &mut count) };
+        if list.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        unsafe {
+            for i in 0..count {
+                let name_ptr = *list.add(i);
+                if name_ptr.is_null() {
+                    continue;
+                }
+                let name = CStr::from_ptr(name_ptr).to_string_lossy().into_owned();
+                let range = self
+                    .get_gain_range
+                    .map(|get| get(dev, SOAPY_SDR_RX, channel, name_ptr))
+                    .unwrap_or_default();
+                out.push(GainElement {
+                    name,
+                    minimum: range.minimum,
+                    maximum: range.maximum,
+                    step: range.step,
+                });
+            }
+            if let Some(clear) = self.strings_clear {
+                clear(&mut list, count);
+            }
+        }
+        out
     }
 
     fn error_text(&self) -> String {
@@ -291,6 +471,7 @@ pub struct SoapySource {
     rf_gain: f32,
     agc: bool,
     gain_mode_supported: bool,
+    gain_elements: Vec<GainElement>,
     calibrate: f64,
     raw: Vec<u8>,
     samples: u64,
@@ -376,6 +557,7 @@ impl SoapySource {
             rf_gain: cfg.gain.unwrap_or(0.0),
             agc: false,
             gain_mode_supported: false,
+            gain_elements: Vec::new(),
             calibrate: cfg.calibrate,
             raw: Vec::new(),
             samples: 0,
@@ -384,12 +566,42 @@ impl SoapySource {
         };
 
         unsafe {
-            let rc = (s.api.set_sample_rate)(s.dev, SOAPY_SDR_RX, channel, cfg.samprate);
+            if !cfg.samprate.is_finite() || cfg.samprate <= 0.0 {
+                (s.api.unmake)(s.dev);
+                s.dev = std::ptr::null_mut();
+                return Err(Error::config(format!(
+                    "invalid SoapySDR sample rate {}",
+                    cfg.samprate
+                )));
+            }
+            // soapy.c snaps the request to the closest advertised range before
+            // programming the device; some drivers reject arbitrary rates.
+            let ranges = s.api.sample_rate_ranges(s.dev, channel).unwrap_or_default();
+            if !ranges.is_empty() {
+                let described: Vec<String> = ranges
+                    .iter()
+                    .map(|r| {
+                        if r.step > 0.0 {
+                            format!("[{:.0},{:.0}] step {:.0}", r.minimum, r.maximum, r.step)
+                        } else {
+                            format!("[{:.0},{:.0}]", r.minimum, r.maximum)
+                        }
+                    })
+                    .collect();
+                eprintln!("SoapySDR sample-rate ranges: {}", described.join(" "));
+            }
+            let selected = if ranges.is_empty() {
+                cfg.samprate
+            } else {
+                select_sample_rate(&ranges, cfg.samprate)
+            };
+            let rc = (s.api.set_sample_rate)(s.dev, SOAPY_SDR_RX, channel, selected);
             if rc != 0 {
+                let error = s.api.error_text();
+                (s.api.unmake)(s.dev);
+                s.dev = std::ptr::null_mut();
                 return Err(Error::frontend(format!(
-                    "SoapySDR setSampleRate({}): {}",
-                    cfg.samprate,
-                    s.api.error_text()
+                    "SoapySDR setSampleRate({selected:.0}): {error}"
                 )));
             }
             if let Some(get) = s.api.get_sample_rate {
@@ -453,6 +665,33 @@ impl SoapySource {
                     );
                 }
             }
+        }
+
+        // Some Soapy drivers expose their gain as named stages.  Record them
+        // (and their ranges) so a single-stage device can be programmed through
+        // the element API instead of the generic setGain, and so multi-stage
+        // devices are visible in the log.
+        s.gain_elements = s.api.gain_elements(s.dev, channel);
+        if !s.gain_elements.is_empty() {
+            let described: Vec<String> = s
+                .gain_elements
+                .iter()
+                .map(|e| {
+                    if e.maximum > e.minimum {
+                        if e.step > 0.0 {
+                            format!(
+                                "{}[{:.1},{:.1}] step {:.3}",
+                                e.name, e.minimum, e.maximum, e.step
+                            )
+                        } else {
+                            format!("{}[{:.1},{:.1}]", e.name, e.minimum, e.maximum)
+                        }
+                    } else {
+                        e.name.clone()
+                    }
+                })
+                .collect();
+            eprintln!("SoapySDR gain elements: {}", described.join(" "));
         }
 
         let initial_gain = s
@@ -559,8 +798,48 @@ impl SoapySource {
 
     /// Apply the generic Soapy gain as `nominal gain - attenuation`, then
     /// report the hardware's actual gain.
+    ///
+    /// When the driver advertises exactly one named gain stage, the request is
+    /// clamped/snapped to that stage's range and programmed through
+    /// `setGainElement`; multi-stage drivers keep the generic `setGain`, whose
+    /// per-stage split is the driver's own policy (same as soapy.c).
     fn apply_gain(&mut self) -> Result<f32> {
         let requested = self.nominal_gain - self.attenuation;
+        let actual = match single_element_target(&self.gain_elements, requested) {
+            Some((element, value)) => {
+                let name = element.name.clone();
+                let c_name = CString::new(name.as_str()).unwrap_or_default();
+                match self.api.set_gain_element {
+                    Some(set) => {
+                        let rc = unsafe {
+                            set(self.dev, SOAPY_SDR_RX, self.channel, c_name.as_ptr(), value)
+                        };
+                        if rc != 0 {
+                            return Err(Error::frontend(format!(
+                                "SoapySDR setGainElement({name}={value:.1} dB): {}",
+                                self.api.error_text()
+                            )));
+                        }
+                        self.api
+                            .get_gain_element
+                            .map(|get| unsafe {
+                                get(self.dev, SOAPY_SDR_RX, self.channel, c_name.as_ptr())
+                            })
+                            .filter(|g| g.is_finite())
+                            .unwrap_or(value)
+                    }
+                    None => self.apply_gain_generic(requested)?,
+                }
+            }
+            None => self.apply_gain_generic(requested)?,
+        };
+        // Keep radiod's gain-minus-attenuation representation even though
+        // generic SoapySDR exposes only one overall gain control.
+        self.rf_gain = (actual + self.attenuation) as f32;
+        Ok(self.rf_gain)
+    }
+
+    fn apply_gain_generic(&mut self, requested: f64) -> Result<f64> {
         let rc = unsafe { (self.api.set_gain)(self.dev, SOAPY_SDR_RX, self.channel, requested) };
         if rc != 0 {
             return Err(Error::frontend(format!(
@@ -568,15 +847,17 @@ impl SoapySource {
                 self.api.error_text()
             )));
         }
-        let actual = self
+        Ok(self
             .api
             .get_gain
             .map(|get| unsafe { get(self.dev, SOAPY_SDR_RX, self.channel) })
-            .unwrap_or(requested);
-        // Keep radiod's gain-minus-attenuation representation even though
-        // generic SoapySDR exposes only one overall gain control.
-        self.rf_gain = (actual + self.attenuation) as f32;
-        Ok(self.rf_gain)
+            .unwrap_or(requested))
+    }
+
+    /// Named gain stages the driver advertised at open (empty when the library
+    /// or driver does not expose them).
+    pub fn gain_elements(&self) -> &[GainElement] {
+        &self.gain_elements
     }
 }
 
@@ -685,6 +966,9 @@ impl Source for SoapySource {
         }
         self.nominal_gain = db as f64;
         self.apply_gain()
+    }
+    fn gain_db(&self) -> Option<f32> {
+        self.rf_gain.is_finite().then_some(self.rf_gain)
     }
     fn set_attenuation(&mut self, db: f32) -> Result<f32> {
         if !db.is_finite() {
@@ -860,5 +1144,96 @@ mod tests {
         assert_eq!(over, 1);
         assert!((out[0].re - 0.25).abs() < 1e-6);
         assert!((out[0].im + 0.5).abs() < 1e-6);
+    }
+
+    fn range(minimum: f64, maximum: f64, step: f64) -> SoapyRange {
+        SoapyRange {
+            minimum,
+            maximum,
+            step,
+        }
+    }
+
+    #[test]
+    fn sample_rate_selection_matches_soapy_c() {
+        // Two disjoint ranges, as an RTL-SDR reports.
+        let rtl = [
+            range(225_001.0, 300_000.0, 1.0),
+            range(900_001.0, 3_200_000.0, 1.0),
+        ];
+        assert_eq!(select_sample_rate(&rtl, 2_400_000.0), 2_400_000.0);
+        // 500 kHz is outside both; 300 kHz is the closer edge.
+        assert_eq!(select_sample_rate(&rtl, 500_000.0), 300_000.0);
+        // Below the lowest minimum clamps up.
+        assert_eq!(select_sample_rate(&rtl, 1_000.0), 225_001.0);
+        // Above the highest maximum clamps down.
+        assert_eq!(select_sample_rate(&rtl, 10_000_000.0), 3_200_000.0);
+        // An empty list is passed through by the caller, but the helper is
+        // still safe.
+        assert_eq!(select_sample_rate(&[], 1_234_567.0), 1_234_567.0);
+    }
+
+    #[test]
+    fn sample_rate_snapping_uses_the_range_step() {
+        let stepped = range(2_000_000.0, 20_000_000.0, 1_000_000.0);
+        assert_eq!(candidate_in_range(&stepped, 2_400_000.0), 2_000_000.0);
+        assert_eq!(candidate_in_range(&stepped, 2_600_000.0), 3_000_000.0);
+        // Half-way values round to even, like C's nearbyint().
+        let even = range(0.0, 10.0, 2.0);
+        assert_eq!(candidate_in_range(&even, 3.0), 4.0);
+        assert_eq!(candidate_in_range(&even, 5.0), 4.0);
+        // The closest range wins even when the first is nearer in index order.
+        let ranges = [range(1.0, 10.0, 0.0), range(100.0, 200.0, 0.0)];
+        assert_eq!(select_sample_rate(&ranges, 150.0), 150.0);
+        assert_eq!(select_sample_rate(&ranges, 0.0), 1.0);
+    }
+
+    #[test]
+    fn gain_elements_clamp_and_snap_to_their_range() {
+        let lna = GainElement {
+            name: "LNA".into(),
+            minimum: 0.0,
+            maximum: 40.0,
+            step: 8.0,
+        };
+        assert_eq!(snap_gain_to_element(&lna, 13.0), 16.0);
+        assert_eq!(snap_gain_to_element(&lna, -5.0), 0.0);
+        assert_eq!(snap_gain_to_element(&lna, 100.0), 40.0);
+        // A driver that reports no range leaves the value to the driver.
+        let unset = GainElement {
+            name: "GAIN".into(),
+            minimum: 0.0,
+            maximum: 0.0,
+            step: 0.0,
+        };
+        assert_eq!(snap_gain_to_element(&unset, 12.5), 12.5);
+    }
+
+    #[test]
+    fn only_a_single_gain_element_uses_the_element_api() {
+        let only = [GainElement {
+            name: "GAIN".into(),
+            minimum: 0.0,
+            maximum: 50.0,
+            step: 0.0,
+        }];
+        assert_eq!(single_element_target(&only, 30.0), Some((&only[0], 30.0)));
+        let staged = [
+            GainElement {
+                name: "LNA".into(),
+                minimum: 0.0,
+                maximum: 40.0,
+                step: 0.0,
+            },
+            GainElement {
+                name: "VGA".into(),
+                minimum: 0.0,
+                maximum: 60.0,
+                step: 0.0,
+            },
+        ];
+        // Multi-stage devices keep the generic setGain split.
+        assert_eq!(single_element_target(&staged, 30.0), None);
+        assert_eq!(single_element_target(&[], 30.0), None);
     }
 }

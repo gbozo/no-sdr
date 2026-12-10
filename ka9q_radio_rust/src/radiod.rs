@@ -722,6 +722,9 @@ impl Radiod {
         if self.frontend_cfg.calibrate != 0.0 {
             let _ = source.set_calibration(self.frontend_cfg.calibrate);
         }
+        if self.frontend_cfg.ppm != 0 {
+            let _ = source.set_ppm(self.frontend_cfg.ppm);
+        }
         if self.frontend_cfg.direct_sampling != 0 {
             let _ = source.set_direct_sampling(self.frontend_cfg.direct_sampling);
         }
@@ -743,6 +746,15 @@ impl Radiod {
         }
         if self.frontend_cfg.bias {
             let _ = source.set_bias_tee(true);
+        }
+        // Sources that track their own gain (SoapySDR reports the device's
+        // default) seed the status so scale_AD matches the hardware even when
+        // the config only sets attenuation.
+        if let Some(gain) = source.gain_db() {
+            let mut fe = self.frontend.lock().unwrap();
+            if fe.rf_gain.is_nan() {
+                fe.rf_gain = gain;
+            }
         }
         self.frontend.lock().unwrap().rf_agc = source.agc_enabled();
         self.send_frontend_status(None);

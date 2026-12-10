@@ -15,6 +15,8 @@ const CMD_SET_SAMPLE_RATE: u8 = 0x02;
 const CMD_SET_GAIN_MODE: u8 = 0x03;
 const CMD_SET_GAIN: u8 = 0x04;
 const CMD_SET_FREQ_CORRECTION: u8 = 0x05;
+/// RTL2832 digital AGC, separate from the tuner AGC in `CMD_SET_GAIN_MODE`.
+const CMD_SET_AGC_MODE: u8 = 0x08;
 const CMD_SET_DIRECT_SAMPLING: u8 = 0x09;
 const CMD_SET_OFFSET_TUNING: u8 = 0x0a;
 const CMD_SET_BIAS_TEE: u8 = 0x0e;
@@ -29,6 +31,8 @@ pub struct RtlTcpSource {
     samples: u64,
     header: [u8; 12],
     calibrate: f64,
+    ppm: i32,
+    agc: bool,
 }
 
 impl RtlTcpSource {
@@ -52,12 +56,25 @@ impl RtlTcpSource {
             samples: 0,
             header: [0; 12],
             calibrate: 0.0,
+            ppm: 0,
+            agc: false,
         };
         s.command(CMD_SET_SAMPLE_RATE, samprate as u32);
         s.command(CMD_SET_FREQ, frequency as u32);
+        // rtlsdr.c keeps the RTL2832 digital AGC off; tuner AGC is the
+        // separate gain-mode command.
+        s.command(CMD_SET_AGC_MODE, 0);
         Ok(s)
     }
 
+    /// Current crystal correction in ppm (`CMD_SET_FREQ_CORRECTION`).
+    pub fn ppm(&self) -> i32 {
+        self.ppm
+    }
+
+    /// Send one 5-byte rtl_tcp command: opcode plus a big-endian 32-bit
+    /// payload.  Signed values are sent as their two's-complement bit pattern,
+    /// which is what rtl_tcp servers expect for ppm correction.
     fn command(&mut self, cmd: u8, param: u32) {
         let mut b = [0u8; 5];
         b[0] = cmd;
@@ -141,6 +158,11 @@ impl Source for RtlTcpSource {
         self.tune(hz)?;
         Ok(())
     }
+    fn set_ppm(&mut self, ppm: i32) -> Result<()> {
+        self.ppm = ppm;
+        self.command(CMD_SET_FREQ_CORRECTION, ppm as u32);
+        Ok(())
+    }
     fn tune(&mut self, hz: f64) -> Result<f64> {
         self.frequency = hz;
         let device_hz = hz / (1.0 + self.calibrate);
@@ -148,7 +170,9 @@ impl Source for RtlTcpSource {
         Ok(hz)
     }
     fn set_agc(&mut self, on: bool) -> Result<()> {
+        // 0 = tuner AGC, 1 = manual gain.
         self.command(CMD_SET_GAIN_MODE, if on { 0 } else { 1 });
+        self.agc = on;
         Ok(())
     }
     fn set_direct_sampling(&mut self, mode: i32) -> Result<()> {
@@ -160,14 +184,21 @@ impl Source for RtlTcpSource {
         Ok(())
     }
     fn set_gain(&mut self, db: f32) -> Result<f32> {
-        // rtl_tcp gain is in tenths of a dB.
-        self.command(CMD_SET_GAIN_MODE, 1); // manual
-        self.command(CMD_SET_GAIN, (db * 10.0) as u32);
-        Ok(db)
+        // rtl_tcp gain is in tenths of a dB; a manual gain setting also takes
+        // the tuner out of AGC.
+        let db = if db.is_finite() { db.max(0.0) } else { 0.0 };
+        let tenths = (db * 10.0).round() as u32;
+        self.command(CMD_SET_GAIN_MODE, 1);
+        self.command(CMD_SET_GAIN, tenths);
+        self.agc = false;
+        Ok(tenths as f32 / 10.0)
     }
     fn set_bias_tee(&mut self, on: bool) -> Result<()> {
         self.command(CMD_SET_BIAS_TEE, on as u32);
         Ok(())
+    }
+    fn agc_enabled(&self) -> bool {
+        self.agc
     }
     fn samples(&self) -> u64 {
         self.samples
@@ -193,11 +224,12 @@ mod tests {
             let mut info = [0u8; 12];
             info[..4].copy_from_slice(b"RTL0");
             s.write_all(&info).unwrap();
-            // Consume the sample-rate and frequency commands so closing the
-            // socket does not reset the client's receive path.
+            // Consume the setup commands (sample rate, frequency, digital AGC)
+            // so closing the socket does not reset the client's receive path.
             let mut cmd = [0u8; 5];
-            s.read_exact(&mut cmd).unwrap();
-            s.read_exact(&mut cmd).unwrap();
+            for _ in 0..3 {
+                s.read_exact(&mut cmd).unwrap();
+            }
             for (seq, first) in [(1u32, 0u8), (2u32, 100u8)] {
                 let mut h = [0u8; 12];
                 h[..4].copy_from_slice(b"RTL0");
@@ -222,5 +254,61 @@ mod tests {
         assert!((b[0].re - (4.0 - 127.5) / 128.0).abs() < 1e-6);
         assert!((b[4].re - (100.0 - 127.5) / 128.0).abs() < 1e-6);
         server.join().unwrap();
+    }
+
+    fn read_command(s: &mut TcpStream) -> (u8, u32) {
+        let mut cmd = [0u8; 5];
+        s.read_exact(&mut cmd).unwrap();
+        (cmd[0], u32::from_be_bytes([cmd[1], cmd[2], cmd[3], cmd[4]]))
+    }
+
+    #[test]
+    fn control_commands_cover_ppm_and_the_rtl_switches() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut info = [0u8; 12];
+            info[..4].copy_from_slice(b"RTL0");
+            s.write_all(&info).unwrap();
+            let mut got = Vec::new();
+            // Sample rate, frequency and digital-AGC-off sent by connect(),
+            // then every control command the test issues.
+            for _ in 0..10 {
+                got.push(read_command(&mut s));
+            }
+            got
+        });
+        let mut src = RtlTcpSource::connect(addr, 1_024_000.0, 14_074_000.0).unwrap();
+        // Negative ppm must survive as a two's-complement payload.
+        src.set_ppm(-3).unwrap();
+        assert_eq!(src.ppm(), -3);
+        assert!(!src.agc_enabled());
+        src.set_agc(true).unwrap();
+        assert!(src.agc_enabled());
+        src.set_direct_sampling(2).unwrap();
+        src.set_offset_tuning(true).unwrap();
+        src.set_bias_tee(true).unwrap();
+        assert_eq!(src.set_gain(12.34).unwrap(), 12.3);
+        assert!(!src.agc_enabled());
+        let cmds = server.join().unwrap();
+        assert_eq!(
+            cmds,
+            vec![
+                (CMD_SET_SAMPLE_RATE, 1_024_000),
+                (CMD_SET_FREQ, 14_074_000),
+                (CMD_SET_AGC_MODE, 0),
+                // Signed ppm as two's complement.
+                (CMD_SET_FREQ_CORRECTION, (-3i32) as u32),
+                // 0 = tuner AGC, 1 = manual.
+                (CMD_SET_GAIN_MODE, 0),
+                (CMD_SET_DIRECT_SAMPLING, 2),
+                (CMD_SET_OFFSET_TUNING, 1),
+                (CMD_SET_BIAS_TEE, 1),
+                (CMD_SET_GAIN_MODE, 1),
+                (CMD_SET_GAIN, 123),
+            ]
+        );
+        src.shutdown().unwrap();
     }
 }

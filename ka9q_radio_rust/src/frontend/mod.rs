@@ -5,6 +5,7 @@
 //! `dlopen`), so building the port does not require any SDR SDK.
 
 pub mod file;
+pub mod gain;
 pub mod librtlsdr;
 pub mod native;
 pub mod rtl_tcp;
@@ -43,6 +44,19 @@ pub trait Source: Send {
     fn set_calibration(&mut self, _cal: f64) -> Result<()> {
         Ok(())
     }
+    /// Set the crystal correction in parts per million, where the driver or
+    /// protocol exposes it separately from `calibrate`.
+    fn set_ppm(&mut self, _ppm: i32) -> Result<()> {
+        Err(Error::Unavailable(
+            "frequency correction not supported by this front end".into(),
+        ))
+    }
+    /// True when the source already applies the configured RF gain and
+    /// attenuation to its own samples (the synthetic generator does), so the
+    /// reader must not apply the analog-gain correction again.
+    fn applies_configured_gain(&self) -> bool {
+        false
+    }
     /// Enable/disable hardware AGC.
     fn set_agc(&mut self, _on: bool) -> Result<()> {
         Ok(())
@@ -62,6 +76,11 @@ pub trait Source: Send {
     /// Set gain in dB.  Returns the actual gain.
     fn set_gain(&mut self, _db: f32) -> Result<f32> {
         Ok(0.0)
+    }
+    /// Current RF gain in dB, where the source tracks it.  Used to seed the
+    /// front-end status (and therefore `scale_AD`) before the first command.
+    fn gain_db(&self) -> Option<f32> {
+        None
     }
     /// Set attenuation in dB (RX-888 style).
     fn set_attenuation(&mut self, _db: f32) -> Result<f32> {
@@ -387,6 +406,30 @@ pub fn if_power_full_scale(normalised_power: f32, is_real: bool) -> f32 {
     }
 }
 
+/// Analog-gain correction applied to every input sample, i.e. C's `scale_AD()`.
+///
+/// Sources hand the reader samples normalised to ±1 per component, so the A/D
+/// width factor of `scale_AD()` cancels out; what remains is the gain that
+/// brings a `rf_gain` dB signal down to dBFS: `rf_gain - rf_atten - gaincal`,
+/// with the extra 3 dB for real inputs that `scale_ADpower2FS()` also carries.
+/// Non-finite fields are ignored, exactly like the C helper.
+pub fn scale_ad(rf_gain: f32, rf_atten: f32, rf_level_cal: f32, is_real: bool) -> f32 {
+    let mut analog_gain = 0.0f32;
+    if rf_gain.is_finite() {
+        analog_gain += rf_gain;
+    }
+    if rf_atten.is_finite() {
+        analog_gain -= rf_atten;
+    }
+    if rf_level_cal.is_finite() {
+        analog_gain -= rf_level_cal;
+    }
+    if is_real {
+        analog_gain -= 3.0;
+    }
+    crate::util::dB2voltage(-analog_gain)
+}
+
 /// Instantiate the configured source.
 pub fn create_source(cfg: &FrontendConfig) -> Result<Box<dyn Source>> {
     match cfg.hardware.as_str() {
@@ -520,5 +563,24 @@ mod tests {
         assert!((if_power_full_scale(0.25, false) - 0.25).abs() < 1e-6);
         // Real inputs get the same 3 dB that C's scale_ADpower2FS() adds.
         assert!((if_power_full_scale(0.25, true) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scale_ad_applies_gain_attenuation_and_gaincal() {
+        // No calibration: unity, matching C's scale_AD() with all fields NaN.
+        assert!((scale_ad(f32::NAN, f32::NAN, f32::NAN, false) - 1.0).abs() < 1e-6);
+        // 20 dB of RF gain is scaled back down to dBFS.
+        assert!((scale_ad(20.0, f32::NAN, f32::NAN, false) - 0.1).abs() < 1e-5);
+        // Attenuation and gaincal are subtracted from that gain.
+        assert!((scale_ad(20.0, 6.0, f32::NAN, false) - 10f32.powf(-14.0 / 20.0)).abs() < 1e-5);
+        // A finite gaincal raises the analog gain, so it scales samples down:
+        // 0 dBm at full scale is the convention.
+        assert!((scale_ad(0.0, f32::NAN, -91.4, false) - 10f32.powf(-91.4 / 20.0)).abs() < 1e-8);
+        // Real inputs carry an extra 3 dB, like scale_AD().
+        assert!(
+            (scale_ad(f32::NAN, f32::NAN, f32::NAN, true) - 10f32.powf(3.0 / 20.0)).abs() < 1e-6
+        );
+        // A zero gaincal is finite and therefore contributes nothing.
+        assert!((scale_ad(0.0, 0.0, 0.0, false) - 1.0).abs() < 1e-6);
     }
 }
