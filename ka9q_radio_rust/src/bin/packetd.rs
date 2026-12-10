@@ -30,7 +30,7 @@ use ka9q_radio::afsk::AfskBank;
 use ka9q_radio::audio::stereo_to_mono;
 use ka9q_radio::ax25::Ax25Frame;
 use ka9q_radio::multicast::{parse_dest, set_default_tos, UdpReceiver, UdpSender};
-use ka9q_radio::netaudio::{gap_silence, AudioStream};
+use ka9q_radio::netaudio::{gap_silence, AudioStream, MAX_GAP_FRAMES};
 use ka9q_radio::report::{
     local_hostname, parse_rtcp_compound, publish_avahi, rtcp_bye, rtcp_compound,
     rtcp_receiver_report, sap_destination, sap_packet, sap_start_time, AvahiService, RtcpPacket,
@@ -41,12 +41,32 @@ use ka9q_radio::status::{decode_status, ChannelStatus, FrontendStatus, PacketTyp
 use ka9q_radio::util::{gps_time_ns, unix_time_ns};
 use ka9q_radio::DEFAULT_RTCP_PORT;
 
-/// C packetd pads at most this many samples across a gap.
-const MAX_GAP_PAD: u32 = 1920;
+/// C `AL`: one 20 ms processing block.
+const AFSK_BLOCK_MS: u32 = 20;
+/// `packetd.c`'s `pad = 5`: flush the analytic filter with five 20 ms zero
+/// blocks after the squelch closes.
+const AFSK_PAD_BLOCKS: usize = 5;
+/// C checks the last 100 samples of a block for squelch-close silence.
+const SQUELCH_ZERO_TAIL: usize = 100;
+/// Upper bound on packets drained from one stream per pass, so a busy input
+/// cannot starve the others.
+const DRAIN_BUDGET: usize = 64;
 /// C `Mcast_ttl = 10` (very low intensity output).
 const DEFAULT_TTL: u8 = 10;
 /// Drop per-SSRC state that has been silent this long.
 const SESSION_IDLE: Duration = Duration::from_secs(600);
+
+/// Samples in one `AFSK_BLOCK_MS` block at `rate`.
+fn block_samples(rate: u32) -> usize {
+    (rate as usize / (1000 / AFSK_BLOCK_MS) as usize).max(1)
+}
+
+/// `true` when the tail of a block is the zero run `packetd.c` uses to detect
+/// a closed squelch (`for (i = AL-100; i < AL; i++) nonzero |= samples[i]`).
+fn ends_in_silence(block: &[f32]) -> bool {
+    let tail = block.len().min(SQUELCH_ZERO_TAIL);
+    tail > 0 && block[block.len() - tail..].iter().all(|s| *s == 0.0)
+}
 
 fn usage() {
     eprintln!(
@@ -108,6 +128,11 @@ struct Session {
     /// RTP payload bytes emitted (C counts payload bytes in RTCP, not the
     /// packet headers).
     payload_bytes: u64,
+    /// Input not yet long enough to form one 20 ms processing block.
+    pending: Vec<f32>,
+    /// A squelch-close zero run is already being flushed, so the bank is not
+    /// padded again on every block while the squelch stays closed.
+    silent: bool,
 }
 
 impl Session {
@@ -126,7 +151,62 @@ impl Session {
             last_seen: Instant::now(),
             start_gps_ns: gps_time_ns(),
             payload_bytes: 0,
+            pending: Vec::new(),
+            silent: false,
         }
+    }
+
+    /// Feed mono audio in 20 ms blocks.  This mirrors `packetd.c`'s
+    /// `decode_task()`: a block whose last 100 samples are zero means the
+    /// squelch closed, and the analytic filter is flushed with five zero
+    /// blocks so the tail of the last frame can still be decoded.
+    fn feed(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+        let block = block_samples(self.rate);
+        self.pending.extend_from_slice(samples);
+        let mut frames = Vec::new();
+        while self.pending.len() >= block {
+            let chunk: Vec<f32> = self.pending.drain(..block).collect();
+            let silent = ends_in_silence(&chunk);
+            frames.extend(self.bank.push_samples_full(&chunk));
+            if silent {
+                if !self.silent {
+                    self.pad(&mut frames);
+                    self.silent = true;
+                }
+            } else {
+                self.silent = false;
+            }
+        }
+        frames
+    }
+
+    /// Feed a discontinuous stretch of input (an RTP timestamp gap).  The
+    /// caller supplies the zero fill; after it is processed the filter tail
+    /// is always flushed, so a frame that ends at the gap boundary decodes.
+    fn feed_gap(&mut self, silence: &[f32]) -> Vec<Vec<u8>> {
+        let mut frames = self.feed(silence);
+        if !self.silent {
+            // A short gap may not complete the pending 20 ms block.  Finish
+            // it with zeros so the samples from before the discontinuity are
+            // flushed through the filters instead of waiting for the next
+            // packet.
+            let block = block_samples(self.rate);
+            let need = block.saturating_sub(self.pending.len());
+            if need > 0 {
+                frames.extend(self.feed(&vec![0.0f32; need]));
+            }
+            if !self.silent {
+                self.pad(&mut frames);
+                self.silent = true;
+            }
+        }
+        frames
+    }
+
+    /// Push the C tool's five 20 ms zero blocks through the AFSK filters.
+    fn pad(&mut self, frames: &mut Vec<Vec<u8>>) {
+        let zeros = vec![0.0f32; block_samples(self.rate) * AFSK_PAD_BLOCKS];
+        frames.extend(self.bank.push_samples_full(&zeros));
     }
 }
 
@@ -507,6 +587,11 @@ fn main() {
             eprintln!("packetd: {e}");
             exit(1)
         });
+        // Every input is drained with try_recv() in the main loop; a quiet
+        // stream must never block the others.
+        if let Err(e) = stream.set_nonblocking(true) {
+            eprintln!("packetd: non-blocking input {}: {e}", dest);
+        }
         streams.push(stream);
     }
     // Groups named on the command line are never auto-unjoined.
@@ -599,6 +684,12 @@ fn main() {
                 }
                 match AudioStream::join(ev.dest, iface.as_deref(), rate, 1) {
                     Ok(stream) => {
+                        if let Err(e) = stream.set_nonblocking(true) {
+                            note_error(
+                                &mut last_error,
+                                format!("non-blocking input {}: {e}", ev.dest),
+                            );
+                        }
                         if verbose {
                             eprintln!("packetd: joining pcm input {}", ev.dest);
                         }
@@ -712,102 +803,117 @@ fn main() {
             continue;
         }
 
+        let mut drained = false;
         for stream in &mut streams {
-            match stream.recv_timeout(Duration::from_millis(5)) {
-                Ok(Some(pkt)) => {
-                    // Track RFC 3550 receiver statistics for the RTCP RRs.
-                    if rtcp_sender.is_some() {
-                        let rtcp_dest = match stream.socket().group {
-                            Some(group) => SocketAddr::new(group.ip(), DEFAULT_RTCP_PORT),
-                            None => SocketAddr::new(pkt.source.ip(), DEFAULT_RTCP_PORT),
-                        };
-                        let rate = pkt.rate.max(1);
-                        let entry = input_reports
-                            .entry(pkt.ssrc)
-                            .or_insert_with(|| InputReport {
-                                rtcp_dest,
-                                stats: RtcpReceiverStats::new(pkt.ssrc, rate),
-                            });
-                        entry.rtcp_dest = rtcp_dest;
-                        // A marker or rate change starts a fresh accounting
-                        // window, so a stream restart is not reported as loss.
-                        if entry.stats.clock_rate() != rate || pkt.marker {
-                            entry.stats = RtcpReceiverStats::new(pkt.ssrc, rate);
-                        }
-                        entry
-                            .stats
-                            .observe(pkt.sequence, pkt.timestamp, Instant::now());
+            // Non-blocking drain: every input gets a turn on each pass even
+            // when the others are quiet.  The budget keeps one flooding
+            // stream from starving the rest.
+            for _ in 0..DRAIN_BUDGET {
+                let pkt = match stream.try_recv() {
+                    Ok(Some(pkt)) => pkt,
+                    Ok(None) => break,
+                    Err(e) => {
+                        note_error(&mut last_error, e.to_string());
+                        break;
                     }
-                    let channels = pkt.channels.max(1) as usize;
-                    let spp = (pkt.samples.len() / channels) as u32;
-                    let mono = if channels == 2 {
-                        stereo_to_mono(&pkt.samples)
-                    } else {
-                        pkt.samples.clone()
+                };
+                drained = true;
+                // Track RFC 3550 receiver statistics for the RTCP RRs.
+                if rtcp_sender.is_some() {
+                    let rtcp_dest = match stream.socket().group {
+                        Some(group) => SocketAddr::new(group.ip(), DEFAULT_RTCP_PORT),
+                        None => SocketAddr::new(pkt.source.ip(), DEFAULT_RTCP_PORT),
                     };
-                    let sess = sessions
+                    let rate = pkt.rate.max(1);
+                    let entry = input_reports
                         .entry(pkt.ssrc)
-                        .or_insert_with(|| Session::new(pkt.ssrc, pkt.rate, channels as u8));
-                    sess.last_seen = Instant::now();
-                    // A status beacon can change the stream rate (or the
-                    // channel count); restart the demodulator cleanly.
-                    if sess.rate != pkt.rate.max(1000) || sess.channels != channels as u8 {
-                        if verbose {
-                            eprintln!(
-                                "packetd: ssrc {:08x} rate {} -> {} Hz, {} -> {} ch",
-                                pkt.ssrc, sess.rate, pkt.rate, sess.channels, channels
-                            );
-                        }
-                        sess.bank = AfskBank::new(pkt.rate.max(1000));
-                        sess.rate = pkt.rate.max(1000);
-                        sess.channels = channels as u8;
-                        sess.primed = false;
+                        .or_insert_with(|| InputReport {
+                            rtcp_dest,
+                            stats: RtcpReceiverStats::new(pkt.ssrc, rate),
+                        });
+                    entry.rtcp_dest = rtcp_dest;
+                    // A marker or rate change starts a fresh accounting
+                    // window, so a stream restart is not reported as loss.
+                    if entry.stats.clock_rate() != rate || pkt.marker {
+                        entry.stats = RtcpReceiverStats::new(pkt.ssrc, rate);
                     }
-                    let pad = match gap_frames(
-                        sess.primed,
-                        sess.last_ts,
-                        sess.last_spp,
-                        pkt.timestamp,
-                        spp,
-                        pkt.marker,
-                    ) {
-                        Some(pad) => pad,
-                        // Probable duplicate or reordered packet.
-                        None => continue,
-                    };
-                    let mut frames = Vec::new();
-                    if pad > 0 {
-                        let silence = gap_silence(pad, 1, MAX_GAP_PAD);
-                        frames.extend(sess.bank.push_samples_full(&silence));
+                    entry
+                        .stats
+                        .observe(pkt.sequence, pkt.timestamp, Instant::now());
+                }
+                let channels = pkt.channels.max(1) as usize;
+                let spp = (pkt.samples.len() / channels) as u32;
+                let mono = if channels == 2 {
+                    stereo_to_mono(&pkt.samples)
+                } else {
+                    pkt.samples.clone()
+                };
+                let sess = sessions
+                    .entry(pkt.ssrc)
+                    .or_insert_with(|| Session::new(pkt.ssrc, pkt.rate, channels as u8));
+                sess.last_seen = Instant::now();
+                // A status beacon can change the stream rate (or the
+                // channel count); restart the demodulator cleanly.
+                if sess.rate != pkt.rate.max(1000) || sess.channels != channels as u8 {
+                    if verbose {
+                        eprintln!(
+                            "packetd: ssrc {:08x} rate {} -> {} Hz, {} -> {} ch",
+                            pkt.ssrc, sess.rate, pkt.rate, sess.channels, channels
+                        );
                     }
-                    frames.extend(sess.bank.push_samples_full(&mono));
-                    sess.last_ts = pkt.timestamp;
-                    sess.last_spp = spp;
-                    sess.primed = true;
+                    sess.bank = AfskBank::new(pkt.rate.max(1000));
+                    sess.rate = pkt.rate.max(1000);
+                    sess.channels = channels as u8;
+                    sess.primed = false;
+                    sess.pending.clear();
+                    sess.silent = false;
+                }
+                let pad = match gap_frames(
+                    sess.primed,
+                    sess.last_ts,
+                    sess.last_spp,
+                    pkt.timestamp,
+                    spp,
+                    pkt.marker,
+                ) {
+                    Some(pad) => pad,
+                    // Probable duplicate or reordered packet.
+                    None => continue,
+                };
+                let mut frames = Vec::new();
+                if pad > 0 {
+                    let silence = gap_silence(pad, 1, MAX_GAP_FRAMES);
+                    frames.extend(sess.feed_gap(&silence));
+                }
+                frames.extend(sess.feed(&mono));
+                sess.last_ts = pkt.timestamp;
+                sess.last_spp = spp;
+                sess.primed = true;
 
-                    for frame in frames {
-                        let ax = Ax25Frame::parse(&frame);
-                        // C advances the output timestamp by the frame length
-                        // in bytes (FCS included), not by audio samples.
-                        sess.sender
-                            .packet(&frame, frame.len() as u32, false, &mut packet);
-                        sess.payload_bytes = sess.payload_bytes.saturating_add(frame.len() as u64);
-                        if let Err(e) = sender.send(&packet) {
-                            note_error(&mut last_error, format!("send: {e}"));
-                        }
-                        if verbose {
-                            match ax {
-                                Some(ax) => println!("{:08x} {}", pkt.ssrc, ax.tnc2()),
-                                None => {
-                                    println!("{:08x} {} bytes (unparsed)", pkt.ssrc, frame.len())
-                                }
+                for frame in frames {
+                    let ax = Ax25Frame::parse(&frame);
+                    // C advances the output timestamp by the frame length
+                    // in bytes (FCS included), not by audio samples.
+                    sess.sender
+                        .packet(&frame, frame.len() as u32, false, &mut packet);
+                    sess.payload_bytes = sess.payload_bytes.saturating_add(frame.len() as u64);
+                    if let Err(e) = sender.send(&packet) {
+                        note_error(&mut last_error, format!("send: {e}"));
+                    }
+                    if verbose {
+                        match ax {
+                            Some(ax) => println!("{:08x} {}", pkt.ssrc, ax.tnc2()),
+                            None => {
+                                println!("{:08x} {} bytes (unparsed)", pkt.ssrc, frame.len())
                             }
                         }
                     }
                 }
-                Ok(None) => {}
-                Err(e) => note_error(&mut last_error, e.to_string()),
             }
+        }
+        if !drained {
+            // No input had anything queued; yield instead of spinning.
+            thread::sleep(Duration::from_millis(1));
         }
 
         if last_prune.elapsed() >= Duration::from_secs(60) {
@@ -897,10 +1003,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        avahi_dns_name, end_sessions, gap_frames, note_receiver_feedback, receiver_reports,
-        should_unjoin, Session,
+        avahi_dns_name, block_samples, end_sessions, ends_in_silence, gap_frames,
+        note_receiver_feedback, receiver_reports, should_unjoin, Session,
     };
+    use ka9q_radio::afsk::modulate;
+    use ka9q_radio::ax25::{Address, Ax25Frame};
     use ka9q_radio::multicast::UdpSender;
+    use ka9q_radio::netaudio::{gap_silence, MAX_GAP_FRAMES};
     use ka9q_radio::report::{parse_rtcp_compound, rtcp_receiver_report, RtcpPacket};
     use ka9q_radio::rtp::{gen_sr, RtcpReceiverReport, RtcpSenderReport, RTCP_BYE};
     use std::collections::HashMap;
@@ -1054,5 +1163,90 @@ mod tests {
         assert_eq!(avahi_dns_name("ax25.local:5004", "host"), "ax25.local");
         assert_eq!(avahi_dns_name("ax25.local:5004,eth0", "host"), "ax25.local");
         assert_eq!(avahi_dns_name("", "host"), "host");
+    }
+
+    #[test]
+    fn processing_block_is_twenty_milliseconds() {
+        assert_eq!(block_samples(48_000), 960);
+        assert_eq!(block_samples(24_000), 480);
+        assert_eq!(block_samples(8_000), 160);
+        assert_eq!(block_samples(0), 1);
+    }
+
+    #[test]
+    fn squelch_close_is_detected_from_the_block_tail() {
+        let mut block = vec![0.5f32; 960];
+        assert!(!ends_in_silence(&block));
+        for s in &mut block[860..] {
+            *s = 0.0;
+        }
+        assert!(ends_in_silence(&block));
+        // A run of zeroes that does not reach the tail is not a close.
+        let mut block = vec![0.0f32; 960];
+        block[959] = 0.25;
+        assert!(!ends_in_silence(&block));
+        assert!(ends_in_silence(&[0.0, 0.0]));
+    }
+
+    fn tail_frame(info: &[u8]) -> Ax25Frame {
+        Ax25Frame {
+            destination: Address::new("APRS", 0),
+            source: Address::new("N0CALL", 1),
+            digipeaters: vec![],
+            control: 0x03,
+            pid: Some(0xf0),
+            info: info.to_vec(),
+        }
+    }
+
+    #[test]
+    fn squelch_close_pad_flushes_the_tail_frame() {
+        let rate = 24_000;
+        let data = tail_frame(b">tail").encode();
+        let audio = modulate(&data, rate);
+        // Drop the final flag so the remaining closing flag ends exactly at
+        // the input boundary: its filtered tail is still inside the analytic
+        // bandpass when the squelch closes.
+        let samples_per_bit = (rate as f64 / 1200.0).round() as usize;
+        let cut = audio.len().saturating_sub(8 * samples_per_bit);
+        assert!(cut > 0);
+
+        let mut sess = Session::new(0x1234_5678, rate, 1);
+        let mut frames = sess.feed(&audio[..cut]);
+        assert!(
+            frames.is_empty(),
+            "frame should not complete before the filter is flushed"
+        );
+        // A zero block completes the pending partial block; the five-block
+        // pad then flushes the filter and releases the frame.
+        frames.extend(sess.feed_gap(&vec![0.0f32; block_samples(rate)]));
+        assert!(
+            frames.iter().any(|frame| frame == &data),
+            "tail frame was not flushed (got {} frame(s))",
+            frames.len()
+        );
+    }
+
+    #[test]
+    fn rtp_gap_flushes_and_keeps_gap_accounting() {
+        let rate = 24_000;
+        let data = tail_frame(b">gap").encode();
+        let audio = modulate(&data, rate);
+        let samples_per_bit = (rate as f64 / 1200.0).round() as usize;
+        let cut = audio.len().saturating_sub(8 * samples_per_bit);
+
+        let mut sess = Session::new(0x0abc, rate, 1);
+        sess.primed = true;
+        sess.last_ts = 1_000;
+        sess.last_spp = 480;
+        let pad = gap_frames(sess.primed, sess.last_ts, sess.last_spp, 1_480, 480, false);
+        assert_eq!(pad, Some(0));
+
+        let mut frames = sess.feed(&audio[..cut]);
+        frames.extend(sess.feed_gap(&gap_silence(480, 1, MAX_GAP_FRAMES)));
+        assert!(
+            frames.iter().any(|frame| frame == &data),
+            "gap pad did not flush the tail frame"
+        );
     }
 }

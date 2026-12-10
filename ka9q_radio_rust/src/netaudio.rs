@@ -15,13 +15,25 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio::{decode_pcm, OpusDecoder};
 use crate::multicast::{join_group, join_ssm, set_multicast_all, UdpReceiver};
 use crate::rtp::{Encoding, PayloadInfo, PayloadMap, RtpHeader, RtpReceiver, RTP_MIN_SIZE};
 use crate::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
 use crate::{Error, Result, DEFAULT_STAT_PORT, PKTSIZE};
+
+/// Fixed upper bound on the number of audio frames synthesised for one RTP
+/// timestamp gap by the receiver tools (`monitor`, `pcmrecord`, `pcmcat` and
+/// `packetd`).
+///
+/// The cap used to be passed as `pkt.rate`, which meant a one-second gap at
+/// whatever rate the sender advertised.  A fixed frame count keeps a bogus
+/// timestamp from causing a huge write and makes every tool behave the same:
+/// 1920 frames is 40 ms at 48 kHz, 160 ms at 12 kHz, and enough for the C
+/// tools' packet-loss padding without ever turning a lost packet into a
+/// multi-second silence.  This mirrors `packetd.c`'s `MAX_GAP_PAD`.
+pub const MAX_GAP_FRAMES: u32 = 1920;
 
 #[derive(Debug, Clone)]
 pub struct AudioPacket {
@@ -378,14 +390,80 @@ impl AudioStream {
         }))
     }
 
+    /// Make the data socket non-blocking (or restore blocking reads with the
+    /// configured timeout).  Non-blocking callers can then use
+    /// [`try_recv`](Self::try_recv) to drain everything queued without one
+    /// quiet stream stalling the others.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<()> {
+        self.recv
+            .socket()
+            .set_nonblocking(nonblocking)
+            .map_err(Error::Io)
+    }
+
+    /// Non-blocking receive.  Returns `Ok(None)` immediately when no datagram
+    /// is queued (or the socket's read timeout expires).
+    pub fn try_recv(&mut self) -> Result<Option<AudioPacket>> {
+        self.recv()
+    }
+
+    /// Wait until the data socket is readable or the deadline passes.
+    ///
+    /// This polls the descriptor instead of changing the socket's read
+    /// timeout, so a short deadline is not rounded up to the 250 ms blocking
+    /// timeout configured by [`join`](Self::join)/[`bind`](Self::bind).  It
+    /// also works when the caller has made the socket non-blocking.
+    fn wait_readable(&self, timeout: Duration) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            let end = Instant::now() + timeout;
+            let fd = self.recv.socket().as_raw_fd();
+            loop {
+                let wait_ms = end
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc >= 0 {
+                    return Ok(rc > 0);
+                }
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(Error::Io(e));
+                }
+                if Instant::now() >= end {
+                    return Ok(false);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // No portable poll(): fall back to the socket timeout.  This path
+            // is only used by non-Unix builds, which have no packetd.
+            let _ = timeout;
+            Ok(true)
+        }
+    }
+
     /// Blocking receive with a deadline.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<AudioPacket>> {
-        let end = std::time::Instant::now() + timeout;
+        let end = Instant::now() + timeout;
         loop {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if !self.wait_readable(remaining)? {
+                return Ok(None);
+            }
             match self.recv()? {
                 Some(p) => return Ok(Some(p)),
                 None => {
-                    if std::time::Instant::now() >= end {
+                    if Instant::now() >= end {
                         return Ok(None);
                     }
                 }
@@ -565,5 +643,104 @@ mod tests {
         // A bogus timestamp gap is capped by the consumer.
         assert_eq!(gap_silence(u32::MAX, 2, 100).len(), 200);
         assert!(gap_silence(10, 2, 100).iter().all(|s| *s == 0.0));
+    }
+
+    /// Every receiver tool pads at most [`MAX_GAP_FRAMES`] frames, regardless
+    /// of the advertised sample rate.
+    #[test]
+    fn gap_padding_uses_the_fixed_frame_cap() {
+        assert_eq!(MAX_GAP_FRAMES, 1920);
+        assert_eq!(
+            gap_silence(u32::MAX, 2, MAX_GAP_FRAMES).len(),
+            2 * MAX_GAP_FRAMES as usize
+        );
+        assert_eq!(
+            gap_silence(MAX_GAP_FRAMES + 1, 1, MAX_GAP_FRAMES).len(),
+            MAX_GAP_FRAMES as usize
+        );
+    }
+
+    fn loopback_stream() -> AudioStream {
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        AudioStream::bind(local, None, 24_000, 1).unwrap()
+    }
+
+    #[test]
+    fn short_recv_timeout_is_not_rounded_up_by_socket_timeout() {
+        let mut stream = loopback_stream();
+        // The socket itself has a 250 ms read timeout; a 5 ms deadline must
+        // still return in roughly 5 ms.
+        let start = Instant::now();
+        assert!(stream
+            .recv_timeout(Duration::from_millis(5))
+            .unwrap()
+            .is_none());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "short recv_timeout took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn recv_timeout_wakes_for_a_late_packet() {
+        let mut stream = loopback_stream();
+        let dest = stream.socket().local_addr().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut sender = crate::rtp::RtpSender::new(0x55, 116);
+            sender.prime(0);
+            let mut pkt = Vec::new();
+            sender.packet(&vec![0u8; 48], 24, false, &mut pkt);
+            let _ = tx.send_to(&pkt, dest);
+        });
+        let p = stream
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect("late packet is received");
+        assert_eq!(p.ssrc, 0x55);
+    }
+
+    #[test]
+    fn nonblocking_try_recv_does_not_wait_for_a_quiet_stream() {
+        let mut stream = loopback_stream();
+        stream.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        assert!(stream.try_recv().unwrap().is_none());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "try_recv blocked for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn nonblocking_stream_drains_a_queued_rtp_packet() {
+        let mut stream = loopback_stream();
+        let dest = stream.socket().local_addr().unwrap();
+        stream.set_nonblocking(true).unwrap();
+
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut sender = crate::rtp::RtpSender::new(0x1234_5678, 116);
+        sender.prime(1_000);
+        let payload = vec![0u8; 48];
+        let mut pkt = Vec::new();
+        sender.packet(&payload, 24, false, &mut pkt);
+        tx.send_to(&pkt, dest).unwrap();
+
+        let mut got = None;
+        for _ in 0..100 {
+            if let Some(p) = stream.try_recv().unwrap() {
+                got = Some(p);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let p = got.expect("queued packet is received");
+        assert_eq!(p.ssrc, 0x1234_5678);
+        assert_eq!(p.rate, 24_000);
+        assert_eq!(p.channels, 1);
+        assert_eq!(p.samples.len(), 24);
     }
 }

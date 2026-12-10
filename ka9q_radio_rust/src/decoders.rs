@@ -263,7 +263,14 @@ impl NativeDecoder {
             .ok_or_else(|| Error::config(format!("unknown decoder mode {mode_name}")))?;
         let slot_len = mode.meta().slot_samples_12k as usize;
         let period_s = mode.meta().t_slot_s as f64;
-        let input_rate = input_rate.max(DECODE_RATE);
+        if input_rate == 0 {
+            return Err(Error::config(
+                "decoder input sample rate must be greater than zero",
+            ));
+        }
+        // Keep the actual input rate: rates below 12 kHz are upsampled by the
+        // resampler instead of being silently treated as 12 kHz (which would
+        // misalign the UTC slot grid and shift every decoded frequency).
         let (skip, next_slot) = align_skip(utc_now_s(), period_s, input_rate);
         let resampler = if input_rate != DECODE_RATE {
             Some(LinearResampler::new(input_rate, DECODE_RATE, 1, 1))
@@ -444,6 +451,48 @@ mod tests {
         // samples, which resample to 2400 at 12 kHz.
         d.push(&vec![0.0f32; 9_600]);
         assert_eq!(d.audio.len() - before, 2_400);
+    }
+
+    #[test]
+    fn input_below_12k_is_resampled_up() {
+        let mut d = NativeDecoder::new("ft8", 8_000).unwrap();
+        assert!(d.resampler.is_some(), "8 kHz input must be resampled");
+        d.skip = 0;
+        // One second at 8 kHz becomes one second at 12 kHz, not a short
+        // 8 kHz slot fed to the 12 kHz decoder.
+        d.push(&vec![0.0f32; 8_000]);
+        assert!(
+            (d.audio.len() as i64 - 12_000).abs() <= 2,
+            "got {} samples",
+            d.audio.len()
+        );
+    }
+
+    #[test]
+    fn fractional_input_rate_resamples_up() {
+        let mut d = NativeDecoder::new("ft8", 6_000).unwrap();
+        d.skip = 0;
+        d.push(&vec![0.0f32; 6_000]);
+        assert!(
+            (d.audio.len() as i64 - 12_000).abs() <= 2,
+            "got {} samples",
+            d.audio.len()
+        );
+    }
+
+    #[test]
+    fn exact_12k_input_needs_no_resampler() {
+        let d = NativeDecoder::new("ft8", DECODE_RATE).unwrap();
+        assert!(d.resampler.is_none());
+    }
+
+    #[test]
+    fn zero_input_rate_is_rejected() {
+        let err = NativeDecoder::new("ft8", 0)
+            .err()
+            .expect("zero input rate must fail")
+            .to_string();
+        assert!(err.contains("greater than zero"), "{err}");
     }
 
     #[test]
