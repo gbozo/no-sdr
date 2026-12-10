@@ -52,21 +52,23 @@ impl Encoding {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.to_ascii_lowercase().as_str() {
             "none" | "no" => Self::NoEncoding,
+            "s16" | "s16be" | "int" => Self::S16Be,
             "s16le" => Self::S16Le,
-            "s16be" => Self::S16Be,
-            "opus" => Self::Opus,
-            "f32le" => Self::F32Le,
-            "ax25" => Self::Ax25,
-            "f16le" => Self::F16Le,
-            "opus-voip" | "opus_voip" | "voip" => Self::OpusVoip,
+            "f32" | "float" | "f32le" => Self::F32Le,
             "f32be" => Self::F32Be,
+            "f16" | "f16le" => Self::F16Le,
             "f16be" => Self::F16Be,
-            "mulaw" | "mu-law" | "ulaw" => Self::MuLaw,
-            "alaw" | "a-law" => Self::ALaw,
+            "opus" => Self::Opus,
+            "ax25" | "ax.25" => Self::Ax25,
+            "opus-voip" | "opus_voip" | "voip" => Self::OpusVoip,
+            "mulaw" | "mu-law" | "ulaw" | "μlaw" | "pcmu" => Self::MuLaw,
+            "alaw" | "a-law" | "pcma" => Self::ALaw,
             _ => return None,
         })
     }
 
+    /// Names exactly as C's `encoding_string()` emits them.  These are what
+    /// go into SAP/SDP `a=rtpmap` lines.
     pub fn name(&self) -> &'static str {
         match self {
             Self::NoEncoding => "none",
@@ -74,14 +76,15 @@ impl Encoding {
             Self::S16Be => "s16be",
             Self::Opus => "opus",
             Self::F32Le => "f32le",
-            Self::Ax25 => "ax25",
+            Self::Ax25 => "ax.25",
             Self::F16Le => "f16le",
             Self::OpusVoip => "opus-voip",
             Self::F32Be => "f32be",
             Self::F16Be => "f16be",
-            Self::MuLaw => "mulaw",
-            Self::ALaw => "alaw",
-            Self::Unused => "unused",
+            Self::MuLaw => "pcmu",
+            Self::ALaw => "pcma",
+            // UNUSED_ENCODING falls through to C's switch default.
+            Self::Unused => "none",
         }
     }
 
@@ -134,11 +137,6 @@ pub const DEFAULT_PT_TABLE: [PayloadInfo; 128] = {
         samprate: 44100,
         channels: 1,
         encoding: Encoding::S16Be,
-    };
-    t[96] = PayloadInfo {
-        samprate: 0,
-        channels: 1,
-        encoding: Encoding::Ax25,
     };
     t[100] = PayloadInfo {
         samprate: 8000,
@@ -244,9 +242,15 @@ impl PayloadMap {
     }
 
     /// Find or allocate a payload type for an encoding.  Mirrors
-    /// `pt_from_info()`: 96 is reserved for AX.25 and 100 for RTP events.
+    /// `pt_from_info()`: dynamic types come from 77..127, skipping 100
+    /// (de-facto RTP Event).  The C table leaves 96 unassigned even though
+    /// `packetd` sends raw AX.25 on that fixed type.
     pub fn find_or_alloc(&mut self, samprate: u32, channels: u8, encoding: Encoding) -> Option<u8> {
-        if samprate == 0 || channels == 0 || channels > 2 || encoding == Encoding::NoEncoding {
+        if samprate == 0
+            || channels == 0
+            || channels > 2
+            || matches!(encoding, Encoding::NoEncoding | Encoding::Unused)
+        {
             return None;
         }
         let (samprate, channels) = if matches!(encoding, Encoding::Opus | Encoding::OpusVoip) {
@@ -289,6 +293,10 @@ pub struct RtpHeader {
     pub timestamp: u32,
     pub ssrc: u32,
     pub csrc: [u32; 15],
+    /// Extension profile (first 16 bits of the extension header).
+    pub extension_profile: u16,
+    /// Declared extension length in 32-bit words (excluding the header).
+    pub extension_words: u16,
 }
 
 impl RtpHeader {
@@ -310,6 +318,8 @@ impl RtpHeader {
             timestamp: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
             ssrc: u32::from_be_bytes([data[8], data[9], data[10], data[11]]),
             csrc: [0; 15],
+            extension_profile: 0,
+            extension_words: 0,
         };
         let mut off = 12;
         for i in 0..h.cc as usize {
@@ -324,8 +334,9 @@ impl RtpHeader {
             if off + 4 > data.len() {
                 return None;
             }
-            let ext_len = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
-            off += 4 + ext_len * 4;
+            h.extension_profile = u16::from_be_bytes([data[off], data[off + 1]]);
+            h.extension_words = u16::from_be_bytes([data[off + 2], data[off + 3]]);
+            off += 4 + h.extension_words as usize * 4;
             if off > data.len() {
                 return None;
             }
@@ -333,12 +344,23 @@ impl RtpHeader {
         Some((h, off))
     }
 
-    /// Serialize this header.
+    /// Serialize this header.  Any extension is written as an empty
+    /// extension header so the extension bit never disagrees with the
+    /// bytes on the wire.
     pub fn write(&self, out: &mut Vec<u8>) {
+        self.write_with_extension(out, &[]);
+    }
+
+    /// Serialize this header plus an optional extension payload.  Passing a
+    /// non-empty slice sets the extension bit even when `self.extension` is
+    /// false; passing nothing while `self.extension` is true emits a valid
+    /// zero-length extension using `extension_profile`.
+    pub fn write_with_extension(&self, out: &mut Vec<u8>, extension: &[u32]) {
         let cc = self.cc.min(15);
+        let has_extension = self.extension || !extension.is_empty();
         let w = ((RTP_VERSION as u32) << 30)
             | ((self.padding as u32) << 29)
-            | ((self.extension as u32) << 28)
+            | ((has_extension as u32) << 28)
             | ((cc as u32) << 24)
             | ((self.marker as u32) << 23)
             | (((self.payload_type & 0x7f) as u32) << 16)
@@ -349,6 +371,38 @@ impl RtpHeader {
         for i in 0..cc as usize {
             out.extend_from_slice(&self.csrc[i].to_be_bytes());
         }
+        if has_extension {
+            let words = extension.len().min(u16::MAX as usize);
+            out.extend_from_slice(&self.extension_profile.to_be_bytes());
+            out.extend_from_slice(&(words as u16).to_be_bytes());
+            for word in &extension[..words] {
+                out.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+    }
+
+    /// Return the payload slice after the header and any RTP padding.
+    ///
+    /// `header_len` is the value returned by [`RtpHeader::parse`].  Returns
+    /// `None` when the padding count is zero or larger than the payload.
+    pub fn payload<'a>(&self, packet: &'a [u8], header_len: usize) -> Option<&'a [u8]> {
+        if header_len > packet.len() {
+            return None;
+        }
+        let end = if self.padding {
+            let padded = packet.len() - header_len;
+            let pad = *packet.last()? as usize;
+            if pad == 0 || pad > padded {
+                return None;
+            }
+            packet.len() - pad
+        } else {
+            packet.len()
+        };
+        if end < header_len {
+            return None;
+        }
+        Some(&packet[header_len..end])
     }
 }
 
@@ -393,10 +447,9 @@ impl RtpSender {
 
     pub fn packet(&mut self, payload: &[u8], samples: u32, marker: bool, out: &mut Vec<u8>) {
         if !self.init {
+            // C's senders start at sequence/timestamp zero.  radiod instead
+            // calls `prime()` with the front-end job number.
             self.init = true;
-            // random initial sequence/timestamp, as RFC 3550 recommends
-            self.seq = rand_u16();
-            self.timestamp = rand_u32();
         }
         out.clear();
         let h = RtpHeader {
@@ -410,6 +463,8 @@ impl RtpSender {
             timestamp: self.timestamp,
             ssrc: self.ssrc,
             csrc: [0; 15],
+            extension_profile: 0,
+            extension_words: 0,
         };
         h.write(out);
         out.extend_from_slice(payload);
@@ -418,26 +473,6 @@ impl RtpSender {
         self.packets += 1;
         self.bytes += out.len() as u64;
     }
-}
-
-fn rand_u32() -> u32 {
-    // A tiny xorshift PRNG; no cryptographic requirement for RTP initialization.
-    use std::cell::Cell;
-    thread_local! {
-        static STATE: Cell<u32> = Cell::new(0x9e37_79b9);
-    }
-    STATE.with(|s| {
-        let mut x = s.get();
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        s.set(x);
-        x
-    })
-}
-
-fn rand_u16() -> u16 {
-    rand_u32() as u16
 }
 
 /// Receiver state for one RTP stream.
@@ -690,17 +725,20 @@ pub fn gen_sdes(items: &[(u32, SdesType, &str)]) -> Vec<u8> {
     }
     let words = (body.len() / 4) as u16;
     let mut out = Vec::with_capacity(4 + body.len());
-    rtcp_header(&mut out, chunks, RTCP_SDES, words.saturating_sub(1));
+    // RTCP's length is total 32-bit words minus one.  `body` excludes the
+    // four-byte header, so its word count is already the length field.
+    rtcp_header(&mut out, chunks, RTCP_SDES, words);
     out.extend_from_slice(&body);
     out
 }
 
 pub fn gen_bye(ssrcs: &[u32]) -> Vec<u8> {
-    let sc = ssrcs.len().min(31) as u8;
-    let words = ssrcs.len() as u16; // no reason string
-    let mut out = Vec::with_capacity(4 + 4 * ssrcs.len());
+    let n = ssrcs.len().min(31);
+    let sc = n as u8;
+    let words = n as u16; // no reason string
+    let mut out = Vec::with_capacity(4 + 4 * n);
     rtcp_header(&mut out, sc, RTCP_BYE, words);
-    for ssrc in ssrcs {
+    for ssrc in &ssrcs[..n] {
         out.extend_from_slice(&ssrc.to_be_bytes());
     }
     out
@@ -710,11 +748,17 @@ pub fn gen_bye(ssrcs: &[u32]) -> Vec<u8> {
 // G.711 companding
 // ---------------------------------------------------------------------------
 
+/// C's `lrintf()` under the default round-to-nearest-even mode.
+#[inline]
+fn g711_round(x: f32) -> i32 {
+    x.round_ties_even() as i32
+}
+
 /// Convert a linear float sample in `[-1, 1]` to μ-law.
 pub fn float_to_mulaw(x: f32) -> u8 {
     const BIAS: i32 = 0x84;
     const CLIP: i32 = 32635;
-    let mut sample = (x.clamp(-1.0, 1.0) * 32768.0) as i32;
+    let mut sample = g711_round(x.clamp(-1.0, 1.0) * 32768.0);
     let sign = if sample < 0 {
         sample = -sample;
         0x80
@@ -751,7 +795,7 @@ pub fn mulaw_to_float(u: u8) -> f32 {
 
 /// Convert a linear float sample in `[-1, 1]` to A-law.
 pub fn float_to_alaw(x: f32) -> u8 {
-    let mut sample = (x.clamp(-1.0, 1.0) * 32768.0).round() as i32;
+    let mut sample = g711_round(x.clamp(-1.0, 1.0) * 32768.0);
     let sign = if sample < 0 { 0x80 } else { 0x00 };
     if sample < 0 {
         sample = -sample;
@@ -1024,5 +1068,460 @@ mod tests {
         assert_eq!(ev.dropped, 1);
         assert_eq!(ev.samples_skipped, 0);
         assert!(ev.marker);
+    }
+
+    #[test]
+    fn rtp_header_carries_csrc_and_extension() {
+        let mut h = RtpHeader {
+            version: 2,
+            extension: true,
+            extension_profile: 0xbe_de,
+            cc: 3,
+            payload_type: 111,
+            seq: 7,
+            timestamp: 9,
+            ssrc: 0x0102_0304,
+            ..Default::default()
+        };
+        h.csrc[0] = 0x1111_1111;
+        h.csrc[1] = 0x2222_2222;
+        h.csrc[2] = 0x3333_3333;
+        let ext = [0xaabb_ccdd, 0x1122_3344];
+        let mut buf = Vec::new();
+        h.write_with_extension(&mut buf, &ext);
+        assert_eq!(buf.len(), 12 + 12 + 4 + 8);
+
+        let (p, n) = RtpHeader::parse(&buf).unwrap();
+        assert_eq!(n, buf.len());
+        assert_eq!(p.cc, 3);
+        assert_eq!(p.csrc[..3], [0x1111_1111, 0x2222_2222, 0x3333_3333]);
+        assert_eq!(p.extension_profile, 0xbe_de);
+        assert_eq!(p.extension_words, 2);
+
+        // A parsed header re-serialized without extension data still emits a
+        // valid, zero-length extension rather than a dangling extension bit.
+        let mut again = Vec::new();
+        p.write(&mut again);
+        let (q, m) = RtpHeader::parse(&again).unwrap();
+        assert_eq!(m, 12 + 12 + 4);
+        assert_eq!(q.extension_words, 0);
+        assert_eq!(q.extension_profile, 0xbe_de);
+
+        // Truncated extension data is rejected.
+        assert!(RtpHeader::parse(&buf[..buf.len() - 4]).is_none());
+    }
+
+    #[test]
+    fn rtp_padding_is_excluded_from_the_payload() {
+        let mut h = header(1, 2);
+        h.padding = true;
+        let mut packet = Vec::new();
+        h.write(&mut packet);
+        let header_len = packet.len();
+        packet.extend_from_slice(&[1, 2, 3, 4, 0, 0, 3]);
+
+        let (mut p, n) = RtpHeader::parse(&packet).unwrap();
+        assert!(p.padding);
+        assert_eq!(p.payload(&packet, n), Some(&[1u8, 2, 3, 4][..]));
+
+        // A padding count of zero or larger than the payload is invalid.
+        p.padding = true;
+        let mut bad = packet[..header_len].to_vec();
+        bad.push(0);
+        assert_eq!(p.payload(&bad, header_len), None);
+        let mut bad = packet[..header_len].to_vec();
+        bad.push(9);
+        assert_eq!(p.payload(&bad, header_len), None);
+        assert_eq!(p.payload(&packet[..header_len], header_len), None);
+
+        // One byte of padding can leave an empty payload.
+        let mut one = packet[..header_len].to_vec();
+        one.push(1);
+        assert_eq!(p.payload(&one, header_len), Some(&[][..]));
+    }
+
+    #[test]
+    fn sender_starts_at_zero_and_wraps_seq_and_timestamp() {
+        let mut s = RtpSender::new(0x1234_5678, 116);
+        let mut out = Vec::new();
+        s.packet(&[1, 2], 160, true, &mut out);
+        let (h, n) = RtpHeader::parse(&out).unwrap();
+        assert_eq!(n, 12);
+        assert_eq!(h.seq, 0);
+        assert_eq!(h.timestamp, 0);
+        assert!(h.marker);
+        assert_eq!(&out[n..], &[1, 2]);
+        assert_eq!(s.seq, 1);
+        assert_eq!(s.timestamp, 160);
+        assert_eq!(s.packets, 1);
+        assert_eq!(s.bytes, 14);
+
+        s.seq = u16::MAX;
+        s.timestamp = u32::MAX - 5;
+        s.packet(&[], 10, false, &mut out);
+        let (h, _) = RtpHeader::parse(&out).unwrap();
+        assert_eq!(h.seq, u16::MAX);
+        assert_eq!(h.timestamp, u32::MAX - 5);
+        assert!(!h.marker);
+        assert_eq!(s.seq, 0);
+        assert_eq!(s.timestamp, 4);
+    }
+
+    #[test]
+    fn receiver_handles_seq_and_timestamp_wrap() {
+        let mut r = RtpReceiver::new();
+        r.process(&header(u16::MAX - 1, u32::MAX - 99), 0, 100);
+        let ev = r.process(&header(u16::MAX, 0), 0, 100);
+        assert_eq!(ev.dropped, 0);
+        assert_eq!(ev.samples_skipped, 0);
+        let ev = r.process(&header(0, 100), 0, 100);
+        assert_eq!(ev.dropped, 0);
+        assert_eq!(ev.samples_skipped, 0);
+        assert_eq!(r.drops, 0);
+    }
+
+    #[test]
+    fn receiver_resets_on_ssrc_change() {
+        let mut r = RtpReceiver::new();
+        r.process(&header(10, 1000), 100, 100);
+        r.process(&header(12, 1300), 100, 100); // one drop
+        assert_eq!(r.drops, 1);
+
+        let mut other = header(500, 9000);
+        other.ssrc = 0xaaaa_bbbb;
+        let ev = r.process(&other, 64, 100);
+        assert_eq!(r.ssrc, 0xaaaa_bbbb);
+        assert_eq!(r.packets, 1);
+        assert_eq!(r.drops, 0);
+        assert_eq!(r.dupes, 0);
+        assert_eq!(r.bytes, 64);
+        assert!(!ev.timestamp_jump);
+    }
+
+    #[test]
+    fn payload_table_matches_c_defaults_and_allocation() {
+        let m = PayloadMap::new();
+        // C leaves PT 96 unassigned; packetd uses it as a fixed AX.25 type.
+        assert_eq!(m.get(96).encoding, Encoding::NoEncoding);
+        assert_eq!(m.get(96).samprate, 0);
+        assert_eq!(m.get(100).samprate, 8000);
+        assert_eq!(m.get(111).encoding, Encoding::Opus);
+        assert_eq!(m.get(111).samprate, 48_000);
+
+        let mut m = PayloadMap::new();
+        // First free dynamic type, exactly as pt_from_info().
+        assert_eq!(m.find_or_alloc(12_345, 1, Encoding::S16Le), Some(77));
+        // PT 100 is skipped when its turn comes.
+        let mut m = PayloadMap::new();
+        for pt in 77..128 {
+            if pt != 100 {
+                m.set(
+                    pt,
+                    PayloadInfo {
+                        samprate: 1234,
+                        channels: 1,
+                        encoding: Encoding::S16Le,
+                    },
+                );
+            }
+        }
+        assert_eq!(m.find_or_alloc(9999, 1, Encoding::S16Be), None);
+    }
+
+    #[test]
+    fn payload_allocation_rejects_invalid_arguments() {
+        let mut m = PayloadMap::new();
+        assert_eq!(m.find_or_alloc(0, 1, Encoding::S16Be), None);
+        assert_eq!(m.find_or_alloc(8000, 0, Encoding::S16Be), None);
+        assert_eq!(m.find_or_alloc(8000, 3, Encoding::S16Be), None);
+        assert_eq!(m.find_or_alloc(8000, 1, Encoding::NoEncoding), None);
+        assert_eq!(m.find_or_alloc(8000, 1, Encoding::Unused), None);
+    }
+
+    #[test]
+    fn encoding_names_and_aliases_match_c() {
+        assert_eq!(Encoding::parse("s16"), Some(Encoding::S16Be));
+        assert_eq!(Encoding::parse("int"), Some(Encoding::S16Be));
+        assert_eq!(Encoding::parse("f32"), Some(Encoding::F32Le));
+        assert_eq!(Encoding::parse("float"), Some(Encoding::F32Le));
+        assert_eq!(Encoding::parse("f16"), Some(Encoding::F16Le));
+        assert_eq!(Encoding::parse("ax.25"), Some(Encoding::Ax25));
+        assert_eq!(Encoding::parse("pcmu"), Some(Encoding::MuLaw));
+        assert_eq!(Encoding::parse("μlaw"), Some(Encoding::MuLaw));
+        assert_eq!(Encoding::parse("pcma"), Some(Encoding::ALaw));
+
+        assert_eq!(Encoding::NoEncoding.name(), "none");
+        assert_eq!(Encoding::S16Be.name(), "s16be");
+        assert_eq!(Encoding::Ax25.name(), "ax.25");
+        assert_eq!(Encoding::OpusVoip.name(), "opus-voip");
+        assert_eq!(Encoding::MuLaw.name(), "pcmu");
+        assert_eq!(Encoding::ALaw.name(), "pcma");
+        assert_eq!(Encoding::Unused.name(), "none");
+    }
+
+    fn mulaw_ref(x: f32) -> u8 {
+        const BIAS: i32 = 0x84;
+        const CLIP: i32 = 32635;
+        let mut sample = g711_round(x.clamp(-1.0, 1.0) * 32768.0);
+        let sign = if sample < 0 {
+            sample = -sample;
+            0x80
+        } else {
+            0
+        };
+        if sample > CLIP {
+            sample = CLIP;
+        }
+        sample += BIAS;
+        let mut exponent = 7;
+        let mut mask = 0x4000;
+        while exponent > 0 && sample & mask == 0 {
+            exponent -= 1;
+            mask >>= 1;
+        }
+        let mantissa = (sample >> (exponent + 3)) & 0x0f;
+        (!(sign | (exponent << 4) | mantissa)) as u8
+    }
+
+    fn alaw_ref(x: f32) -> u8 {
+        let mut sample = g711_round(x.clamp(-1.0, 1.0) * 32768.0);
+        let sign = if sample < 0 { 0x80 } else { 0x00 };
+        if sample < 0 {
+            sample = -sample;
+        }
+        if sample > 32635 {
+            sample = 32635;
+        }
+        if sample < 256 {
+            (sign | (sample >> 4) as u8) ^ 0x55
+        } else {
+            let mut exponent = 7;
+            let mut mask = 0x4000;
+            while exponent > 0 && sample & mask == 0 {
+                exponent -= 1;
+                mask >>= 1;
+            }
+            let mantissa = ((sample >> (exponent + 3)) & 0x0f) as u8;
+            (sign | ((exponent as u8) << 4) | mantissa) ^ 0x55
+        }
+    }
+
+    fn mulaw_decode_ref(u: u8) -> f32 {
+        let u = !u;
+        let sign = u & 0x80;
+        let exponent = (u >> 4) & 0x07;
+        let mantissa = u & 0x0f;
+        let mut sample = (((mantissa as i32) << 3) + 0x84) << exponent as i32;
+        sample -= 0x84;
+        if sign != 0 {
+            sample = -sample;
+        }
+        sample as f32 / 32768.0
+    }
+
+    fn alaw_decode_ref(a: u8) -> f32 {
+        let a = a ^ 0x55;
+        let sign = a & 0x80;
+        let exponent = (a >> 4) & 0x07;
+        let mantissa = (a & 0x0f) as i32;
+        let mut sample = if exponent == 0 {
+            (mantissa << 4) + 8
+        } else {
+            ((mantissa << 4) + 0x108) << (exponent as i32 - 1)
+        };
+        if sign != 0 {
+            sample = -sample;
+        }
+        sample as f32 / 32768.0
+    }
+
+    #[test]
+    fn g711_encoding_matches_c_rounding_and_clipping() {
+        assert_eq!(float_to_mulaw(0.0), 0xff);
+        assert_eq!(float_to_mulaw(1.0), 0x80);
+        assert_eq!(float_to_mulaw(-1.0), 0x00);
+        assert_eq!(float_to_alaw(0.0), 0x55);
+        assert_eq!(float_to_alaw(1.0), 0x2a);
+        assert_eq!(float_to_alaw(-1.0), 0xaa);
+
+        let mut xs: Vec<f32> = vec![
+            // Half-LSB values expose lrintf()'s round-to-nearest-even.
+            0.5 / 32768.0,
+            1.5 / 32768.0,
+            2.5 / 32768.0,
+            3.5 / 32768.0,
+            -0.5 / 32768.0,
+            -1.5 / 32768.0,
+            -2.5 / 32768.0,
+            -3.5 / 32768.0,
+            0.1,
+            -0.1,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            f32::NAN,
+        ];
+        for i in -4000..=4000 {
+            xs.push(i as f32 / 4000.0);
+        }
+        for x in xs {
+            if x.is_nan() {
+                // C's lrintf(NaN) is undefined; both encoders map it to a
+                // stable zero here.
+                assert_eq!(float_to_mulaw(x), float_to_mulaw(x));
+                continue;
+            }
+            assert_eq!(float_to_mulaw(x), mulaw_ref(x), "mu-law x={x}");
+            assert_eq!(float_to_alaw(x), alaw_ref(x), "A-law x={x}");
+        }
+    }
+
+    #[test]
+    fn g711_decoding_matches_c_for_every_code() {
+        for u in 0..=255u8 {
+            assert_eq!(
+                mulaw_to_float(u).to_bits(),
+                mulaw_decode_ref(u).to_bits(),
+                "mu-law 0x{u:02x}"
+            );
+            assert_eq!(
+                alaw_to_float(u).to_bits(),
+                alaw_decode_ref(u).to_bits(),
+                "A-law 0x{u:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn rtcp_sender_report_byte_layout() {
+        let sr = RtcpSenderReport {
+            ssrc: 0x0102_0304,
+            ntp_timestamp: 0x1122_3344_5566_7788,
+            rtp_timestamp: 0x99aa_bbcc,
+            packet_count: 0xdead_beef,
+            byte_count: 0x0001_0203,
+        };
+        let p = gen_sr(&sr, &[]);
+        assert_eq!(p.len(), 28);
+        assert_eq!(p[0], 0x80); // version 2, RC 0
+        assert_eq!(p[1], RTCP_SR);
+        assert_eq!(&p[2..4], &[0, 6]); // 6 words after the header
+        assert_eq!(&p[4..8], &sr.ssrc.to_be_bytes());
+        assert_eq!(&p[8..12], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&p[12..16], &[0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(&p[16..20], &sr.rtp_timestamp.to_be_bytes());
+        assert_eq!(&p[20..24], &sr.packet_count.to_be_bytes());
+        assert_eq!(&p[24..28], &sr.byte_count.to_be_bytes());
+    }
+
+    #[test]
+    fn rtcp_sender_report_with_receiver_reports_sets_rc_and_length() {
+        let sr = RtcpSenderReport {
+            ssrc: 1,
+            ..Default::default()
+        };
+        let rr = RtcpReceiverReport {
+            ssrc: 2,
+            ..Default::default()
+        };
+        let p = gen_sr(&sr, &[rr, rr]);
+        assert_eq!(p.len(), 28 + 2 * 24);
+        assert_eq!(p[0], 0x82); // RC 2
+        assert_eq!(p[1], RTCP_SR);
+        assert_eq!(&p[2..4], &[0, 18]); // 1 + 6 + 6*2 words, minus one
+        assert_eq!(&p[28..32], &2u32.to_be_bytes());
+
+        // RC is limited to five bits.
+        let many = vec![rr; 40];
+        let p = gen_sr(&sr, &many);
+        assert_eq!(p[0] & 0x1f, 31);
+        assert_eq!(p.len(), 28 + 31 * 24);
+        assert_eq!(&p[2..4], &[0, 192]); // 1 + 6 + 6*31, minus one
+    }
+
+    #[test]
+    fn rtcp_receiver_report_byte_layout_and_loss_fields() {
+        let rr = RtcpReceiverReport {
+            ssrc: 0x0a0b_0c0d,
+            lost_fraction: 0x7f,
+            lost_packets: -2, // 24-bit two's complement
+            highest_seq: 0x1122_3344,
+            jitter: 0x5566_7788,
+            lsr: 0x99aa_bbcc,
+            dlsr: 0xddee_ff00,
+        };
+        let p = gen_rr(0x0102_0304, &[rr]);
+        assert_eq!(p.len(), 32);
+        assert_eq!(p[0], 0x81); // version 2, RC 1
+        assert_eq!(p[1], RTCP_RR);
+        assert_eq!(&p[2..4], &[0, 7]);
+        assert_eq!(&p[4..8], &0x0102_0304u32.to_be_bytes());
+        assert_eq!(&p[8..12], &rr.ssrc.to_be_bytes());
+        assert_eq!(p[12], 0x7f);
+        assert_eq!(&p[13..16], &[0xff, 0xff, 0xfe]);
+        assert_eq!(&p[16..20], &rr.highest_seq.to_be_bytes());
+        assert_eq!(&p[20..24], &rr.jitter.to_be_bytes());
+        assert_eq!(&p[24..28], &rr.lsr.to_be_bytes());
+        assert_eq!(&p[28..32], &rr.dlsr.to_be_bytes());
+    }
+
+    #[test]
+    fn rtcp_sdes_and_bye_padding_are_word_aligned() {
+        let p = gen_sdes(&[(0x1234_5678, SdesType::Cname, "abc")]);
+        // header + ssrc + item(2+3) + END(1) = 10, padded to 12.
+        assert_eq!(p.len(), 16);
+        assert_eq!(p[0], 0x81);
+        assert_eq!(p[1], RTCP_SDES);
+        assert_eq!(&p[2..4], &[0, 3]);
+        assert_eq!(&p[4..8], &0x1234_5678u32.to_be_bytes());
+        assert_eq!(&p[8..10], &[SdesType::Cname as u8, 3]);
+        assert_eq!(&p[10..13], b"abc");
+        assert_eq!(&p[13..], &[0, 0, 0]);
+
+        let p = gen_bye(&[1, 2]);
+        assert_eq!(p.len(), 12);
+        assert_eq!(p[0], 0x82);
+        assert_eq!(p[1], RTCP_BYE);
+        assert_eq!(&p[2..4], &[0, 2]); // (1 + 2 words) - 1
+        assert_eq!(&p[4..8], &1u32.to_be_bytes());
+        assert_eq!(&p[8..12], &2u32.to_be_bytes());
+    }
+
+    #[test]
+    fn rtcp_bye_clamps_to_31_sources_consistently() {
+        let ssrcs: Vec<u32> = (0..40).collect();
+        let p = gen_bye(&ssrcs);
+        assert_eq!(p.len(), 4 + 31 * 4);
+        assert_eq!(p[0] & 0x1f, 31);
+        assert_eq!(&p[2..4], &31u16.to_be_bytes());
+        assert_eq!(&p[4..8], &0u32.to_be_bytes());
+        assert_eq!(&p[p.len() - 4..], &30u32.to_be_bytes());
+    }
+
+    #[test]
+    fn rtcp_compound_packets_stay_word_aligned() {
+        let sr = RtcpSenderReport {
+            ssrc: 1,
+            ..Default::default()
+        };
+        let mut compound = gen_sr(&sr, &[]);
+        compound.extend_from_slice(&gen_sdes(&[
+            (1, SdesType::Cname, "radio@host"),
+            (1, SdesType::Name, "KA9Q Radio Program"),
+        ]));
+        compound.extend_from_slice(&gen_bye(&[1]));
+        assert_eq!(compound.len() % 4, 0);
+        // Every segment's length field must describe exactly its own words.
+        let mut off = 0;
+        for (ty, total_words) in [(RTCP_SR, 7usize), (RTCP_SDES, 11), (RTCP_BYE, 2)] {
+            assert_eq!(compound[off + 1], ty);
+            let words = u16::from_be_bytes([compound[off + 2], compound[off + 3]]) as usize + 1;
+            assert_eq!(words, total_words, "type {ty}");
+            off += words * 4;
+        }
+        assert_eq!(off, compound.len());
     }
 }

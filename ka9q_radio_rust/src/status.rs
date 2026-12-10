@@ -21,7 +21,35 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::dsp::window::WindowType;
 use crate::rtp::Encoding;
-use crate::util::{dB2power, dB2voltage, gps_time_ns, power2dB, voltage2dB};
+use crate::util::{dB2power, dB2voltage, gps_time_ns};
+
+/// C's `power_dB()`: NaN propagates, and non-positive values become -inf.
+///
+/// `crate::util::power2dB()` intentionally folds NaN to -inf, which is fine
+/// for DSP but wrong for the status encoder: C omits a NaN-valued TLV
+/// entirely, while encoding -inf would put a spurious TLV on the wire.
+#[inline]
+fn power_dB(x: f32) -> f32 {
+    if x.is_nan() {
+        f32::NAN
+    } else if x <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        10.0 * x.log10()
+    }
+}
+
+/// C's `voltage_dB()`, with the same NaN/infinity behaviour as `power_dB()`.
+#[inline]
+fn voltage_dB(x: f32) -> f32 {
+    if x.is_nan() {
+        f32::NAN
+    } else if x <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * x.log10()
+    }
+}
 
 /// First byte of a status or command packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +460,13 @@ impl Tlv<'_> {
     pub fn as_str(&self) -> Option<&str> {
         std::str::from_utf8(self.value).ok()
     }
+
+    /// Decode a string field the way C's `decode_string()` does: every byte
+    /// is preserved and the result is just text.  Invalid UTF-8 is replaced
+    /// rather than dropping the whole field.
+    pub fn as_string_lossy(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(self.value)
+    }
     pub fn as_socket(&self) -> Option<SocketAddr> {
         match self.value.len() {
             6 => {
@@ -806,9 +841,7 @@ impl ChannelStatus {
             };
             match ty {
                 StatusType::DESCRIPTION => {
-                    if let Some(s) = t.as_str() {
-                        frontend.description = s.to_string();
-                    }
+                    frontend.description = t.as_string_lossy().into_owned();
                 }
                 StatusType::GPS_TIME => self.clocktime = t.as_i64(),
                 StatusType::INPUT_SAMPRATE => frontend.samprate = t.as_u32() as f64,
@@ -857,9 +890,7 @@ impl ChannelStatus {
                 StatusType::NOISE_DENSITY => self.n0 = dB2power(t.as_f32()),
                 StatusType::DEMOD_TYPE => self.demod_type = DemodType::from_i32(t.as_i32()),
                 StatusType::PRESET => {
-                    if let Some(s) = t.as_str() {
-                        self.preset = s.to_string();
-                    }
+                    self.preset = t.as_string_lossy().into_owned();
                 }
                 StatusType::KAISER_BETA => self.kaiser_beta = t.as_f32(),
                 StatusType::LOW_EDGE => self.filter_low = t.as_f32(),
@@ -968,7 +999,10 @@ pub fn encode_frontend_status(frontend: &FrontendStatus) -> Vec<u8> {
         e.string(StatusType::DESCRIPTION, &frontend.description);
     }
     e.int64(StatusType::GPS_TIME, gps_time_ns());
-    e.int32(StatusType::INPUT_SAMPRATE, frontend.samprate.round() as u32);
+    e.int32(
+        StatusType::INPUT_SAMPRATE,
+        frontend.samprate.round_ties_even() as u32,
+    );
     e.boolean(StatusType::FE_ISREAL, frontend.isreal);
     e.double(StatusType::CALIBRATE, frontend.calibrate);
     if frontend.rf_gain.is_finite() {
@@ -982,10 +1016,10 @@ pub fn encode_frontend_status(frontend: &FrontendStatus) -> Vec<u8> {
         e.float(StatusType::RF_LEVEL_CAL, frontend.rf_level_cal);
     }
     e.boolean(StatusType::RF_AGC, frontend.rf_agc);
-    if frontend.gain_error.is_finite() {
-        e.float(StatusType::IQ_IMBALANCE, power2dB(frontend.gain_error));
+    if !frontend.gain_error.is_nan() {
+        e.float(StatusType::IQ_IMBALANCE, power_dB(frontend.gain_error));
     }
-    if frontend.phase_error.is_finite() {
+    if !frontend.phase_error.is_nan() {
         e.float(StatusType::IQ_PHASE, frontend.phase_error);
     }
     if frontend.lna_gain != 0 || frontend.mixer_gain != 0 || frontend.if_gain != 0 {
@@ -1007,8 +1041,8 @@ pub fn encode_frontend_status(frontend: &FrontendStatus) -> Vec<u8> {
         StatusType::FILTER_FIR_LENGTH,
         frontend.filter_fir_length as u32,
     );
-    if frontend.if_power.is_finite() {
-        e.float(StatusType::IF_POWER, power2dB(frontend.if_power));
+    if !frontend.if_power.is_nan() {
+        e.float(StatusType::IF_POWER, power_dB(frontend.if_power));
     }
     e.int64(StatusType::AD_OVER, frontend.overranges);
     if frontend.overranges != 0 {
@@ -1030,7 +1064,10 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
         e.string(StatusType::DESCRIPTION, &frontend.description);
     }
     e.int64(StatusType::GPS_TIME, gps_time_ns());
-    e.int32(StatusType::INPUT_SAMPRATE, frontend.samprate.round() as u32);
+    e.int32(
+        StatusType::INPUT_SAMPRATE,
+        frontend.samprate.round_ties_even() as u32,
+    );
     e.boolean(StatusType::FE_ISREAL, frontend.isreal);
     e.double(StatusType::CALIBRATE, frontend.calibrate);
     if frontend.rf_gain.is_finite() {
@@ -1044,10 +1081,10 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
         e.float(StatusType::RF_LEVEL_CAL, frontend.rf_level_cal);
     }
     e.boolean(StatusType::RF_AGC, frontend.rf_agc);
-    if frontend.gain_error.is_finite() {
-        e.float(StatusType::IQ_IMBALANCE, power2dB(frontend.gain_error));
+    if !frontend.gain_error.is_nan() {
+        e.float(StatusType::IQ_IMBALANCE, power_dB(frontend.gain_error));
     }
-    if frontend.phase_error.is_finite() {
+    if !frontend.phase_error.is_nan() {
         e.float(StatusType::IQ_PHASE, frontend.phase_error);
     }
     if frontend.lna_gain != 0 || frontend.mixer_gain != 0 || frontend.if_gain != 0 {
@@ -1069,8 +1106,8 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
         StatusType::FILTER_FIR_LENGTH,
         frontend.filter_fir_length as u32,
     );
-    if frontend.if_power.is_finite() {
-        e.float(StatusType::IF_POWER, power2dB(frontend.if_power));
+    if !frontend.if_power.is_nan() {
+        e.float(StatusType::IF_POWER, power_dB(frontend.if_power));
     }
     e.int64(StatusType::AD_OVER, frontend.overranges);
     if frontend.overranges != 0 {
@@ -1088,7 +1125,7 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
     e.double(StatusType::SECOND_LO_FREQUENCY, ch.second_lo);
     e.int32(StatusType::FILTER_DROPS, ch.filter_drops as u32);
     if ch.n0.is_finite() && ch.n0 > 0.0 {
-        e.float(StatusType::NOISE_DENSITY, power2dB(ch.n0));
+        e.float(StatusType::NOISE_DENSITY, power_dB(ch.n0));
     }
     e.byte(StatusType::DEMOD_TYPE, ch.demod_type as i32 as u8);
     if !ch.preset.is_empty() {
@@ -1098,7 +1135,7 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
     e.float(StatusType::LOW_EDGE, ch.filter_low);
     e.float(StatusType::HIGH_EDGE, ch.filter_high);
     e.int32(StatusType::OUTPUT_SAMPRATE, ch.output_samprate as u32);
-    e.float(StatusType::BASEBAND_POWER, power2dB(ch.bb_power));
+    e.float(StatusType::BASEBAND_POWER, power_dB(ch.bb_power));
     e.int32(StatusType::OUTPUT_CHANNELS, ch.output_channels as u32);
 
     match ch.demod_type {
@@ -1111,18 +1148,18 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
                 e.float(StatusType::PLL_PHASE, ch.pll_phase);
                 e.float(StatusType::PLL_BW, ch.pll_bw);
                 e.int64(StatusType::PLL_WRAPS, ch.pll_wraps as u64);
-                e.float(StatusType::PLL_SNR, power2dB(ch.pll_snr));
+                e.float(StatusType::PLL_SNR, power_dB(ch.pll_snr));
             }
             e.boolean(StatusType::ENVELOPE, ch.envelope);
             e.double(StatusType::SHIFT_FREQUENCY, ch.shift);
             e.boolean(StatusType::AGC_ENABLE, ch.agc);
             if ch.agc {
                 e.float(StatusType::AGC_HANGTIME, ch.hangtime);
-                e.float(StatusType::AGC_THRESHOLD, voltage2dB(ch.threshold));
-                e.float(StatusType::AGC_RECOVERY_RATE, voltage2dB(ch.recovery_rate));
+                e.float(StatusType::AGC_THRESHOLD, voltage_dB(ch.threshold));
+                e.float(StatusType::AGC_RECOVERY_RATE, voltage_dB(ch.recovery_rate));
             }
             e.boolean(StatusType::INDEPENDENT_SIDEBAND, ch.independent_sideband);
-            e.float(StatusType::GAIN, voltage2dB(ch.gain));
+            e.float(StatusType::GAIN, voltage_dB(ch.gain));
         }
         DemodType::Fm => {
             if ch.pl_tone != 0.0 {
@@ -1133,8 +1170,8 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
             e.boolean(StatusType::THRESH_EXTEND, ch.threshold_extend);
             e.float(StatusType::PEAK_DEVIATION, ch.peak_deviation);
             e.float(StatusType::DEEMPH_TC, ch.deemphasis_tc);
-            e.float(StatusType::DEEMPH_GAIN, voltage2dB(ch.deemphasis_gain));
-            e.float(StatusType::FM_SNR, power2dB(ch.fm_snr));
+            e.float(StatusType::DEEMPH_GAIN, voltage_dB(ch.deemphasis_gain));
+            e.float(StatusType::FM_SNR, power_dB(ch.fm_snr));
             e.boolean(StatusType::PLL_ENABLE, ch.pll_enable);
         }
         DemodType::Wfm => {
@@ -1142,13 +1179,13 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
             e.boolean(StatusType::THRESH_EXTEND, ch.threshold_extend);
             e.float(StatusType::PEAK_DEVIATION, ch.peak_deviation);
             e.float(StatusType::DEEMPH_TC, ch.deemphasis_tc);
-            e.float(StatusType::DEEMPH_GAIN, voltage2dB(ch.deemphasis_gain));
-            e.float(StatusType::FM_SNR, power2dB(ch.fm_snr));
+            e.float(StatusType::DEEMPH_GAIN, voltage_dB(ch.deemphasis_gain));
+            e.float(StatusType::FM_SNR, power_dB(ch.fm_snr));
         }
         DemodType::Spectrum | DemodType::Spectrum2 => {
             e.int(StatusType::WINDOW_TYPE, ch.spectrum.window as i32 as i64);
             e.float(StatusType::RESOLUTION_BW, ch.spectrum.rbw);
-            e.int32(StatusType::BIN_COUNT, ch.spectrum.bin_count as u32);
+            e.int(StatusType::BIN_COUNT, ch.spectrum.bin_count as i64);
             e.float(StatusType::CROSSOVER, ch.spectrum.crossover);
             if matches!(
                 ch.spectrum.window,
@@ -1156,13 +1193,18 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
             ) {
                 e.float(StatusType::SPECTRUM_SHAPE, ch.spectrum.shape);
             }
-            e.int32(StatusType::SPECTRUM_FFT_N, ch.spectrum.fft_n as u32);
+            e.int(StatusType::SPECTRUM_FFT_N, ch.spectrum.fft_n as i64);
             e.float(StatusType::NOISE_BW, ch.spectrum.noise_bw);
-            e.int32(StatusType::SPECTRUM_AVG, ch.spectrum.fft_avg as u32);
+            e.int(StatusType::SPECTRUM_AVG, ch.spectrum.fft_avg as i64);
             e.float(StatusType::SPECTRUM_OVERLAP, ch.spectrum.overlap);
             if ch.demod_type == DemodType::Spectrum {
-                e.vector(StatusType::BIN_DATA, &ch.spectrum.bins);
-            } else if !ch.bin_bytes.is_empty() {
+                if !ch.spectrum.bins.is_empty() {
+                    e.vector(StatusType::BIN_DATA, &ch.spectrum.bins);
+                }
+            } else if !ch.bin_bytes.is_empty()
+                && ch.spectrum.base.is_finite()
+                && ch.spectrum.step.is_finite()
+            {
                 e.float(StatusType::SPECTRUM_BASE, ch.spectrum.base);
                 e.float(StatusType::SPECTRUM_STEP, ch.spectrum.step);
                 e.raw(StatusType::BIN_BYTE_DATA, &ch.bin_bytes);
@@ -1173,8 +1215,8 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
 
     if ch.demod_type != DemodType::Spectrum && ch.demod_type != DemodType::Spectrum2 {
         e.boolean(StatusType::SNR_SQUELCH, ch.squelch_enable);
-        e.float(StatusType::SQUELCH_OPEN, power2dB(ch.squelch_open));
-        e.float(StatusType::SQUELCH_CLOSE, power2dB(ch.squelch_close));
+        e.float(StatusType::SQUELCH_OPEN, power_dB(ch.squelch_open));
+        e.float(StatusType::SQUELCH_CLOSE, power_dB(ch.squelch_close));
         e.int32(StatusType::RTP_TIMESNAP, ch.rtp_timesnap);
         e.int64(StatusType::OUTPUT_DATA_PACKETS, ch.data_packets);
         e.int(StatusType::FILTER2, ch.filter2 as i64);
@@ -1183,7 +1225,7 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
             e.int(StatusType::FILTER2_FIR_LENGTH, ch.filter2_fir_length as i64);
             e.float(StatusType::FILTER2_KAISER_BETA, ch.filter2_kaiser_beta);
         }
-        e.float(StatusType::OUTPUT_LEVEL, power2dB(ch.output_level));
+        e.float(StatusType::OUTPUT_LEVEL, power_dB(ch.output_level));
         e.int64(StatusType::OUTPUT_SAMPLES, ch.output_samples);
         if matches!(ch.output_encoding, Encoding::Opus | Encoding::OpusVoip) {
             e.int(StatusType::OPUS_BIT_RATE, ch.opus_bitrate as i64);
@@ -1192,7 +1234,7 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
             e.int(StatusType::OPUS_FEC, ch.opus_fec as i64);
             e.boolean(StatusType::OPUS_DTX, ch.opus_dtx);
         }
-        e.float(StatusType::HEADROOM, voltage2dB(ch.headroom));
+        e.float(StatusType::HEADROOM, voltage_dB(ch.headroom));
         if ch.sweep_rate != 0.0 {
             e.double(StatusType::SWEEP_RATE, ch.sweep_rate);
         }
@@ -1213,20 +1255,20 @@ pub fn encode_channel_status(frontend: &FrontendStatus, ch: &ChannelStatus) -> V
         }
         // modes.c always writes these, even when zero.
         e.int32(StatusType::OUTPUT_TTL, ch.output_ttl as u32);
-        e.int32(StatusType::RTP_PT, ch.rtp_pt as u32);
+        e.byte(StatusType::RTP_PT, ch.rtp_pt);
         e.int32(StatusType::STATUS_INTERVAL, ch.status_interval as u32);
-        e.int32(
+        e.int(
             StatusType::OUTPUT_ENCODING,
-            ch.output_encoding as i32 as u32,
+            ch.output_encoding as i32 as i64,
         );
-        e.int32(StatusType::MAXDELAY, ch.maxdelay as u32);
+        e.int(StatusType::MAXDELAY, ch.maxdelay as i64);
     }
     // C sends these after the mode-specific section, even for spectrum.
     e.int64(StatusType::OUTPUT_METADATA_PACKETS, ch.metadata_packets);
-    if ch.tp1.is_finite() {
+    if !ch.tp1.is_nan() {
         e.float(StatusType::TP1, ch.tp1);
     }
-    if ch.tp2.is_finite() {
+    if !ch.tp2.is_nan() {
         e.float(StatusType::TP2, ch.tp2);
     }
     e.int64(StatusType::SETOPTS, ch.options);
@@ -1424,5 +1466,340 @@ mod tests {
         let bytes = encode_frontend_status(&f);
         let types: Vec<u8> = TlvIter::new(&bytes[1..]).map(|t| t.ty).collect();
         assert!(!types.contains(&(StatusType::SAMPLES_SINCE_OVER as u8)));
+    }
+
+    fn tlv_types(packet: &[u8]) -> Vec<u8> {
+        TlvIter::new(&packet[1..]).map(|t| t.ty).collect()
+    }
+
+    #[test]
+    fn nan_derived_levels_are_omitted_like_c() {
+        // C's power2dB()/voltage2dB() propagate NaN, and encode_float()
+        // drops NaN.  util::power2dB() folds NaN to -inf, so the status
+        // encoder must not use it directly.
+        let c = ChannelStatus {
+            demod_type: DemodType::Fm,
+            ..Default::default()
+        };
+        let types = tlv_types(&encode_channel_status(&FrontendStatus::default(), &c));
+        for ty in [
+            StatusType::NOISE_DENSITY,
+            StatusType::BASEBAND_POWER,
+            StatusType::FM_SNR,
+            StatusType::SQUELCH_OPEN,
+            StatusType::SQUELCH_CLOSE,
+            StatusType::OUTPUT_LEVEL,
+        ] {
+            assert!(
+                !types.contains(&(ty as u8)),
+                "{ty:?} must be omitted for a NaN value"
+            );
+        }
+
+        // A linear PLL with no SNR yet is likewise omitted.
+        let c = ChannelStatus {
+            demod_type: DemodType::Linear,
+            pll_enable: true,
+            pll_snr: f32::NAN,
+            ..Default::default()
+        };
+        assert!(
+            !tlv_types(&encode_channel_status(&FrontendStatus::default(), &c))
+                .contains(&(StatusType::PLL_SNR as u8))
+        );
+    }
+
+    #[test]
+    fn finite_levels_round_trip_through_db() {
+        let c = ChannelStatus {
+            bb_power: 0.25,
+            n0: 1e-12,
+            fm_snr: 100.0,
+            squelch_open: 1e-3,
+            squelch_close: 5e-4,
+            output_level: 0.5,
+            demod_type: DemodType::Fm,
+            ..Default::default()
+        };
+        let bytes = encode_channel_status(&FrontendStatus::default(), &c);
+        let mut got = ChannelStatus::default();
+        decode_status(&bytes, &mut FrontendStatus::default(), &mut got).unwrap();
+        assert!((got.bb_power - c.bb_power).abs() < 1e-6);
+        assert!((got.n0 - c.n0).abs() / c.n0 < 1e-5);
+        assert!((got.fm_snr - c.fm_snr).abs() / c.fm_snr < 1e-5);
+        assert!((got.squelch_open - c.squelch_open).abs() < 1e-8);
+        assert!((got.squelch_close - c.squelch_close).abs() < 1e-8);
+        assert!((got.output_level - c.output_level).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_points_encode_infinity_but_not_nan() {
+        // radio_status.c checks only isnan() before sending TP1/TP2.
+        let c = ChannelStatus {
+            tp1: f32::INFINITY,
+            tp2: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        let bytes = encode_channel_status(&FrontendStatus::default(), &c);
+        let mut got = ChannelStatus::default();
+        decode_status(&bytes, &mut FrontendStatus::default(), &mut got).unwrap();
+        assert_eq!(got.tp1, f32::INFINITY);
+        assert_eq!(got.tp2, f32::NEG_INFINITY);
+
+        let c = ChannelStatus {
+            tp1: f32::NAN,
+            tp2: f32::NAN,
+            ..Default::default()
+        };
+        let types = tlv_types(&encode_channel_status(&FrontendStatus::default(), &c));
+        assert!(!types.contains(&(StatusType::TP1 as u8)));
+        assert!(!types.contains(&(StatusType::TP2 as u8)));
+    }
+
+    #[test]
+    fn signed_integers_use_twos_complement_on_the_wire() {
+        let mut e = Encoder::new();
+        e.int(StatusType::PLL_WRAPS, -1);
+        e.int(StatusType::FILTER_DROPS, -300);
+        let v: Vec<_> = TlvIter::new(&e.buf).collect();
+        assert_eq!(v[0].value.len(), 8);
+        assert_eq!(v[0].as_i64(), -1);
+        assert_eq!(v[0].as_i32(), -1);
+        assert_eq!(v[1].as_i64(), -300);
+        assert_eq!(v[1].as_i32(), -300);
+    }
+
+    #[test]
+    fn string_length_prefixes_match_c_boundaries() {
+        for (len, prefix) in [
+            (127usize, vec![127u8]),
+            (128, vec![0x82, 0x00, 0x80]),
+            (300, vec![0x82, 0x01, 0x2c]),
+            (65536, vec![0x83, 0x01, 0x00, 0x00]),
+        ] {
+            let text = "x".repeat(len);
+            let mut e = Encoder::new();
+            e.string(StatusType::DESCRIPTION, &text);
+            assert_eq!(&e.buf[1..1 + prefix.len()], prefix.as_slice());
+            let t = TlvIter::new(&e.buf).next().unwrap();
+            assert_eq!(t.value.len(), len);
+            assert_eq!(t.as_str(), Some(text.as_str()));
+        }
+    }
+
+    #[test]
+    fn non_utf8_strings_are_preserved_lossily() {
+        let mut e = Encoder::new();
+        e.buf.push(PacketType::Status as u8);
+        e.raw(StatusType::DESCRIPTION, &[b'a', 0xff, b'b']);
+        e.eol();
+        let mut f = FrontendStatus::default();
+        decode_status(&e.finish(), &mut f, &mut ChannelStatus::default()).unwrap();
+        assert_eq!(f.description, "a\u{fffd}b");
+    }
+
+    #[test]
+    fn ipv6_sockets_round_trip_and_bad_lengths_reject() {
+        let sa: SocketAddr = "[2001:db8::1]:5004".parse().unwrap();
+        let mut e = Encoder::new();
+        e.socket(StatusType::STATUS_DEST_SOCKET, &sa);
+        let t = TlvIter::new(&e.buf).next().unwrap();
+        assert_eq!(t.value.len(), 18);
+        assert_eq!(t.as_socket(), Some(sa));
+
+        for bad in [&[0u8; 5][..], &[0u8; 7][..], &[0u8; 17][..]] {
+            assert_eq!(Tlv { ty: 5, value: bad }.as_socket(), None);
+        }
+    }
+
+    #[test]
+    fn setopts_and_clearopts_cover_all_64_bits() {
+        let set = (1u64 << 40) | (1u64 << 2);
+        let clear = (1u64 << 2) | (1u64 << 63);
+        let mut e = Encoder::new();
+        e.buf.push(PacketType::Status as u8);
+        e.int64(StatusType::SETOPTS, set);
+        e.int64(StatusType::CLEAROPTS, clear);
+        e.int64(StatusType::CLEAROPTS, 0); // zero-length clear is a no-op
+        e.eol();
+
+        let mut c = ChannelStatus {
+            options: (1u64 << 63) | (1u64 << 33),
+            ..Default::default()
+        };
+        decode_status(&e.finish(), &mut FrontendStatus::default(), &mut c).unwrap();
+        assert_eq!(c.options, (1u64 << 40) | (1u64 << 33));
+    }
+
+    #[test]
+    fn output_errors_and_maxdelay_preserve_wide_values() {
+        let c = ChannelStatus {
+            output_errors: 0xfeed_face_dead_beef,
+            maxdelay: 5,
+            ..Default::default()
+        };
+        let bytes = encode_channel_status(&FrontendStatus::default(), &c);
+        let mut got = ChannelStatus::default();
+        decode_status(&bytes, &mut FrontendStatus::default(), &mut got).unwrap();
+        assert_eq!(got.output_errors, 0xfeed_face_dead_beef);
+        assert_eq!(got.maxdelay, 5);
+
+        // MAXDELAY is signed in the C decoder even though radiod clamps it
+        // to 0..12; preserve any out-of-range status value rather than
+        // silently rewriting it.
+        let mut e = Encoder::new();
+        e.buf.push(PacketType::Status as u8);
+        e.int(StatusType::MAXDELAY, -3);
+        e.eol();
+        let mut c = ChannelStatus::default();
+        decode_status(&e.finish(), &mut FrontendStatus::default(), &mut c).unwrap();
+        assert_eq!(c.maxdelay, -3);
+
+        // encode_radio_status() uses encode_int(), which sign-extends a
+        // negative value to eight bytes.
+        let c = ChannelStatus {
+            maxdelay: -3,
+            ..Default::default()
+        };
+        let bytes = encode_channel_status(&FrontendStatus::default(), &c);
+        let t = TlvIter::new(&bytes[1..])
+            .find(|t| t.ty == StatusType::MAXDELAY as u8)
+            .unwrap();
+        assert_eq!(t.value.len(), 8);
+        let mut got = ChannelStatus::default();
+        decode_status(&bytes, &mut FrontendStatus::default(), &mut got).unwrap();
+        assert_eq!(got.maxdelay, -3);
+    }
+
+    #[test]
+    fn lock_tlv_updates_the_status_flag() {
+        let mut e = Encoder::new();
+        e.buf.push(PacketType::Status as u8);
+        e.boolean(StatusType::LOCK, true);
+        e.eol();
+        let mut c = ChannelStatus::default();
+        decode_status(&e.finish(), &mut FrontendStatus::default(), &mut c).unwrap();
+        assert!(c.lock);
+
+        let mut e = Encoder::new();
+        e.buf.push(PacketType::Status as u8);
+        e.boolean(StatusType::LOCK, false);
+        e.eol();
+        decode_status(&e.finish(), &mut FrontendStatus::default(), &mut c).unwrap();
+        assert!(!c.lock);
+    }
+
+    #[test]
+    fn zero_floats_compress_and_nan_fields_are_skipped() {
+        let mut e = Encoder::new();
+        e.float(StatusType::RESOLUTION_BW, 0.0);
+        e.double(StatusType::CALIBRATE, 0.0);
+        e.float(StatusType::NOISE_BW, f32::NAN);
+        e.double(StatusType::SECOND_LO_FREQUENCY, f64::NAN);
+        let v: Vec<_> = TlvIter::new(&e.buf).collect();
+        assert_eq!(v.len(), 2);
+        assert!(v[0].value.is_empty());
+        assert_eq!(v[0].as_f32(), 0.0);
+        assert!(v[1].value.is_empty());
+        assert_eq!(v[1].as_f64(), 0.0);
+    }
+
+    #[test]
+    fn spectrum_payloads_follow_c_data_guards() {
+        // SPECT_DEMOD with no bin_data pointer: no BIN_DATA TLV.
+        let c = ChannelStatus {
+            demod_type: DemodType::Spectrum,
+            ..Default::default()
+        };
+        let types = tlv_types(&encode_channel_status(&FrontendStatus::default(), &c));
+        assert!(!types.contains(&(StatusType::BIN_DATA as u8)));
+
+        let c = ChannelStatus {
+            demod_type: DemodType::Spectrum,
+            spectrum: SpectrumStatus {
+                bin_count: 2,
+                bins: vec![1.0, -2.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut got = ChannelStatus::default();
+        decode_status(
+            &encode_channel_status(&FrontendStatus::default(), &c),
+            &mut FrontendStatus::default(),
+            &mut got,
+        )
+        .unwrap();
+        assert_eq!(got.spectrum.bins, vec![1.0, -2.5]);
+
+        // SPECT2 needs finite base/step before sending its byte vector.
+        let c = ChannelStatus {
+            demod_type: DemodType::Spectrum2,
+            bin_bytes: vec![1, 2, 3],
+            spectrum: SpectrumStatus {
+                base: f32::NAN,
+                step: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let types = tlv_types(&encode_channel_status(&FrontendStatus::default(), &c));
+        assert!(!types.contains(&(StatusType::BIN_BYTE_DATA as u8)));
+        assert!(!types.contains(&(StatusType::SPECTRUM_BASE as u8)));
+
+        let c = ChannelStatus {
+            spectrum: SpectrumStatus {
+                base: -120.0,
+                step: 0.5,
+                ..Default::default()
+            },
+            ..c
+        };
+        let mut got = ChannelStatus::default();
+        decode_status(
+            &encode_channel_status(&FrontendStatus::default(), &c),
+            &mut FrontendStatus::default(),
+            &mut got,
+        )
+        .unwrap();
+        assert_eq!(got.bin_bytes, vec![1, 2, 3]);
+        assert_eq!(got.spectrum.base, -120.0);
+        assert_eq!(got.spectrum.step, 0.5);
+    }
+
+    #[test]
+    fn tlv_iterator_rejects_truncated_and_oversized_lengths() {
+        // Extended length with more than four length bytes is invalid.
+        assert!(
+            TlvIter::new(&[StatusType::DESCRIPTION as u8, 0x85, 0, 0, 0, 0, 1])
+                .next()
+                .is_none()
+        );
+        // Value longer than the remaining packet.
+        assert!(TlvIter::new(&[StatusType::DESCRIPTION as u8, 5, b'a'])
+            .next()
+            .is_none());
+        // A lone type byte has no length field.
+        assert!(TlvIter::new(&[StatusType::DESCRIPTION as u8])
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn ssrc_tag_and_poll_parsing_accept_optional_packet_byte() {
+        let mut e = Encoder::new();
+        e.buf.push(PacketType::Command as u8);
+        e.int32(StatusType::OUTPUT_SSRC, 0x1234_5678);
+        e.int64(StatusType::COMMAND_TAG, 0x0102_0304_0506_0708);
+        assert_eq!(get_ssrc(&e.buf), Some(0x1234_5678));
+        assert_eq!(get_tag(&e.buf), Some(0x0102_0304_0506_0708));
+        assert!(is_poll(&e.buf));
+        // The same TLVs without a packet-type byte.
+        assert_eq!(get_ssrc(&e.buf[1..]), Some(0x1234_5678));
+        assert!(is_poll(&e.buf[1..]));
+
+        e.int(StatusType::MAXDELAY, 1);
+        assert!(!is_poll(&e.buf));
+        assert!(is_poll(&[]));
     }
 }
