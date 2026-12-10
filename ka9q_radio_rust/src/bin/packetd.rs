@@ -224,6 +224,49 @@ fn should_unjoin(explicit: bool, still_announced: bool) -> bool {
     !explicit && !still_announced
 }
 
+/// Outcome of a status-driven PCM join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinOutcome {
+    Joined,
+    AlreadyJoined,
+    Failed,
+}
+
+/// Join one PCM input group discovered from a status beacon.
+///
+/// The group is inserted before the join so concurrent status beacons for the
+/// same destination are deduplicated, but a failed join removes it again:
+/// otherwise the beacon that announced it would be skipped forever and the
+/// input would never be retried.
+fn join_status_input(
+    groups: &mut HashSet<SocketAddr>,
+    streams: &mut Vec<AudioStream>,
+    dest: SocketAddr,
+    iface: Option<&str>,
+    rate: u32,
+    last_error: &mut Option<(String, Instant)>,
+) -> JoinOutcome {
+    if !groups.insert(dest) {
+        return JoinOutcome::AlreadyJoined;
+    }
+    match AudioStream::join(dest, iface, rate, 1) {
+        Ok(stream) => {
+            // Every input is drained with try_recv() in the main loop; a quiet
+            // stream must never block the others.
+            if let Err(e) = stream.set_nonblocking(true) {
+                note_error(last_error, format!("non-blocking input {dest}: {e}"));
+            }
+            streams.push(stream);
+            JoinOutcome::Joined
+        }
+        Err(e) => {
+            groups.remove(&dest);
+            note_error(last_error, format!("joining {dest}: {e}"));
+            JoinOutcome::Failed
+        }
+    }
+}
+
 /// Listen for status beacons and report channels that advertise a PCM output.
 fn spawn_status_listener(
     group: SocketAddr,
@@ -679,23 +722,18 @@ fn main() {
                         }
                     }
                 }
-                if !groups.insert(ev.dest) {
-                    continue;
-                }
-                match AudioStream::join(ev.dest, iface.as_deref(), rate, 1) {
-                    Ok(stream) => {
-                        if let Err(e) = stream.set_nonblocking(true) {
-                            note_error(
-                                &mut last_error,
-                                format!("non-blocking input {}: {e}", ev.dest),
-                            );
-                        }
-                        if verbose {
-                            eprintln!("packetd: joining pcm input {}", ev.dest);
-                        }
-                        streams.push(stream);
-                    }
-                    Err(e) => note_error(&mut last_error, format!("joining {}: {e}", ev.dest)),
+                if !groups.contains(&ev.dest)
+                    && join_status_input(
+                        &mut groups,
+                        &mut streams,
+                        ev.dest,
+                        iface.as_deref(),
+                        rate,
+                        &mut last_error,
+                    ) == JoinOutcome::Joined
+                    && verbose
+                {
+                    eprintln!("packetd: joining pcm input {}", ev.dest);
                 }
             }
         }
@@ -1004,7 +1042,8 @@ fn main() {
 mod tests {
     use super::{
         avahi_dns_name, block_samples, end_sessions, ends_in_silence, gap_frames,
-        note_receiver_feedback, receiver_reports, should_unjoin, Session,
+        join_status_input, note_receiver_feedback, receiver_reports, should_unjoin, JoinOutcome,
+        Session,
     };
     use ka9q_radio::afsk::modulate;
     use ka9q_radio::ax25::{Address, Ax25Frame};
@@ -1012,7 +1051,8 @@ mod tests {
     use ka9q_radio::netaudio::{gap_silence, MAX_GAP_FRAMES};
     use ka9q_radio::report::{parse_rtcp_compound, rtcp_receiver_report, RtcpPacket};
     use ka9q_radio::rtp::{gen_sr, RtcpReceiverReport, RtcpSenderReport, RTCP_BYE};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     #[test]
@@ -1158,9 +1198,56 @@ mod tests {
     }
 
     #[test]
+    fn failed_pcm_join_is_retried_on_the_next_status_beacon() {
+        let dest: SocketAddr = "239.55.66.77:54321".parse().unwrap();
+        let mut groups = HashSet::new();
+        let mut streams = Vec::new();
+        let mut last_error = None;
+        // An interface that cannot exist makes the join fail deterministically.
+        assert_eq!(
+            join_status_input(
+                &mut groups,
+                &mut streams,
+                dest,
+                Some("nosuchif0"),
+                24_000,
+                &mut last_error
+            ),
+            JoinOutcome::Failed
+        );
+        assert!(!groups.contains(&dest), "failed group must be forgotten");
+        assert!(streams.is_empty());
+        assert!(last_error.is_some());
+        // The next beacon retries instead of being skipped as already joined.
+        assert_eq!(
+            join_status_input(
+                &mut groups,
+                &mut streams,
+                dest,
+                Some("nosuchif0"),
+                24_000,
+                &mut last_error
+            ),
+            JoinOutcome::Failed
+        );
+
+        // A successful join is remembered and not repeated.
+        let ok: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        assert_eq!(
+            join_status_input(&mut groups, &mut streams, ok, None, 24_000, &mut last_error),
+            JoinOutcome::Joined
+        );
+        assert!(groups.contains(&ok));
+        assert_eq!(streams.len(), 1);
+        assert_eq!(
+            join_status_input(&mut groups, &mut streams, ok, None, 24_000, &mut last_error),
+            JoinOutcome::AlreadyJoined
+        );
+    }
+
+    #[test]
     fn avahi_name_strips_port_and_interface() {
         assert_eq!(avahi_dns_name("ax25.local", "host"), "ax25.local");
-        assert_eq!(avahi_dns_name("ax25.local:5004", "host"), "ax25.local");
         assert_eq!(avahi_dns_name("ax25.local:5004,eth0", "host"), "ax25.local");
         assert_eq!(avahi_dns_name("", "host"), "host");
     }

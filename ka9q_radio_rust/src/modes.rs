@@ -264,6 +264,9 @@ pub struct ChannelConfig {
     pub opus_dtx: bool,
     pub data: Option<String>,
     pub dest: Option<SocketAddr>,
+    /// Interface parsed from a trailing `,iface` on `data =`, used for this
+    /// channel's output sockets instead of the global interface.
+    pub dest_iface: Option<String>,
     pub disable: bool,
     /// Announce the stream over Avahi/SAP (`advertise`, default true).
     pub advertise: bool,
@@ -348,6 +351,7 @@ impl Default for ChannelConfig {
             opus_dtx: DEFAULT_OPUS_DTX,
             data: None,
             dest: None,
+            dest_iface: None,
             disable: false,
             advertise: true,
             use_dns: false,
@@ -767,26 +771,34 @@ impl ChannelConfig {
     }
 
     /// Resolve `data =`; when DNS is disabled, hash non-literal names like C.
+    ///
+    /// A C-style trailing `,iface` suffix is stripped before resolution and
+    /// retained in [`Self::dest_iface`] so the channel's output sockets use
+    /// that interface.
     pub fn resolve_dest_with_dns(&mut self, default_port: u16, dns: bool) {
-        let Some(data) = &self.data else { return };
-        if let Ok(mut sa) = data.parse::<SocketAddr>() {
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        let (spec, iface) = crate::multicast::split_iface_suffix(&data);
+        self.dest_iface = iface.map(str::to_string);
+        if let Ok(mut sa) = spec.parse::<SocketAddr>() {
             if sa.port() == 0 {
                 sa.set_port(default_port);
             }
             self.dest = Some(sa);
             return;
         }
-        if let Ok(ip) = data.parse::<std::net::IpAddr>() {
+        if let Ok(ip) = spec.parse::<std::net::IpAddr>() {
             self.dest = Some(SocketAddr::new(ip, default_port));
             return;
         }
         if dns {
-            if let Ok(sa) = crate::multicast::parse_dest(data, default_port) {
+            if let Ok(sa) = crate::multicast::parse_dest(spec, default_port) {
                 self.dest = Some(sa);
                 return;
             }
         }
-        let addr = make_maddr(data);
+        let addr = make_maddr(spec);
         let ip = std::net::Ipv4Addr::from(addr);
         self.dest = Some(SocketAddr::new(ip.into(), default_port));
     }
@@ -857,8 +869,9 @@ pub fn round_samprate(x: u32, blocktime: f64, overlap: usize) -> u32 {
     if !(baserate > 0.0) || !baserate.is_finite() {
         return 0;
     }
-    // C uses lrint(), which rounds ties to even rather than away from zero.
-    let n = (x as f64 / baserate).round_ties_even();
+    // C: lrint(baserate * round((double)x / baserate)).  round() is "ties
+    // away from zero"; lrint() rounds ties to even, so use each deliberately.
+    let n = (x as f64 / baserate).round();
     (baserate * n).round_ties_even() as u32
 }
 
@@ -1362,6 +1375,36 @@ mod tests {
         assert_ne!(make_maddr("a"), make_maddr("b"));
     }
 
+    /// `data = target[:port][,iface]` keeps the interface and resolves the
+    /// same group the suffix-free name would.
+    #[test]
+    fn data_destination_accepts_an_interface_suffix() {
+        let mut cfg = ChannelConfig::default();
+        cfg.data = Some("239.1.2.3:5004,eth0".into());
+        cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, false);
+        assert_eq!(
+            cfg.dest,
+            Some("239.1.2.3:5004".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(cfg.dest_iface.as_deref(), Some("eth0"));
+
+        // Named group: the suffix is stripped before hashing, so the group is
+        // identical to the one without an interface.
+        cfg.data = Some("site.example,lo".into());
+        cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, false);
+        let want = SocketAddr::new(
+            std::net::Ipv4Addr::from(make_maddr("site.example")).into(),
+            crate::DEFAULT_RTP_PORT,
+        );
+        assert_eq!(cfg.dest, Some(want));
+        assert_eq!(cfg.dest_iface.as_deref(), Some("lo"));
+
+        // Resolving a suffix-free value clears a stale interface.
+        cfg.data = Some("site.example".into());
+        cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, false);
+        assert!(cfg.dest_iface.is_none());
+    }
+
     #[test]
     fn wfm_preset_keeps_configured_downconverter_rate() {
         let p = builtin_presets();
@@ -1456,11 +1499,17 @@ mod tests {
     }
 
     #[test]
-    fn round_samprate_matches_lrint_ties_to_even() {
+    fn round_samprate_matches_c_round_and_lrint() {
         // base rate = (2/0.02)*(5-1) = 400 Hz.
-        assert_eq!(round_samprate(1000, 0.02, 5), 800);
-        assert_eq!(round_samprate(200, 0.02, 5), 0);
+        // C round() puts 2.5 and 0.5 away from zero (3 and 1), so the result
+        // is 1200 and 400 -- not the ties-to-even 800 and 0.
+        assert_eq!(round_samprate(1000, 0.02, 5), 1200);
+        assert_eq!(round_samprate(200, 0.02, 5), 400);
         assert_eq!(round_samprate(24_000, 0.02, 5), 24_000);
+        // Exact multiples are unchanged.
+        assert_eq!(round_samprate(800, 0.02, 5), 800);
+        // The final lrint() still rounds ties to even: base 2.5, n = 1.
+        assert_eq!(round_samprate(2, 0.8, 2), 2);
     }
 
     #[test]
@@ -1889,8 +1938,8 @@ mod tests {
 
     #[test]
     fn round_samprate_tracks_overlap_and_blocktime() {
-        // baserate = (2/0.01) * (3-1) = 400 Hz.
-        assert_eq!(round_samprate(1000, 0.01, 3), 800);
+        // baserate = (2/0.01) * (3-1) = 400 Hz; 2.5 rounds away from zero.
+        assert_eq!(round_samprate(1000, 0.01, 3), 1200);
         // baserate = (2/0.02) * (2-1) = 100 Hz.
         assert_eq!(round_samprate(1150, 0.02, 2), 1200);
         // No valid base rate.

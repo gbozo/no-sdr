@@ -762,16 +762,22 @@ impl ChannelRuntime {
         let (opus, resampler, opus_rate, opus_channels) =
             build_opus_encoder(&cfg, audio_rate, cfg.channels)?;
         let dest = cfg.dest;
+        // `data = group,iface` overrides the global output interface for this
+        // channel, matching the C `resolve_mcast()` suffix.
+        let dest_iface = cfg.dest_iface.clone().or_else(|| iface.map(str::to_string));
         let mut out = None;
         let mut status_out = None;
         let mut source_socket = None;
         if let Some(d) = dest {
-            let sender = UdpSender::new(d, cfg.ttl, true, iface)?;
+            let sender = UdpSender::new(d, cfg.ttl, true, dest_iface.as_deref())?;
             source_socket = sender.local_addr().ok();
             out = Some(sender);
-            let mut stat = d;
-            stat.set_port(crate::DEFAULT_STAT_PORT);
-            status_out = Some(UdpSender::new(stat, cfg.ttl, true, iface)?);
+            status_out = Some(UdpSender::new(
+                crate::multicast::channel_status_addr(d),
+                cfg.ttl,
+                true,
+                dest_iface.as_deref(),
+            )?);
         }
         let rtp = RtpSender::new(ssrc, payload_type);
         let lifetime = cfg.lifetime_blocks;
@@ -1971,9 +1977,51 @@ mod stream_tests {
         let out = rt.resampler.as_mut().unwrap().process(&vec![0.0; 120 * 2]);
         assert_eq!(out.len(), 480 * 2);
     }
+
+    /// C's dynamic channel copies the template, so a named `[global] data`
+    /// group is reused as-is; the SSRC distinguishes the streams.
+    #[test]
+    fn dynamic_channels_reuse_the_named_global_data_group() {
+        use std::net::Ipv4Addr;
+        let dict = Dictionary::parse("[global]\ndata = site.example\n").unwrap();
+        let template = ChannelConfig::default();
+        let mut a = dynamic_config(&dict, 0x1111, &template, 0.02);
+        let mut b = dynamic_config(&dict, 0x2222, &template, 0.02);
+        a.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, false);
+        b.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, false);
+        let want = SocketAddr::new(
+            Ipv4Addr::from(crate::modes::make_maddr("site.example")).into(),
+            crate::DEFAULT_RTP_PORT,
+        );
+        assert_eq!(a.data.as_deref(), Some("site.example"));
+        assert_eq!(a.dest, Some(want));
+        assert_eq!(b.dest, a.dest);
+        assert!(!a.data.as_deref().unwrap().contains("1111"));
+    }
+
+    /// A literal `[global] data` address is reused too, and a trailing
+    /// `,iface` selects that channel's output interface.
+    #[test]
+    fn dynamic_channels_reuse_literal_data_and_iface() {
+        let dict = Dictionary::parse("[global]\ndata = 239.1.2.3:5004,eth1\n").unwrap();
+        let template = ChannelConfig::default();
+        let mut cfg = dynamic_config(&dict, 0x3333, &template, 0.02);
+        assert!(cfg.dest.is_none());
+        cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, false);
+        assert_eq!(
+            cfg.dest,
+            Some("239.1.2.3:5004".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(cfg.dest_iface.as_deref(), Some("eth1"));
+    }
 }
 
 /// Build a config for a dynamically created channel.
+///
+/// A `[global] data` target is inherited verbatim: ka9q-radio copies the
+/// template channel, so every dynamic channel resolves to the same
+/// [`SocketAddr`] (the RTP SSRC tells the streams apart).  Do not append the
+/// SSRC to a configured name.
 pub fn dynamic_config(
     dict: &Dictionary,
     ssrc: u32,
@@ -1982,19 +2030,14 @@ pub fn dynamic_config(
 ) -> ChannelConfig {
     let mut cfg = template.clone();
     cfg.name = format!("dyn {ssrc:08x}");
-    // Apply any [global] data prefix convention used by the site.
+    // Apply any [global] data prefix convention used by the site.  Leave the
+    // address unresolved so the caller can apply its DNS setting; both paths
+    // reuse the same group for every dynamic channel.
     let prefix = dict.get_string("global", "data", "");
     if !prefix.is_empty() {
-        // A literal address is reused (SSRC distinguishes streams); a name is
-        // turned into a distinct multicast group per dynamic channel.
-        if let Ok(sa) = crate::multicast::parse_dest(prefix, crate::DEFAULT_RTP_PORT) {
-            cfg.data = Some(prefix.to_string());
-            cfg.dest = Some(sa);
-        } else {
-            cfg.data = Some(format!("{prefix}-{ssrc:08x}"));
-            cfg.dest = None;
-            cfg.resolve_dest(crate::DEFAULT_RTP_PORT);
-        }
+        cfg.data = Some(prefix.to_string());
+        cfg.dest = None;
+        cfg.dest_iface = None;
     }
     if cfg.freq == 0.0 {
         cfg.freq = dict

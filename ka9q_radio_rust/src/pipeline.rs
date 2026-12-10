@@ -36,7 +36,7 @@ use crate::report::{
 };
 use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
 use crate::util::{gps_time_ns, unix_time_ns};
-use crate::{Error, Result, DEFAULT_RTCP_PORT, DEFAULT_STAT_PORT};
+use crate::{Error, Result, DEFAULT_RTCP_PORT};
 
 /// A raw interleaved uint8 IQ chunk for the background decoders.
 pub struct RawChunk {
@@ -484,6 +484,10 @@ pub fn spawn_channel(
 ) -> JoinHandle<()> {
     let ssrc = runtime.ssrc;
     let name = format!("{} {:08x}", runtime.cfg.demod.name(), ssrc);
+    // `[global] status` keeps whatever port the configuration named: C sends
+    // front-end and poll-reply metadata to `Frontend.metadata_dest_socket`
+    // verbatim.  Only per-channel beacons use `data-group:5006`, which the
+    // runtime sets up in `status_out`.
     let global_status = UdpSender::new(status_addr, metadata_ttl, true, iface.as_deref()).ok();
     let mut rtcp_out = if rtcp {
         runtime.cfg.dest.and_then(|d| {
@@ -510,11 +514,6 @@ pub fn spawn_channel(
         None
     };
     let mut sap_ttl = runtime.cfg.ttl;
-    let stat_addr = {
-        let mut a = status_addr;
-        a.set_port(DEFAULT_STAT_PORT);
-        a
-    };
     thread::Builder::new()
         .name(name)
         .spawn(move || {
@@ -605,7 +604,7 @@ pub fn spawn_channel(
                                 &fe_snapshot(&frontend),
                                 &status,
                                 req.reply,
-                                &stat_addr,
+                                &status_addr,
                                 global_status.as_ref(),
                                 req.global_poll,
                             );
@@ -703,7 +702,7 @@ pub fn spawn_channel(
                         &fe,
                         &status,
                         None,
-                        &stat_addr,
+                        &status_addr,
                         global_status.as_ref(),
                         false,
                     );
@@ -715,7 +714,7 @@ pub fn spawn_channel(
                             &fe,
                             &status,
                             None,
-                            &stat_addr,
+                            &status_addr,
                             global_status.as_ref(),
                             true,
                         );
@@ -858,7 +857,7 @@ fn rtcp_destination(mut dest: SocketAddr) -> SocketAddr {
 /// bandwidth and makes clients see duplicate status packets.
 fn status_destinations(
     status_out: Option<SocketAddr>,
-    stat_addr: SocketAddr,
+    metadata_addr: SocketAddr,
     reply: Option<SocketAddr>,
     global_only: bool,
 ) -> Vec<SocketAddr> {
@@ -869,15 +868,15 @@ fn status_destinations(
         }
     };
     if global_only {
-        push(stat_addr);
+        push(metadata_addr);
         return out;
     }
     // Periodic channel status belongs on the channel's data group:5006.
-    push(status_out.unwrap_or(stat_addr));
+    push(status_out.unwrap_or(metadata_addr));
     // Poll replies go to the same group plus the global metadata group and
     // the requester (for clients that listen unicast).
     if reply.is_some() {
-        push(stat_addr);
+        push(metadata_addr);
         if let Some(dst) = reply {
             push(dst);
         }
@@ -890,13 +889,13 @@ fn send_status(
     frontend: &FrontendStatus,
     status: &ChannelStatus,
     reply: Option<SocketAddr>,
-    stat_addr: &SocketAddr,
+    metadata_addr: &SocketAddr,
     global: Option<&UdpSender>,
     global_only: bool,
 ) {
     let fe_packet = encode_channel_status(frontend, status);
     let status_dest = runtime.status_out.as_ref().map(|s| s.dest());
-    for addr in status_destinations(status_dest, *stat_addr, reply, global_only) {
+    for addr in status_destinations(status_dest, *metadata_addr, reply, global_only) {
         if let Some(s) = &runtime.out {
             let _ = s.send_to(&fe_packet, &addr);
         } else if let Some(s) = &runtime.status_out {
@@ -1020,6 +1019,39 @@ mod tests {
         assert_eq!(
             rtcp_destination(dest),
             "239.1.2.3:5005".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    /// `[global] status` keeps its configured port for front-end and poll
+    /// metadata; only the per-channel status is forced onto 5006.
+    #[test]
+    fn global_metadata_replies_keep_the_configured_status_port() {
+        let channel: SocketAddr = "239.1.2.3:5006".parse().unwrap();
+        let configured: SocketAddr = "239.10.0.1:5017".parse().unwrap();
+        // Poll reply: channel's own group, then the configured metadata group.
+        assert_eq!(
+            status_destinations(Some(channel), configured, Some(channel), false),
+            vec![channel, configured]
+        );
+        // Staggered all-channel polls answer on the metadata group only.
+        assert_eq!(
+            status_destinations(Some(channel), configured, None, true),
+            vec![configured]
+        );
+        assert_eq!(
+            status_destinations(None, configured, None, true),
+            vec![configured]
+        );
+    }
+
+    /// A configured data-group interface from `data = group,iface` must not
+    /// change where the per-channel status goes.
+    #[test]
+    fn channel_status_stays_on_the_data_group() {
+        let data: SocketAddr = "239.1.2.3:5004".parse().unwrap();
+        assert_eq!(
+            crate::multicast::channel_status_addr(data),
+            "239.1.2.3:5006".parse::<SocketAddr>().unwrap()
         );
     }
 

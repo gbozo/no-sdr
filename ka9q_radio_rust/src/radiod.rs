@@ -21,7 +21,7 @@ use crate::decoders::DecoderPersistence;
 use crate::dsp::filter::{FilterInput, InputSpec};
 use crate::frontend::{create_source, FrontendConfig, Source};
 use crate::modes::{builtin_presets, load_presets, make_maddr, ChannelConfig, CHANNEL_KEYS};
-use crate::multicast::{parse_dest, UdpReceiver, UdpSender};
+use crate::multicast::{parse_dest, split_iface_suffix, UdpReceiver, UdpSender};
 use crate::pipeline::{
     spawn_channel, spawn_fft_worker, spawn_raw_decoder, spawn_reader, tune_source, ChannelEvent,
     ChannelRequest, SharedInput, SourceCommand,
@@ -164,6 +164,9 @@ pub struct Radiod {
     channels: Vec<ChannelHandle>,
     template: ChannelConfig,
     status_addr: SocketAddr,
+    /// Interface for the metadata/control sockets, taken from the `,iface`
+    /// suffix on `[global] status` or the global `[global] iface`.
+    status_iface: Option<String>,
     status_sender: Option<UdpSender>,
     metadata_ttl: u8,
     cmd_rx: Option<Receiver<CommandPacket>>,
@@ -265,35 +268,18 @@ impl Radiod {
         frontend.if_power = 0.0;
 
         let status_spec = dict.get_string("global", "status", "radiod.local");
-        let status_addr = if dns {
-            parse_dest(status_spec, DEFAULT_STAT_PORT).or_else(|_| {
-                let ip = std::net::Ipv4Addr::from(make_maddr(status_spec));
-                Ok::<_, Error>(SocketAddr::new(ip.into(), DEFAULT_STAT_PORT))
-            })?
-        } else if let Ok(mut sa) = status_spec.parse::<std::net::SocketAddr>() {
-            if sa.port() == 0 {
-                sa.set_port(DEFAULT_STAT_PORT);
-            }
-            sa
-        } else if let Ok(ip) = status_spec.parse::<std::net::IpAddr>() {
-            SocketAddr::new(ip, DEFAULT_STAT_PORT)
-        } else {
-            let ip = std::net::Ipv4Addr::from(make_maddr(status_spec));
-            SocketAddr::new(ip.into(), DEFAULT_STAT_PORT)
-        };
+        let (status_addr, status_iface) = resolve_status(&status_spec, dns)?;
+        // A suffix on `status` applies to the metadata/control sockets, not to
+        // channel outputs.
+        let status_iface = status_iface.or_else(|| frontend_cfg.iface.clone());
         frontend.metadata_dest = Some(status_addr);
         // control.c uses DEFAULT_MCAST_TTL = 1 for the metadata/control
         // socket: TTL 0 only reaches the local host, so remote `control`
         // and `metadump` never see front-end or channel beacons.  Allow an
         // explicit [global] status-ttl override, but never accept 0.
         let metadata_ttl = metadata_ttl(&dict);
-        let status_sender = UdpSender::new(
-            status_addr,
-            metadata_ttl,
-            true,
-            frontend_cfg.iface.as_deref(),
-        )
-        .ok();
+        let status_sender =
+            UdpSender::new(status_addr, metadata_ttl, true, status_iface.as_deref()).ok();
 
         // Build the template from [global] settings, including the global preset.
         let mut template = ChannelConfig::default();
@@ -363,6 +349,7 @@ impl Radiod {
             channels: Vec::new(),
             template,
             status_addr,
+            status_iface,
             status_sender,
             metadata_ttl,
             cmd_rx: None,
@@ -577,7 +564,8 @@ impl Radiod {
         // The command socket joins the status multicast group on the control
         // port.  Commands are simply datagrams sent there.
         let group = self.status_addr;
-        let recv = match UdpReceiver::join(group, self.iface.as_deref()) {
+        let iface = self.status_iface.as_deref().or(self.iface.as_deref());
+        let recv = match UdpReceiver::join(group, iface) {
             Ok(r) => r,
             Err(_) => UdpReceiver::bind(
                 SocketAddr::new(
@@ -589,7 +577,7 @@ impl Radiod {
                     group.port(),
                 ),
                 None,
-                self.iface.as_deref(),
+                iface,
             )?,
         };
         recv.set_read_timeout(Some(Duration::from_millis(250)))?;
@@ -864,8 +852,13 @@ impl Radiod {
             }
         }
         cfg.apply_demod_defaults();
+        // Dynamic channels inherit the `[global] data` group verbatim.  If no
+        // data target was configured at all, C's template has none; fall back
+        // to a name derived from the SSRC like this port always has.
         if cfg.dest.is_none() {
-            cfg.data = Some(format!("ssrc-{ssrc:08x}.local"));
+            if cfg.data.is_none() {
+                cfg.data = Some(format!("ssrc-{ssrc:08x}.local"));
+            }
             cfg.resolve_dest_with_dns(crate::DEFAULT_RTP_PORT, self.dns);
         }
         let fe = self.frontend.lock().unwrap().clone();
@@ -1393,10 +1386,54 @@ mod tests {
         let both = Dictionary::parse("[global]\nttl = 3\nstatus-ttl = 2\n").unwrap();
         assert_eq!(metadata_ttl(&both), 2);
     }
+
+    /// The configured status port is kept (only channel status beacons use
+    /// 5006), and a `,iface` suffix rides along for the metadata sockets.
+    #[test]
+    fn status_target_keeps_port_and_interface() {
+        let (addr, iface) = resolve_status("239.1.2.3:5017", false).unwrap();
+        assert_eq!(addr, "239.1.2.3:5017".parse::<SocketAddr>().unwrap());
+        assert!(iface.is_none());
+
+        let (addr, iface) = resolve_status("site.example,eth0", false).unwrap();
+        let want = SocketAddr::new(
+            std::net::Ipv4Addr::from(make_maddr("site.example")).into(),
+            DEFAULT_STAT_PORT,
+        );
+        assert_eq!(addr, want);
+        assert_eq!(iface.as_deref(), Some("eth0"));
+
+        // A zero port falls back to the standard status port.
+        let (addr, _) = resolve_status("239.1.2.3:0", false).unwrap();
+        assert_eq!(addr.port(), DEFAULT_STAT_PORT);
+    }
 }
 
 fn dict_path(dict: &Dictionary, key: &str) -> Option<std::path::PathBuf> {
     dict.get("global", key).map(std::path::PathBuf::from)
+}
+
+/// Resolve `[global] status` (`name[:port][,iface]`, as C's `resolve_mcast`
+/// accepts) to the metadata/control group and its optional interface.
+fn resolve_status(spec: &str, dns: bool) -> Result<(SocketAddr, Option<String>)> {
+    let (name, iface) = split_iface_suffix(spec);
+    let addr = if dns {
+        parse_dest(name, DEFAULT_STAT_PORT).or_else(|_| {
+            let ip = std::net::Ipv4Addr::from(make_maddr(name));
+            Ok::<_, Error>(SocketAddr::new(ip.into(), DEFAULT_STAT_PORT))
+        })?
+    } else if let Ok(mut sa) = name.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            sa.set_port(DEFAULT_STAT_PORT);
+        }
+        sa
+    } else if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+        SocketAddr::new(ip, DEFAULT_STAT_PORT)
+    } else {
+        let ip = std::net::Ipv4Addr::from(make_maddr(name));
+        SocketAddr::new(ip.into(), DEFAULT_STAT_PORT)
+    };
+    Ok((addr, iface.map(str::to_string)))
 }
 
 fn metadata_ttl(dict: &Dictionary) -> u8 {

@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -36,11 +36,31 @@ pub struct UdpSender {
     dest: SocketAddr,
     pub ttl: u8,
     pub loopback: bool,
+    /// Interface named in the configuration, kept so a TTL change across zero
+    /// can rebuild the socket with the right `SO_BINDTODEVICE`/`IP_MULTICAST_IF`
+    /// settings.
+    iface: Option<String>,
 }
 
 impl UdpSender {
     /// Create a sender to `dest`.
+    ///
+    /// `ttl == 0` is host-local in the C code: the output group is joined and
+    /// the socket is directed at loopback regardless of `iface`.  For a
+    /// positive TTL the output group is joined too, so IGMP-snooping switches
+    /// and local listeners see our own transmissions.
     pub fn new(dest: SocketAddr, ttl: u8, loopback: bool, iface: Option<&str>) -> Result<Self> {
+        let socket = Self::open(dest, ttl, loopback, iface)?;
+        Ok(Self {
+            socket,
+            dest,
+            ttl,
+            loopback,
+            iface: iface.map(str::to_string),
+        })
+    }
+
+    fn open(dest: SocketAddr, ttl: u8, loopback: bool, iface: Option<&str>) -> Result<UdpSocket> {
         let domain = if dest.is_ipv4() {
             Domain::IPV4
         } else {
@@ -55,7 +75,17 @@ impl UdpSender {
             set_multicast_hops(&socket, ttl as u32)?;
             socket.set_multicast_loop_v6(loopback)?;
         }
-        bind_to_iface(&socket, iface)?;
+        // TTL 0 never leaves the host, so direct output at loopback even when
+        // the configuration names a network interface (`output_mcast()` in C
+        // ignores iface in that case).  `IP_MULTICAST_IF` is enough; do not
+        // bind to the device there, which would require CAP_NET_RAW.
+        let egress = egress_iface(dest, ttl, iface);
+        let bind_iface = if ttl == 0 && dest.ip().is_multicast() {
+            None
+        } else {
+            iface
+        };
+        bind_to_iface(&socket, bind_iface)?;
         let bind_addr: SocketAddr = if dest.is_ipv4() {
             "0.0.0.0:0".parse().unwrap()
         } else {
@@ -65,14 +95,14 @@ impl UdpSender {
         set_tos(&socket, default_tos())?;
         let socket: UdpSocket = socket.into();
         if dest.ip().is_multicast() {
-            set_multicast_interface(&socket, dest, iface)?;
+            set_multicast_interface(&socket, dest, egress)?;
+            // Subscribe to our own output group.  The C code does this to keep
+            // IGMP snooping switches from discarding unknown groups; a failure
+            // is not fatal (it is often EADDRINUSE when several channels share
+            // a group).
+            let _ = join_group(&socket, dest, egress);
         }
-        Ok(Self {
-            socket,
-            dest,
-            ttl,
-            loopback,
-        })
+        Ok(socket)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -95,7 +125,20 @@ impl UdpSender {
         self.socket.send_to(data, dest)
     }
 
+    /// Change the multicast TTL.
+    ///
+    /// Crossing zero (host-local <-> network-wide) changes both the egress
+    /// interface and the interface the output group is joined on, so the
+    /// socket is rebuilt in that case.
     pub fn set_ttl(&mut self, ttl: u8) -> io::Result<()> {
+        let local_before = self.ttl == 0;
+        let local_after = ttl == 0;
+        if local_before != local_after && self.dest.ip().is_multicast() {
+            let fresh = Self::new(self.dest, ttl, self.loopback, self.iface.as_deref())
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            *self = fresh;
+            return Ok(());
+        }
         self.ttl = ttl;
         if self.dest.is_ipv4() {
             self.socket.set_multicast_ttl_v4(ttl as u32)
@@ -107,10 +150,53 @@ impl UdpSender {
     pub fn set_dest(&mut self, dest: SocketAddr) -> io::Result<()> {
         self.dest = dest;
         if dest.ip().is_multicast() {
-            set_multicast_interface(&self.socket, dest, None)?;
+            let egress = egress_iface(dest, self.ttl, self.iface.as_deref());
+            set_multicast_interface(&self.socket, dest, egress)?;
+            let _ = join_group(&self.socket, dest, egress);
         }
         Ok(())
     }
+}
+
+/// Interface to use for multicast output.
+///
+/// A zero TTL is host-local: the C `output_mcast()` ignores the configured
+/// interface, joins the group on loopback and sends there so only local
+/// receivers get the traffic.
+fn egress_iface<'a>(dest: SocketAddr, ttl: u8, iface: Option<&'a str>) -> Option<&'a str> {
+    if ttl == 0 && dest.ip().is_multicast() {
+        Some(loopback_name())
+    } else {
+        iface
+    }
+}
+
+/// Name of the system's loopback interface, found via `getifaddrs` (falling
+/// back to `lo`, which is correct on Linux).
+fn loopback_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| find_loopback().unwrap_or_else(|| "lo".to_string()))
+        .as_str()
+}
+
+fn find_loopback() -> Option<String> {
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return None;
+    }
+    let mut result = None;
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && ifa.ifa_flags & (libc::IFF_LOOPBACK as libc::c_uint) != 0 {
+            let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) };
+            result = Some(name.to_string_lossy().into_owned());
+            break;
+        }
+        cur = unsafe { (*cur).ifa_next };
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    result
 }
 
 /// A UDP receiver.  Multicast groups are joined on construction.
@@ -139,7 +225,7 @@ impl UdpReceiver {
         let socket: UdpSocket = socket.into();
 
         if let Some(g) = group {
-            join_group(&socket, g, iface)?;
+            join_group_for_input(&socket, g, iface)?;
         }
         Ok(Self {
             socket: Arc::new(socket),
@@ -176,7 +262,7 @@ impl UdpReceiver {
                     _ => false,
                 };
                 if !ssm {
-                    join_group(recv.socket(), g, iface)?;
+                    join_group_for_input(recv.socket(), g, iface)?;
                 }
             }
         }
@@ -246,23 +332,22 @@ pub fn set_multicast_interface(
     dest: SocketAddr,
     iface: Option<&str>,
 ) -> io::Result<()> {
-    let addr = iface.and_then(resolve_iface_addr);
+    let iface_addr = iface.and_then(resolve_iface_addr);
+    let iface_idx = iface.and_then(iface_index).unwrap_or(0);
     match dest {
-        SocketAddr::V4(_) => {
-            let ip = match addr {
+        SocketAddr::V4(a) => {
+            let ip = match iface_addr {
                 Some(IpAddr::V4(ip)) => ip,
                 _ => Ipv4Addr::UNSPECIFIED,
             };
             let mreq = libc::ip_mreqn {
                 imr_multiaddr: libc::in_addr {
-                    s_addr: u32::from_ne_bytes(
-                        dest.ip().to_string().parse::<Ipv4Addr>().unwrap().octets(),
-                    ),
+                    s_addr: u32::from_ne_bytes(a.ip().octets()),
                 },
                 imr_address: libc::in_addr {
                     s_addr: u32::from_ne_bytes(ip.octets()),
                 },
-                imr_ifindex: 0,
+                imr_ifindex: iface_idx as libc::c_int,
             };
             let fd = socket.as_raw_fd();
             let rc = unsafe {
@@ -279,14 +364,13 @@ pub fn set_multicast_interface(
             }
         }
         SocketAddr::V6(_) => {
-            let idx = iface.and_then(iface_index).unwrap_or(0);
             let fd = socket.as_raw_fd();
             let rc = unsafe {
                 libc::setsockopt(
                     fd,
                     libc::IPPROTO_IPV6,
                     libc::IPV6_MULTICAST_IF,
-                    &idx as *const _ as *const libc::c_void,
+                    &iface_idx as *const _ as *const libc::c_void,
                     std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
                 )
             };
@@ -326,6 +410,31 @@ pub fn join_group(socket: &UdpSocket, group: SocketAddr, iface: Option<&str>) ->
             }
         }
     }
+}
+
+/// Join a multicast group for **input**, also joining it on loopback.
+///
+/// C's `listen_mcast()` joins the requested/default interface *and* loopback,
+/// because TTL 0 output is sent over loopback (see `output_mcast()`); without
+/// the extra join a local consumer would never see host-local channels.
+pub fn join_group_for_input(
+    socket: &UdpSocket,
+    group: SocketAddr,
+    iface: Option<&str>,
+) -> io::Result<()> {
+    join_group(socket, group, iface)?;
+    if group.ip().is_multicast() && !iface_is_loopback(iface) {
+        let _ = join_group(socket, group, Some(loopback_name()));
+    }
+    Ok(())
+}
+
+fn iface_is_loopback(iface: Option<&str>) -> bool {
+    let Some(name) = iface else { return false };
+    name == loopback_name()
+        || resolve_iface_addr(name)
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 /// Source-specific multicast join (RFC 3678).  Returns an error when the
@@ -464,8 +573,42 @@ fn resolve_iface_addr(name: &str) -> Option<IpAddr> {
     result
 }
 
+/// Split a C-style `target[:port][,iface]` specification.
+///
+/// ka9q-radio's `resolve_mcast()` accepts an optional interface after a comma
+/// (`data = 239.1.2.3:5004,eth0`) and callers pass it to the socket setup.
+/// Commas cannot appear in an address or a host name, so the last comma is
+/// always the separator.
+pub fn split_iface_suffix(spec: &str) -> (&str, Option<&str>) {
+    match spec.rsplit_once(',') {
+        Some((addr, iface)) if !addr.trim().is_empty() => {
+            let iface = iface.trim();
+            (addr.trim(), (!iface.is_empty()).then_some(iface))
+        }
+        _ => (spec.trim(), None),
+    }
+}
+
+/// Parse a multicast/unicast destination with a default port, returning the
+/// optional `,iface` suffix separately.
+pub fn parse_dest_with_iface(
+    spec: &str,
+    default_port: u16,
+) -> Result<(SocketAddr, Option<String>)> {
+    let (spec, iface) = split_iface_suffix(spec);
+    let sa = parse_addr(spec, default_port)?;
+    Ok((sa, iface.map(str::to_string)))
+}
+
 /// Parse a multicast/unicast destination with a default port.
+///
+/// A C-style trailing `,iface` suffix is accepted and ignored here; use
+/// [`parse_dest_with_iface`] when the interface matters.
 pub fn parse_dest(spec: &str, default_port: u16) -> Result<SocketAddr> {
+    parse_dest_with_iface(spec, default_port).map(|(sa, _)| sa)
+}
+
+fn parse_addr(spec: &str, default_port: u16) -> Result<SocketAddr> {
     let spec = spec.trim();
     if spec.is_empty() {
         return Err(Error::config("empty destination"));
@@ -489,6 +632,14 @@ pub fn parse_dest(spec: &str, default_port: u16) -> Result<SocketAddr> {
         .ok()
         .and_then(|mut it| it.next())
         .ok_or_else(|| Error::config(format!("cannot resolve destination {spec}")))
+}
+
+/// Per-channel status beacons stay on the channel's data group with the
+/// standard status port, while `[global] status` keeps its configured port.
+pub fn channel_status_addr(data: SocketAddr) -> SocketAddr {
+    let mut sa = data;
+    sa.set_port(crate::DEFAULT_STAT_PORT);
+    sa
 }
 
 /// A status/data channel pair: the main socket for TTL=0 and a second socket
@@ -530,11 +681,113 @@ pub fn control_sender(group: SocketAddr, iface: Option<&str>) -> Result<UdpSende
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn parse_destinations() {
         assert_eq!(parse_dest("239.1.2.3:5004", 5004).unwrap().port(), 5004);
         assert_eq!(parse_dest("239.1.2.3", 5006).unwrap().port(), 5006);
+    }
+
+    /// C accepts `target[:port][,iface]`; the suffix must not reach the
+    /// resolver but must be reported to the caller.
+    #[test]
+    fn parse_dest_strips_the_trailing_interface() {
+        let (sa, iface) = parse_dest_with_iface("239.1.2.3:5004,eth0", 5006).unwrap();
+        assert_eq!(sa, "239.1.2.3:5004".parse::<SocketAddr>().unwrap());
+        assert_eq!(iface.as_deref(), Some("eth0"));
+
+        // No suffix, and a bare address with a default port.
+        let (sa, iface) = parse_dest_with_iface("239.1.2.3", 5006).unwrap();
+        assert_eq!(sa, "239.1.2.3:5006".parse::<SocketAddr>().unwrap());
+        assert!(iface.is_none());
+
+        // parse_dest keeps working and ignores the suffix.
+        assert_eq!(
+            parse_dest("239.1.2.3:5004,lo", 5006).unwrap(),
+            "239.1.2.3:5004".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            split_iface_suffix("239.1.2.3:5004"),
+            ("239.1.2.3:5004", None)
+        );
+        assert_eq!(
+            split_iface_suffix("239.1.2.3:5004,lo"),
+            ("239.1.2.3:5004", Some("lo"))
+        );
+        assert_eq!(
+            split_iface_suffix("239.1.2.3:5004,"),
+            ("239.1.2.3:5004", None)
+        );
+    }
+
+    /// A zero TTL is host-local: the egress interface is loopback even when the
+    /// configuration names another one.  Positive TTLs keep the configured
+    /// interface.
+    #[test]
+    fn zero_ttl_sends_on_loopback() {
+        let group: SocketAddr = "239.1.2.3:5004".parse().unwrap();
+        assert_eq!(egress_iface(group, 0, Some("eth0")), Some(loopback_name()));
+        assert_eq!(egress_iface(group, 1, Some("eth0")), Some("eth0"));
+        assert_eq!(egress_iface(group, 3, None), None);
+        // Unicast is unaffected by the multicast TTL rule.
+        let unicast: SocketAddr = "192.0.2.1:5004".parse().unwrap();
+        assert_eq!(egress_iface(unicast, 0, Some("eth0")), Some("eth0"));
+    }
+
+    #[test]
+    fn channel_status_stays_on_the_data_group_at_5006() {
+        let data: SocketAddr = "239.9.9.9:5004".parse().unwrap();
+        assert_eq!(
+            channel_status_addr(data),
+            "239.9.9.9:5006".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    /// A TTL-0 sender reaches a receiver that joined the group on loopback,
+    /// and crossing zero in either direction rebuilds the socket so the
+    /// loopback egress and membership are reapplied.
+    #[test]
+    fn ttl_crossing_zero_reapplies_loopback_output() {
+        let group0: SocketAddr = "239.255.42.42:0".parse().unwrap();
+        let recv = UdpReceiver::join(group0, Some("127.0.0.1")).unwrap();
+        recv.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let port = recv.local_addr().unwrap().port();
+        let group = SocketAddr::new(group0.ip(), port);
+
+        let mut sender = UdpSender::new(group, 0, true, None).unwrap();
+        sender.send(b"ttl0").unwrap();
+        let mut buf = [0u8; 32];
+        let (n, _) = recv.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ttl0");
+
+        // TTL 0 -> 1 -> 0: the second packet must still arrive on loopback.
+        sender.set_ttl(1).unwrap();
+        assert_eq!(sender.ttl, 1);
+        sender.set_ttl(0).unwrap();
+        assert_eq!(sender.ttl, 0);
+        sender.send(b"again").unwrap();
+        let (n, _) = recv.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"again");
+    }
+
+    /// C's `listen_mcast()` joins loopback too, so a local consumer that only
+    /// names the default interface still receives host-local (TTL 0) output.
+    #[test]
+    fn ttl_zero_output_reaches_a_default_interface_receiver() {
+        let group0: SocketAddr = "239.255.42.43:0".parse().unwrap();
+        let recv = UdpReceiver::join(group0, None).unwrap();
+        recv.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let port = recv.local_addr().unwrap().port();
+        let group = SocketAddr::new(group0.ip(), port);
+
+        let sender = UdpSender::new(group, 0, true, None).unwrap();
+        sender.send(b"local").unwrap();
+        let mut buf = [0u8; 32];
+        let (n, _) = recv.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"local");
     }
 }
 

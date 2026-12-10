@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use crate::audio::{decode_pcm, OpusDecoder};
-use crate::multicast::{join_group, join_ssm, set_multicast_all, UdpReceiver};
+use crate::multicast::{join_group_for_input, join_ssm, set_multicast_all, UdpReceiver};
 use crate::rtp::{Encoding, PayloadInfo, PayloadMap, RtpHeader, RtpReceiver, RTP_MIN_SIZE};
 use crate::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
 use crate::{Error, Result, DEFAULT_STAT_PORT, PKTSIZE};
@@ -521,7 +521,7 @@ fn join_one(
         _ => false,
     };
     if !ssm {
-        let _ = join_group(socket, group, iface);
+        let _ = join_group_for_input(socket, group, iface);
     }
 }
 
