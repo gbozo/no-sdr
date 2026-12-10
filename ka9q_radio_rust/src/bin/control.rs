@@ -587,6 +587,36 @@ fn interactive_loop(client: &mut ControlClient, mut ssrc: Option<u32>, args: &Ar
                     client.set_pll(id, parse_bool_arg(v), false)?;
                 }
             }
+            "rbw" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_resolution_bw(id, parse_freq(v) as f32)?;
+                }
+            }
+            "bins" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_bin_count(id, v.parse().unwrap_or(1))?;
+                }
+            }
+            "crossover" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_crossover(id, parse_freq(v) as f32)?;
+                }
+            }
+            "window" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_spectrum_window(id, v.parse().unwrap_or(0))?;
+                }
+            }
+            "avg" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_spectrum_avg(id, v.parse().unwrap_or(1))?;
+                }
+            }
+            "overlap" => {
+                if let Some(v) = parts.get(1) {
+                    client.set_spectrum_overlap(id, v.parse().unwrap_or(0.0))?;
+                }
+            }
             other => eprintln!("unknown command {other}"),
         }
     }
