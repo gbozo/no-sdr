@@ -31,9 +31,11 @@ use crate::config::Dictionary;
 use crate::dsp::filter::{FilterInput, InputFrame, InputSpec, TimeBlock};
 use crate::frontend::{if_power_full_scale, scale_ad, Source};
 use crate::multicast::UdpSender;
-use crate::rtp::{gen_sdes, gen_sr, RtcpSenderReport, SdesType};
+use crate::report::{
+    rtcp_compound, sap_destination, sap_packet, RtcpReport, SapMedia, SapMediaKind, SapSession,
+};
 use crate::status::{encode_channel_status, ChannelStatus, FrontendStatus};
-use crate::util::{gps_time_ns, unix_ns_to_ntp, unix_time_ns};
+use crate::util::{gps_time_ns, unix_time_ns};
 use crate::{Error, Result, DEFAULT_RTCP_PORT, DEFAULT_STAT_PORT};
 
 /// A raw interleaved uint8 IQ chunk for the background decoders.
@@ -472,12 +474,7 @@ pub fn spawn_channel(
     };
     // sap.mcast.net:9875
     let sap_out = if sap {
-        match UdpSender::new(
-            "224.2.127.254:9875".parse().unwrap(),
-            runtime.cfg.ttl,
-            true,
-            iface.as_deref(),
-        ) {
+        match UdpSender::new(sap_destination(), runtime.cfg.ttl, true, iface.as_deref()) {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("sap socket: {e}");
@@ -675,21 +672,14 @@ fn fe_snapshot(frontend: &Arc<Mutex<FrontendStatus>>) -> FrontendStatus {
 
 /// Send a compound RTCP SR + SDES packet like rtcp.c.
 fn send_rtcp(out: &UdpSender, runtime: &ChannelRuntime, start_gps_ns: u64, hostname: &str) {
-    let sr = RtcpSenderReport {
+    let packet = rtcp_compound(&RtcpReport {
         ssrc: runtime.rtp.ssrc,
-        ntp_timestamp: unix_ns_to_ntp(unix_time_ns()),
         rtp_timestamp: ((gps_time_ns().saturating_sub(start_gps_ns)) / 1_000_000_000) as u32,
         packet_count: runtime.rtp.seq as u32,
         byte_count: runtime.rtp.bytes as u32,
-    };
-    let mut packet = gen_sr(&sr, &[]);
-    let cname = format!("radio@{hostname}");
-    packet.extend_from_slice(&gen_sdes(&[
-        (runtime.rtp.ssrc, SdesType::Cname, &cname),
-        (runtime.rtp.ssrc, SdesType::Name, "KA9Q Radio Program"),
-        (runtime.rtp.ssrc, SdesType::Email, "karn@ka9q.net"),
-        (runtime.rtp.ssrc, SdesType::Tool, "KA9Q Radio Program"),
-    ]));
+        cname_host: hostname,
+        session_name: "KA9Q Radio Program",
+    });
     let _ = out.send(&packet);
 }
 
@@ -705,7 +695,7 @@ fn send_sap(
     let Some(dest) = runtime.cfg.dest else {
         return;
     };
-    let src_ip = runtime
+    let source_ip = runtime
         .out
         .as_ref()
         .and_then(|s| s.local_addr().ok())
@@ -719,22 +709,7 @@ fn send_sap(
             }
         })
         .unwrap();
-    let src = match src_ip {
-        std::net::IpAddr::V4(ip) => ip.octets(),
-        std::net::IpAddr::V6(_) => [0, 0, 0, 0],
-    };
-    let mut pkt = Vec::with_capacity(1024);
-    pkt.push(0x20); // SAP v1, IPv4, announce, uncompressed
-    pkt.push(0); // no authentication
-    pkt.extend_from_slice(&id.to_be_bytes());
-    pkt.extend_from_slice(&src);
-    pkt.extend_from_slice(b"application/sdp\0");
-
     let user = std::env::var("USER").unwrap_or_else(|_| "-".into());
-    let c_ip = match dest.ip() {
-        std::net::IpAddr::V4(ip) => ip.to_string(),
-        std::net::IpAddr::V6(_) => "0.0.0.0".into(),
-    };
     let rate = if runtime.opus.is_some() {
         runtime.opus_rate
     } else {
@@ -745,15 +720,30 @@ fn send_sap(
     } else {
         runtime.demod_channels()
     };
-    let sdp = format!(
-        "v=0\r\no={user} {start_time} 1 IN IP4 {hostname}\r\ns=radio {desc}\r\ni=PCM output stream from ka9q-radio on {desc}\r\nc=IN IP4 {c_ip}/{ttl}\r\nt={start_time} 0\r\nm=audio 5004/1 RTP/AVP {pt}\r\na=rtpmap:{pt} {enc}/{rate}/{channels}\r\n",
-        desc = frontend.description,
-        ttl = runtime.cfg.ttl,
-        pt = runtime.payload_type,
-        enc = runtime.cfg.encoding.name(),
+    let info = format!(
+        "PCM output stream from ka9q-radio on {}",
+        frontend.description
     );
-    pkt.extend_from_slice(sdp.as_bytes());
-    if let Err(e) = out.send(&pkt) {
+    let packet = sap_packet(&SapSession {
+        id,
+        source_ip,
+        user: &user,
+        hostname,
+        start_time,
+        session_name: &format!("radio {}", frontend.description),
+        info: &info,
+        dest,
+        ttl: runtime.cfg.ttl,
+        media: SapMedia {
+            kind: SapMediaKind::Audio,
+            port: 5004,
+            payload_type: runtime.payload_type,
+            encoding: runtime.cfg.encoding.name(),
+            rate,
+            channels,
+        },
+    });
+    if let Err(e) = out.send(&packet) {
         eprintln!("sap send: {e}");
     }
 }

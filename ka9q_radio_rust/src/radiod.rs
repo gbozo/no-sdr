@@ -16,6 +16,7 @@ use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 
 use crate::channel::{dynamic_config, ChannelCommand, ChannelRuntime, CommandPacket};
 use crate::config::{parse_number, Dictionary};
+use crate::decoders::DecoderPersistence;
 use crate::dsp::filter::{FilterInput, InputSpec};
 use crate::frontend::{create_source, FrontendConfig, Source};
 use crate::modes::{builtin_presets, load_presets, make_maddr, ChannelConfig, CHANNEL_KEYS};
@@ -98,6 +99,7 @@ pub struct Radiod {
     next_ssrc: u32,
     last_frontend_status: Instant,
     raw_decoders: Option<RawDecoders>,
+    decoder_persistence: Option<Arc<DecoderPersistence>>,
     iface: Option<String>,
     fft_threads: usize,
     source_rate: f64,
@@ -264,6 +266,7 @@ impl Radiod {
             next_ssrc: 1,
             last_frontend_status: Instant::now(),
             raw_decoders: None,
+            decoder_persistence: None,
             iface: None,
             fft_threads,
             source_rate: 0.0,
@@ -422,9 +425,18 @@ impl Radiod {
         ssrc
     }
 
+    fn ensure_decoder_persistence(&mut self) -> Arc<DecoderPersistence> {
+        if self.decoder_persistence.is_none() {
+            self.decoder_persistence = Some(Arc::new(DecoderPersistence::from_dictionary(
+                &self.dict, "radiod",
+            )));
+        }
+        self.decoder_persistence.clone().unwrap()
+    }
+
     fn add_channel(&mut self, cfg: ChannelConfig, ssrc: u32) -> Result<()> {
         let fe = self.frontend.lock().unwrap().clone();
-        let rt = ChannelRuntime::new(
+        let mut rt = ChannelRuntime::new(
             cfg,
             ssrc,
             &self.spec,
@@ -432,6 +444,10 @@ impl Radiod {
             &fe,
             self.iface.as_deref(),
         )?;
+        if rt.decoder.is_some() {
+            let persistence = self.ensure_decoder_persistence();
+            rt.set_decoder_persistence(persistence);
+        }
         let status = Arc::new(Mutex::new(rt.status(&fe)));
         let cfg = rt.cfg.clone();
         self.channels.push(ChannelHandle {
@@ -658,7 +674,7 @@ impl Radiod {
             cfg.resolve_dest(crate::DEFAULT_RTP_PORT);
         }
         let fe = self.frontend.lock().unwrap().clone();
-        let runtime = ChannelRuntime::new(
+        let mut runtime = ChannelRuntime::new(
             cfg,
             ssrc,
             &self.spec,
@@ -666,6 +682,10 @@ impl Radiod {
             &fe,
             self.iface.as_deref(),
         )?;
+        if runtime.decoder.is_some() {
+            let persistence = self.ensure_decoder_persistence();
+            runtime.set_decoder_persistence(persistence);
+        }
         let status = Arc::new(Mutex::new(runtime.status(&fe)));
         let cfg = runtime.cfg.clone();
         self.channels.push(ChannelHandle {
@@ -888,6 +908,9 @@ impl Radiod {
             if self.last_frontend_status.elapsed() >= Duration::from_secs(1) {
                 self.last_frontend_status = Instant::now();
                 self.send_frontend_status(None);
+                if let Some(persistence) = &self.decoder_persistence {
+                    persistence.maybe_purge();
+                }
             }
         }
 

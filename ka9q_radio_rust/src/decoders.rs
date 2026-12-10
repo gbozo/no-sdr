@@ -3,15 +3,21 @@
 //!
 //! The channel already performs the downconversion, filtering and USB
 //! demodulation; this module only buffers UTC-aligned 12 kHz slots and runs
-//! the decoder in the channel worker.
+//! the decoder in the channel worker.  Completed decodes can be handed to a
+//! [`DecoderPersistence`] so they share `decoders.sqlite` with the raw-IQ
+//! workers.
 
 use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mfsk_core::prelude::{AnyDecoder, DecodeParams, Mode};
 use num_complex::Complex32;
+use serde_json::json;
+use serverrs::decoders::store::{DecoderRecord, DecoderStore, HistoryQuery};
 
 use crate::audio::LinearResampler;
+use crate::config::{parse_number, Dictionary};
 use crate::Error;
 
 pub const RAW_MODES: &[&str] = &[
@@ -43,6 +49,160 @@ pub struct Decode {
     /// UTC slot index (`t / period`), as mfsk-core's `SlotInput::period`
     /// expects.
     pub period: i64,
+    /// UTC slot start in Unix milliseconds.  Used to bound the persistence
+    /// duplicate check to the slot that produced this decode.
+    pub slot_ms: i64,
+}
+
+/// Persisted foreground decoder rows live in the same `decoder_messages`
+/// table as the raw-IQ workers, so one database and one retention policy cover
+/// both.  Channel workers share this handle; the duplicate check reads the
+/// database rather than an in-memory ring, which makes a restart mid-slot safe.
+pub struct DecoderPersistence {
+    store: Arc<DecoderStore>,
+    dongle_id: String,
+    global_retention_days: i64,
+    retention: Vec<(String, i64)>,
+    next_purge: Mutex<Instant>,
+}
+
+impl DecoderPersistence {
+    /// Open `global.decoder-db` (default `decoders.sqlite`) and collect the
+    /// configured per-decoder retention values.
+    pub fn from_dictionary(dict: &Dictionary, dongle_id: &str) -> Self {
+        let db = dict.get_string("global", "decoder-db", "decoders.sqlite");
+        let store = DecoderStore::open(db);
+        let mut retention = Vec::new();
+        for sec in dict.section_names() {
+            if sec.eq_ignore_ascii_case("global") {
+                continue;
+            }
+            if dict.get(sec, "decoder").is_none() {
+                continue;
+            }
+            let days = dict
+                .get(sec, "retention")
+                .or_else(|| dict.get(sec, "retention-days"))
+                .and_then(parse_number)
+                .unwrap_or(0.0)
+                .max(0.0) as i64;
+            if days > 0 {
+                retention.push((sec.to_string(), days));
+            }
+        }
+        let global_retention_days = dict
+            .get("global", "decoder-retention")
+            .or_else(|| dict.get("global", "decoder-retention-days"))
+            .and_then(parse_number)
+            .unwrap_or(0.0)
+            .max(0.0) as i64;
+        Self::new(store, dongle_id, global_retention_days, retention)
+    }
+
+    pub fn new(
+        store: Arc<DecoderStore>,
+        dongle_id: impl Into<String>,
+        global_retention_days: i64,
+        retention: Vec<(String, i64)>,
+    ) -> Self {
+        Self {
+            store,
+            dongle_id: dongle_id.into(),
+            global_retention_days,
+            retention,
+            // Apply retention shortly after startup, then hourly.
+            next_purge: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub fn store(&self) -> &Arc<DecoderStore> {
+        &self.store
+    }
+
+    /// Persist one native decode.  `dial_hz` is the channel's tuned frequency;
+    /// the decoder reports an audio offset, so the row keeps both the RF and
+    /// audio frequency.
+    ///
+    /// Returns false when the exact slot/message is already in SQLite, which
+    /// is the normal case after an overlapping decode or a channel restart.
+    pub fn persist(&self, decoder_id: &str, dial_hz: f64, d: &Decode) -> bool {
+        if d.text.is_empty() {
+            return false;
+        }
+        let mode = d.mode.to_ascii_lowercase();
+        let audio_hz = f64::from(d.freq_hz);
+        let rf_hz = dial_hz + audio_hz;
+        // A decode is inserted at the end of its slot.  Reading from the slot
+        // start (with a little slack) finds a row written by the previous
+        // process during that same slot.
+        let since_ms = d.slot_ms.saturating_sub(5_000);
+        let (rows, _) = self.store.history(&HistoryQuery {
+            mode: Some(mode.clone()),
+            decoder_id: Some(decoder_id.to_string()),
+            since_ms: Some(since_ms),
+            limit: 1_000,
+            ..Default::default()
+        });
+        let duplicate = rows.iter().any(|row| {
+            row.get("period").and_then(|v| v.as_i64()) == Some(d.period)
+                && row.get("text").and_then(|v| v.as_str()) == Some(d.text.as_str())
+                && (row
+                    .get("audioHz")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(f64::NAN)
+                    - audio_hz)
+                    .abs()
+                    <= f64::from(DEDUP_FREQ_HZ)
+        });
+        if duplicate {
+            return false;
+        }
+        let payload = json!({
+            "kind": "decode",
+            "id": decoder_id,
+            "mode": mode,
+            "text": d.text,
+            "audioHz": audio_hz,
+            "rfHz": rf_hz,
+            "snrDb": d.snr_db,
+            "dtSec": d.dt_sec,
+            "period": d.period,
+            "dialHz": dial_hz,
+        });
+        let payload = payload.to_string();
+        let record = DecoderRecord {
+            decoder_id,
+            dongle_id: &self.dongle_id,
+            mode: &mode,
+            text: &d.text,
+            frequency_hz: rf_hz,
+            audio_hz,
+            snr_db: f64::from(d.snr_db),
+            dt_sec: f64::from(d.dt_sec),
+            period: d.period,
+            payload: &payload,
+        };
+        self.store.insert(&record);
+        self.maybe_purge();
+        true
+    }
+
+    /// Apply configured retention at most once per hour.  Called after inserts
+    /// and from the daemon's status tick so an idle decoder still expires.
+    pub fn maybe_purge(&self) {
+        let now = Instant::now();
+        let mut next = self.next_purge.lock().unwrap();
+        if now < *next {
+            return;
+        }
+        *next = now + Duration::from_secs(3_600);
+        if self.global_retention_days <= 0 && self.retention.is_empty() {
+            return;
+        }
+        let _ = self
+            .store
+            .purge_with_decoders(self.global_retention_days, 0, &self.retention);
+    }
 }
 
 /// Seconds since the Unix epoch (UTC).  The slot grid is UTC, unlike GPS time
@@ -165,6 +325,7 @@ impl NativeDecoder {
             let slot_index = self.next_slot;
             self.next_slot = self.next_slot.wrapping_add(1);
             let result = self.decoder.decode_i16(&slot, Some(slot_index));
+            let slot_ms = (slot_index as f64 * self.period_s * 1000.0).round() as i64;
             for row in result.rows {
                 let d = Decode {
                     mode: self.mode.name(),
@@ -173,6 +334,7 @@ impl NativeDecoder {
                     snr_db: row.decoded.snr_db,
                     dt_sec: row.decoded.dt_sec,
                     period: slot_index,
+                    slot_ms,
                 };
                 if self.accept(&d) {
                     out.push(d);
@@ -306,6 +468,7 @@ mod tests {
             snr_db: 0.0,
             dt_sec: 0.0,
             period: slot,
+            slot_ms: slot * 15_000,
         }
     }
 
@@ -327,5 +490,86 @@ mod tests {
     #[test]
     fn unknown_mode_is_an_error() {
         assert!(NativeDecoder::new("not-a-mode", 12_000).is_err());
+    }
+
+    fn temp_db(tag: &str) -> std::path::PathBuf {
+        let nanos = utc_now_s() * 1e9;
+        std::env::temp_dir().join(format!(
+            "ka9q-decoder-{tag}-{}-{nanos:.0}.sqlite",
+            std::process::id()
+        ))
+    }
+
+    fn remove_db(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn foreground_decodes_persist_with_identity_and_dedupe() {
+        let path = temp_db("persist");
+        let store = DecoderStore::open(&path);
+        let persistence = DecoderPersistence::new(store.clone(), "radiod", 0, Vec::new());
+        let slot_ms = 1_700_000_000_000i64;
+        let d = Decode {
+            mode: "FT8",
+            text: "CQ K1ABC FN42".into(),
+            freq_hz: 1_500.0,
+            snr_db: -3.5,
+            dt_sec: 0.2,
+            period: 113_333_333,
+            slot_ms,
+        };
+        assert!(persistence.persist("20m FT8", 14_074_000.0, &d));
+
+        let rows = store.recent(Some("ft8"), 0, 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["decoderId"], "20m FT8");
+        assert_eq!(rows[0]["dongleId"], "radiod");
+        assert_eq!(rows[0]["mode"], "ft8");
+        assert_eq!(rows[0]["frequencyHz"], 14_075_500.0);
+        assert_eq!(rows[0]["audioHz"], 1_500.0);
+        assert_eq!(rows[0]["snrDb"], -3.5);
+        assert!((rows[0]["dtSec"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+        assert_eq!(rows[0]["period"], 113_333_333i64);
+        assert_eq!(rows[0]["payload"]["rfHz"], 14_075_500.0);
+        assert_eq!(rows[0]["payload"]["dialHz"], 14_074_000.0);
+
+        // A new process opening the same database must not insert this slot
+        // again after a restart.
+        let restarted = DecoderPersistence::new(store.clone(), "radiod", 0, Vec::new());
+        assert!(!restarted.persist("20m FT8", 14_074_000.0, &d));
+        assert_eq!(store.recent(Some("ft8"), 0, 10).len(), 1);
+
+        // A different message in the same slot is a distinct decode.
+        let mut other = d.clone();
+        other.text = "CQ N0CALL EM12".into();
+        assert!(restarted.persist("20m FT8", 14_074_000.0, &other));
+        assert_eq!(store.recent(Some("ft8"), 0, 10).len(), 2);
+
+        remove_db(&path);
+    }
+
+    #[test]
+    fn persistence_uses_configured_decoder_db() {
+        let path = temp_db("config");
+        let dict = Dictionary::parse(&format!(
+            "[global]\ndecoder-db = {}\ndecoder-retention = 4\n\
+             [20m FT8]\ndecoder = ft8\nfreq = 14.074m\nretention = 2\n",
+            path.display()
+        ))
+        .unwrap();
+        let persistence = DecoderPersistence::from_dictionary(&dict, "radiod");
+        let d = decode("CQ TEST", 900.0, 100);
+        assert!(persistence.persist("20m FT8", 14_074_000.0, &d));
+        // Reopen through a fresh store handle to prove the row reached the
+        // configured path and survives a process restart.
+        let reopened = DecoderStore::open(&path);
+        let rows = reopened.recent(Some("ft8"), 0, 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "CQ TEST");
+        remove_db(&path);
     }
 }

@@ -15,14 +15,108 @@
 //! from the neighbouring phases are suppressed.
 
 use std::collections::{HashSet, VecDeque};
+use std::f64::consts::TAU;
 
 use num_complex::Complex32;
 
 use crate::ax25::HdlcDecoder;
+use crate::dsp::window::make_kaiser;
 
 /// C `twist = mark_tone/space_tone`: scale the upper tone back after FM
 /// demodulation pre-emphasis.
 const TWIST: f32 = 1200.0 / 2200.0;
+
+/// C's `packetd.c` band-limits the discriminator output around the two tones
+/// (900..2500 Hz).  A real FIR with those exact edges suppresses the frequency
+/// splatter that this port's fixed-phase boxcar correlators use to resolve
+/// NRZI transitions, so the equivalent real bandpass is opened slightly to
+/// 600..3000 Hz.  It still rejects the discriminator noise and out-of-band
+/// interferers the C filter is there to remove.
+const BANDPASS_LOW_HZ: f64 = 600.0;
+const BANDPASS_HIGH_HZ: f64 = 3000.0;
+/// `set_filter(..., 3.0)` in `packetd.c`.
+const BANDPASS_KAISER_BETA: f32 = 3.0;
+/// 10 ms impulse response (the C filter is one 20 ms block).  Its 5 ms group
+/// delay is six bit periods, leaving enough trailing flag bits to close a
+/// frame without the explicit silence padding `packetd.c` adds on squelch.
+const BANDPASS_SECONDS: f64 = 0.010;
+
+/// Real FIR bandpass equivalent to `packetd.c`'s analytic output filter.  It
+/// removes discriminator noise and out-of-band interferers before the
+/// mark/space correlators.
+#[derive(Debug, Clone)]
+pub struct Bandpass {
+    taps: Vec<f32>,
+    history: Vec<f32>,
+    pos: usize,
+}
+
+impl Bandpass {
+    pub fn new(sample_rate: u32) -> Self {
+        let fs = sample_rate.max(8000) as f64;
+        let taps = bandpass_taps(fs, BANDPASS_LOW_HZ, BANDPASS_HIGH_HZ, BANDPASS_KAISER_BETA);
+        Self {
+            history: vec![0.0; taps.len()],
+            taps,
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let n = self.history.len();
+        if n == 0 {
+            return x;
+        }
+        self.history[self.pos] = x;
+        let mut acc = 0.0f32;
+        let mut idx = self.pos;
+        for &tap in &self.taps {
+            acc += tap * self.history[idx];
+            idx = if idx == 0 { n - 1 } else { idx - 1 };
+        }
+        self.pos = if self.pos + 1 == n { 0 } else { self.pos + 1 };
+        acc
+    }
+
+    pub fn reset(&mut self) {
+        self.history.fill(0.0);
+        self.pos = 0;
+    }
+}
+
+fn bandpass_taps(sample_rate: f64, low_hz: f64, high_hz: f64, beta: f32) -> Vec<f32> {
+    let fs = sample_rate.max(8000.0);
+    let nyquist = fs / 2.0;
+    let low = low_hz.clamp(1.0, nyquist - 1.0);
+    let high = high_hz.clamp(low + 1.0, nyquist - 1.0);
+    let ntaps = (((fs * BANDPASS_SECONDS).round() as usize).max(31)) | 1;
+    let bw2 = (high - low) / 2.0 / fs;
+    let center = (high + low) / 2.0 / fs;
+    let mid = (ntaps - 1) as f64 / 2.0;
+    let window = make_kaiser(ntaps, beta);
+    let mut taps = Vec::with_capacity(ntaps);
+    let mut gain = 0.0f64;
+    for (i, w) in window.iter().enumerate() {
+        let n = i as f64 - mid;
+        let arg = 2.0 * bw2 * n;
+        let sinc = if arg.abs() < 1e-12 {
+            1.0
+        } else {
+            (std::f64::consts::PI * arg).sin() / (std::f64::consts::PI * arg)
+        };
+        let r = f64::from(*w) * 2.0 * bw2 * sinc;
+        gain += r;
+        // Real part of the C analytic impulse response: 2 * r * cos(center).
+        taps.push((2.0 * r * (TAU * center * n).cos()) as f32);
+    }
+    if gain.abs() > 1e-12 {
+        for tap in &mut taps {
+            *tap = (f64::from(*tap) / gain) as f32;
+        }
+    }
+    taps
+}
 
 /// One AFSK demodulator with a fractional bit clock.
 #[derive(Debug, Clone)]
@@ -41,6 +135,9 @@ pub struct Afsk1200 {
     /// Previous mark-minus-space discriminator value (NRZI reference).
     last_val: f32,
     hdlc: HdlcDecoder,
+    /// Bandpass before the mark/space correlators.  `None` only for the
+    /// members of [`AfskBank`], which filter once and share the result.
+    bandpass: Option<Bandpass>,
 }
 
 impl Afsk1200 {
@@ -49,7 +146,18 @@ impl Afsk1200 {
     }
 
     pub fn with_phase(sample_rate: u32, phase: f64) -> Self {
-        let fs = sample_rate.max(8000) as f64;
+        Self::build(sample_rate, phase, true)
+    }
+
+    /// A demodulator without its own bandpass, for a bank that filters the
+    /// input once before feeding every timing phase.
+    pub(crate) fn unfiltered(sample_rate: u32, phase: f64) -> Self {
+        Self::build(sample_rate, phase, false)
+    }
+
+    fn build(sample_rate: u32, phase: f64, filtered: bool) -> Self {
+        let rate = sample_rate.max(8000);
+        let fs = rate as f64;
         Self {
             mark: Complex32::new(1.0, 0.0),
             space: Complex32::new(1.0, 0.0),
@@ -61,6 +169,11 @@ impl Afsk1200 {
             samples_per_bit: fs / 1200.0,
             last_val: 0.0,
             hdlc: HdlcDecoder::new(),
+            bandpass: if filtered {
+                Some(Bandpass::new(rate))
+            } else {
+                None
+            },
         }
     }
 
@@ -72,6 +185,9 @@ impl Afsk1200 {
         self.bit_phase = 0.0;
         self.last_val = 0.0;
         self.hdlc.reset();
+        if let Some(bandpass) = &mut self.bandpass {
+            bandpass.reset();
+        }
     }
 
     /// Feed one audio sample; returns any completed AX.25 frames (FCS
@@ -93,6 +209,15 @@ impl Afsk1200 {
     }
 
     fn push_meta(&mut self, x: f32) -> Option<(Vec<u8>, Vec<u8>)> {
+        let x = match &mut self.bandpass {
+            Some(bandpass) => bandpass.process(x),
+            None => x,
+        };
+        self.push_filtered(x)
+    }
+
+    #[inline]
+    fn push_filtered(&mut self, x: f32) -> Option<(Vec<u8>, Vec<u8>)> {
         let s = Complex32::new(x, 0.0);
         self.mark_corr += s * self.mark.conj();
         self.space_corr += s * self.space.conj();
@@ -201,6 +326,8 @@ pub fn modulate(data: &[u8], sample_rate: u32) -> Vec<f32> {
 /// Decoded frames are de-duplicated across the bank.
 pub struct AfskBank {
     demod: Vec<Afsk1200>,
+    /// One bandpass shared by every timing phase.
+    bandpass: Bandpass,
     seen: HashSet<Vec<u8>>,
     order: VecDeque<Vec<u8>>,
     pub good_frames: u64,
@@ -212,16 +339,27 @@ const SEEN_CAP: usize = 512;
 
 impl AfskBank {
     pub fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(8000);
         let demod = (0..8)
-            .map(|i| Afsk1200::with_phase(sample_rate, i as f64 / 8.0))
+            .map(|i| Afsk1200::unfiltered(rate, i as f64 / 8.0))
             .collect();
         Self {
             demod,
+            bandpass: Bandpass::new(rate),
             seen: HashSet::new(),
             order: VecDeque::new(),
             good_frames: 0,
             bad_frames: 0,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.bandpass.reset();
+        for demod in &mut self.demod {
+            demod.reset();
+        }
+        self.seen.clear();
+        self.order.clear();
     }
 
     fn remember(&mut self, key: &[u8]) -> bool {
@@ -241,18 +379,22 @@ impl AfskBank {
     fn feed(&mut self, samples: &[f32]) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut decoded = Vec::new();
         let mut good = 0u64;
-        let mut bad = 0u64;
-        for demod in &mut self.demod {
-            for &x in samples {
-                if let Some(frame) = demod.push_meta(x) {
+        for &x in samples {
+            let x = self.bandpass.process(x);
+            for demod in &mut self.demod {
+                if let Some(frame) = demod.push_filtered(x) {
                     good += 1;
                     decoded.push(frame);
                 }
             }
-            bad = bad.max(demod.bad_frames());
         }
         self.good_frames += good;
-        self.bad_frames = bad;
+        self.bad_frames = self
+            .demod
+            .iter()
+            .map(|demod| demod.bad_frames())
+            .max()
+            .unwrap_or(0);
         let mut out = Vec::new();
         for (stripped, full) in decoded {
             if self.remember(&stripped) {
@@ -411,5 +553,58 @@ mod tests {
                 bank.bad_frames
             );
         }
+    }
+
+    fn tone_rms(hz: f64, rate: u32) -> f64 {
+        let fs = f64::from(rate);
+        let mut bandpass = Bandpass::new(rate);
+        let mut sum = 0.0;
+        let n = rate as usize;
+        for i in 0..n {
+            let x = (TAU * hz * i as f64 / fs).sin() as f32;
+            let y = bandpass.process(x);
+            if i >= n / 10 {
+                sum += f64::from(y * y);
+            }
+        }
+        (sum / (n - n / 10) as f64).sqrt()
+    }
+
+    #[test]
+    fn bandpass_rejects_out_of_band_tones() {
+        let rate = 24_000;
+        let in_band = tone_rms(1_700.0, rate);
+        let low = tone_rms(300.0, rate);
+        let high = tone_rms(3_600.0, rate);
+        assert!(in_band > 0.45, "in-band gain too low: {in_band}");
+        assert!(
+            in_band > low * 20.0,
+            "300 Hz not rejected: in={in_band} low={low}"
+        );
+        assert!(
+            in_band > high * 20.0,
+            "3600 Hz not rejected: in={in_band} high={high}"
+        );
+    }
+
+    #[test]
+    fn decodes_through_out_of_band_interference() {
+        let data = sample_frame(b">filtered").encode();
+        let mut audio = modulate(&data, 24_000);
+        // A strong tone just outside the packet passband would otherwise
+        // dominate the correlators' input.
+        for (i, sample) in audio.iter_mut().enumerate() {
+            *sample += 1.5 * (TAU * 3_200.0 * i as f64 / 24_000.0).sin() as f32;
+        }
+        let mut bank = AfskBank::new(24_000);
+        let frames = bank.push_samples(&audio);
+        assert_eq!(
+            frames.len(),
+            1,
+            "good={} bad={}",
+            bank.good_frames,
+            bank.bad_frames
+        );
+        assert_eq!(frames[0], data[..data.len() - 2]);
     }
 }

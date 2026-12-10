@@ -8,7 +8,7 @@ use num_complex::Complex32;
 
 use crate::audio::{encode_pcm, LinearResampler, OpusEncoder};
 use crate::config::Dictionary;
-use crate::decoders::{channel_audio, Decode, NativeDecoder};
+use crate::decoders::{channel_audio, Decode, DecoderPersistence, NativeDecoder};
 use crate::demod::{Demod, DemodStats};
 use crate::dsp::filter::{FilterInput, FilterOutput, InputFrame, InputSpec};
 use crate::dsp::noise::estimate_noise_density_shifted;
@@ -540,6 +540,8 @@ pub struct ChannelRuntime {
     pub spectrum: SpectrumStatus,
     pub bin_bytes: Vec<u8>,
     pub decoder: Option<NativeDecoder>,
+    /// Shared SQLite persistence for this channel's native decoder results.
+    pub decoder_persistence: Option<Arc<DecoderPersistence>>,
     pub last_decodes: Vec<Decode>,
     pub source_socket: Option<SocketAddr>,
     pub frontend_description: String,
@@ -774,10 +776,17 @@ impl ChannelRuntime {
                 _ => None,
             },
             last_decodes: Vec::new(),
+            decoder_persistence: None,
             source_socket,
             frontend_description: frontend.description.clone(),
             cfg,
         })
+    }
+
+    /// Attach the shared foreground-decoder store.  Called by `radiod` after
+    /// construction so `ChannelRuntime::new` stays usable in tests/tools.
+    pub fn set_decoder_persistence(&mut self, persistence: Arc<DecoderPersistence>) {
+        self.decoder_persistence = Some(persistence);
     }
 
     /// Doppler/linear sweep offset at the start of a block, like radio.c.
@@ -910,6 +919,9 @@ impl ChannelRuntime {
                     "{} {} {:7.1} Hz {:5.1} dB dt {:+.2} {}",
                     self.cfg.name, d.mode, d.freq_hz, d.snr_db, d.dt_sec, d.text
                 );
+                if let Some(persistence) = &self.decoder_persistence {
+                    persistence.persist(&self.cfg.name, self.cfg.freq, &d);
+                }
                 self.last_decodes.push(d);
             }
             if self.last_decodes.len() > 64 {
