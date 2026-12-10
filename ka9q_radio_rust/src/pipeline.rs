@@ -454,7 +454,11 @@ pub struct ChannelRequest {
 }
 
 pub enum ChannelEvent {
-    Finished { ssrc: u32 },
+    /// A channel worker has exited.  `generation` identifies the exact
+    /// `ChannelHandle` that owned this worker: SSRCs are reused when a dynamic
+    /// channel is deleted and recreated, so the SSRC alone cannot tell a stale
+    /// exit from the current channel.
+    Finished { ssrc: u32, generation: u64 },
 }
 
 /// Per-channel worker (`demod_thread`).  It owns the `ChannelRuntime`, so all
@@ -464,6 +468,8 @@ pub enum ChannelEvent {
 pub fn spawn_channel(
     mut runtime: ChannelRuntime,
     mut cursor: FrameCursor,
+    // Monotonic id of the owning `ChannelHandle`, echoed in `Finished`.
+    generation: u64,
     frontend: Arc<Mutex<FrontendStatus>>,
     spec: InputSpec,
     blocktime: f64,
@@ -612,7 +618,7 @@ pub fn spawn_channel(
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
-                            return finish(ssrc, &event_tx);
+                            return finish(ssrc, generation, &event_tx);
                         }
                     }
                 }
@@ -732,13 +738,13 @@ pub fn spawn_channel(
                     break;
                 }
             }
-            finish(ssrc, &event_tx);
+            finish(ssrc, generation, &event_tx);
         })
         .expect("spawn channel worker")
 }
 
-fn finish(ssrc: u32, event_tx: &Sender<ChannelEvent>) {
-    let _ = event_tx.send(ChannelEvent::Finished { ssrc });
+fn finish(ssrc: u32, generation: u64, event_tx: &Sender<ChannelEvent>) {
+    let _ = event_tx.send(ChannelEvent::Finished { ssrc, generation });
 }
 
 fn fe_snapshot(frontend: &Arc<Mutex<FrontendStatus>>) -> FrontendStatus {
@@ -1101,5 +1107,20 @@ mod tests {
             status_destinations(None, global, Some(global), true),
             vec![global]
         );
+    }
+
+    /// The worker's exit event identifies the exact channel generation so a
+    /// stale exit cannot be mistaken for a recreated channel with the same SSRC.
+    #[test]
+    fn finished_event_carries_the_channel_generation() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        finish(0x1234_5678, 7, &tx);
+        match rx.try_recv() {
+            Ok(ChannelEvent::Finished { ssrc, generation }) => {
+                assert_eq!(ssrc, 0x1234_5678);
+                assert_eq!(generation, 7);
+            }
+            _ => panic!("expected a Finished event"),
+        }
     }
 }

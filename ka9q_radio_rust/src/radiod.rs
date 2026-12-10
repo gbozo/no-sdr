@@ -66,6 +66,11 @@ pub struct ChannelInfo {
 
 struct ChannelHandle {
     ssrc: u32,
+    /// Monotonic id assigned when this handle is created.  Dynamic channels
+    /// can be deleted and recreated with the same SSRC, so the worker's
+    /// `Finished` event must match this generation before the handle is
+    /// removed; otherwise a stale exit could reap the replacement channel.
+    generation: u64,
     /// Live configuration snapshot shared with the channel worker, so tune /
     /// filter / list queries and retune decisions see post-command values
     /// instead of the configuration captured at creation time.
@@ -76,6 +81,14 @@ struct ChannelHandle {
     status: Arc<Mutex<ChannelStatus>>,
     cmd_tx: Option<Sender<ChannelRequest>>,
     join: Option<JoinHandle<()>>,
+}
+
+impl ChannelHandle {
+    /// Whether a `Finished` event belongs to this exact handle.  SSRC alone is
+    /// not enough: it can be reused by a newer generation.
+    fn owns_finished(&self, ssrc: u32, generation: u64) -> bool {
+        self.ssrc == ssrc && self.generation == generation
+    }
 }
 
 /// One staggered all-channel poll (`radio_status.c`: `global_timer =
@@ -187,6 +200,8 @@ pub struct Radiod {
     running: Arc<AtomicBool>,
     started: bool,
     next_ssrc: u32,
+    /// Next channel generation; see [`ChannelHandle::generation`].
+    next_generation: u64,
     last_frontend_status: Instant,
     raw_decoders: Option<RawDecoders>,
     decoder_persistence: Option<Arc<DecoderPersistence>>,
@@ -370,6 +385,7 @@ impl Radiod {
             running: Arc::new(AtomicBool::new(true)),
             started: false,
             next_ssrc: 1,
+            next_generation: 0,
             last_frontend_status: Instant::now(),
             raw_decoders: None,
             decoder_persistence: None,
@@ -535,6 +551,11 @@ impl Radiod {
         ssrc
     }
 
+    /// Allocate the generation for a newly created [`ChannelHandle`].
+    fn alloc_generation(&mut self) -> u64 {
+        allocate_generation(&mut self.next_generation)
+    }
+
     fn ensure_decoder_persistence(&mut self) -> Arc<DecoderPersistence> {
         if self.decoder_persistence.is_none() {
             self.decoder_persistence = Some(Arc::new(DecoderPersistence::from_dictionary(
@@ -560,8 +581,10 @@ impl Radiod {
         }
         let status = Arc::new(Mutex::new(rt.status(&fe)));
         let cfg = Arc::new(Mutex::new(rt.cfg.clone()));
+        let generation = self.alloc_generation();
         self.channels.push(ChannelHandle {
             ssrc,
+            generation,
             cfg,
             runtime: Some(rt),
             status,
@@ -897,8 +920,10 @@ impl Radiod {
         }
         let status = Arc::new(Mutex::new(runtime.status(&fe)));
         let cfg = Arc::new(Mutex::new(runtime.cfg.clone()));
+        let generation = self.alloc_generation();
         self.channels.push(ChannelHandle {
             ssrc,
+            generation,
             cfg,
             runtime: Some(runtime),
             status,
@@ -923,6 +948,7 @@ impl Radiod {
         let handle = spawn_channel(
             runtime,
             self.bus.cursor(),
+            self.channels[index].generation,
             self.frontend.clone(),
             self.spec,
             self.cfg.blocktime,
@@ -946,13 +972,16 @@ impl Radiod {
     }
 
     fn reap_finished(&mut self) {
-        while let Ok(ChannelEvent::Finished { ssrc }) = self.finish_rx.try_recv() {
-            if let Some(i) = self.channels.iter().position(|c| c.ssrc == ssrc) {
-                let mut ch = self.channels.remove(i);
-                ch.cmd_tx = None;
-                if let Some(h) = ch.join.take() {
-                    let _ = h.join();
-                }
+        while let Ok(ChannelEvent::Finished { ssrc, generation }) = self.finish_rx.try_recv() {
+            // Match the generation too: the SSRC may already belong to a newer
+            // handle created after this worker was asked to exit.
+            let Some(i) = finished_channel_index(&self.channels, ssrc, generation) else {
+                continue;
+            };
+            let mut ch = self.channels.remove(i);
+            ch.cmd_tx = None;
+            if let Some(h) = ch.join.take() {
+                let _ = h.join();
             }
         }
     }
@@ -1448,6 +1477,53 @@ mod tests {
         let (addr, _) = resolve_status("239.1.2.3:0", false).unwrap();
         assert_eq!(addr.port(), DEFAULT_STAT_PORT);
     }
+
+    fn test_channel_handle(ssrc: u32, generation: u64) -> ChannelHandle {
+        ChannelHandle {
+            ssrc,
+            generation,
+            cfg: Arc::new(Mutex::new(ChannelConfig::default())),
+            runtime: None,
+            status: Arc::new(Mutex::new(ChannelStatus::default())),
+            cmd_tx: None,
+            join: None,
+        }
+    }
+
+    /// Channel generations are monotonic and nonzero.
+    #[test]
+    fn channel_generations_are_monotonic() {
+        let mut counter = 0;
+        assert_eq!(allocate_generation(&mut counter), 1);
+        assert_eq!(allocate_generation(&mut counter), 2);
+        assert_eq!(allocate_generation(&mut counter), 3);
+        counter = u64::MAX;
+        assert_eq!(allocate_generation(&mut counter), 1);
+    }
+
+    /// A delete/recreate reuses the SSRC, so the old worker's `Finished` event
+    /// must not reap the replacement handle.
+    #[test]
+    fn finished_event_reaps_only_the_matching_generation() {
+        let channels = vec![test_channel_handle(0x1234_5678, 2)];
+        assert_eq!(finished_channel_index(&channels, 0x1234_5678, 1), None);
+        assert_eq!(finished_channel_index(&channels, 0x1234_5678, 2), Some(0));
+        assert_eq!(finished_channel_index(&channels, 0x8765_4321, 2), None);
+
+        // The stale (generation 1) exit leaves the recreated channel alone.
+        let mut live = channels;
+        if let Some(i) = finished_channel_index(&live, 0x1234_5678, 1) {
+            live.remove(i);
+        }
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].generation, 2);
+
+        // The current generation's exit removes exactly that handle.
+        if let Some(i) = finished_channel_index(&live, 0x1234_5678, 2) {
+            live.remove(i);
+        }
+        assert!(live.is_empty());
+    }
 }
 
 fn dict_path(dict: &Dictionary, key: &str) -> Option<std::path::PathBuf> {
@@ -1486,6 +1562,25 @@ fn metadata_ttl(dict: &Dictionary) -> u8 {
         .and_then(parse_number)
         .map(|v| v.clamp(1.0, 255.0) as u8)
         .unwrap_or(1)
+}
+
+/// Advance a channel generation counter.  Generations are monotonic and never
+/// zero; after the (unreachable) `u64` wrap they restart at 1.
+fn allocate_generation(counter: &mut u64) -> u64 {
+    *counter = counter.wrapping_add(1);
+    if *counter == 0 {
+        *counter = 1;
+    }
+    *counter
+}
+
+/// Locate the handle owned by a `Finished` event.  Both the SSRC and the
+/// creation generation must match, so a stale worker exit never reaps a newer
+/// channel that reused the same SSRC.
+fn finished_channel_index(channels: &[ChannelHandle], ssrc: u32, generation: u64) -> Option<usize> {
+    channels
+        .iter()
+        .position(|c| c.owns_finished(ssrc, generation))
 }
 
 fn radiod_rtcp_enabled(dict: &Dictionary) -> bool {
