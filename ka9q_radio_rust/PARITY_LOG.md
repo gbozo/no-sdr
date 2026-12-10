@@ -65,6 +65,7 @@ Working rules for this pass:
 - `0860416` Opus encoder settings + DTX clock.
 - `5a60093` RDS region-2 AF and RT+ ODA.
 - `3e8d53b` frequency-less sections and dynamic defaults.
+- `1a609a9` RTP epoch from job number + static startup LO.
 
 ## Open items
 
@@ -88,7 +89,7 @@ Working rules for this pass:
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
    averaging clamps and full-span groups; it still reconstructs history from
    overlap-save blocks rather than a front-end raw-A/D ring.
-8. RTP starts with random seq/timestamp instead of C's job-number epoch;
-   static channels do not retune the LO at startup; real-input filter bin
-   selection near DC is the complex path; RDS remains in-process (no rdsd).
+8. Real-input filter bin selection near DC still uses the complex path;
+   RDS remains in-process (no standalone rdsd/wire status); RTP epoch and
+   static startup LO now match C.
 9. Tests: expand parity-focused coverage for config expansion and tools.
