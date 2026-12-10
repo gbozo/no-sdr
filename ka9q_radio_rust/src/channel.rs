@@ -515,6 +515,7 @@ pub struct ChannelRuntime {
     pub output_power: f32,
     pub silence: bool,
     was_silent: bool,
+    rtp_primed: bool,
     /// Audio waiting to fill an output packet (`chan->output.queue`).
     out_queue: Vec<f32>,
     queue_age: i32,
@@ -736,6 +737,7 @@ impl ChannelRuntime {
             output_power: f32::NAN,
             silence: true,
             was_silent: false,
+            rtp_primed: false,
             out_queue: Vec::new(),
             queue_age: 0,
             started: false,
@@ -796,6 +798,17 @@ impl ChannelRuntime {
 
     pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<Vec<f32>>> {
         self.input_samples = self.input_samples.wrapping_add(frame.block_len as u64);
+        if !self.rtp_primed {
+            let rate = if self.opus.is_some() {
+                self.opus_rate
+            } else {
+                self.audio_rate
+            };
+            let first = frame.jobnum.saturating_sub(1);
+            let ts = (first as f64 * self.blocktime * rate as f64).round() as u32;
+            self.rtp.prime(ts);
+            self.rtp_primed = true;
+        }
         // A zero RF frequency mutes the channel (modes.c/linear.c/fm.c).
         if self.cfg.freq == 0.0 || self.cfg.demod == DemodType::Idle {
             self.output_power = 0.0;

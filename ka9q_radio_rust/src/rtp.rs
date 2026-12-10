@@ -380,6 +380,17 @@ impl RtpSender {
     }
 
     /// Build a packet header + payload.  `samples` advances the timestamp.
+    /// Tie the first RTP timestamp to the front-end job number, as radio.c
+    /// does, instead of choosing a random initial timestamp.
+    pub fn prime(&mut self, timestamp: u32) {
+        self.init = true;
+        self.seq = 0;
+        self.timestamp = timestamp;
+        self.packets = 0;
+        self.bytes = 0;
+        self.marker = false;
+    }
+
     pub fn packet(&mut self, payload: &[u8], samples: u32, marker: bool, out: &mut Vec<u8>) {
         if !self.init {
             self.init = true;

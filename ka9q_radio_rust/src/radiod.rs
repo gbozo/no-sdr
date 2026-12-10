@@ -756,6 +756,21 @@ impl Radiod {
         if self.frontend_cfg.bias {
             let _ = source.set_bias_tee(true);
         }
+        // Static channels are started with set_freq() in radio.c; move the LO
+        // if the configured front-end frequency does not cover the first
+        // channel that needs it.
+        if !self.frontend.lock().unwrap().lock {
+            let half = source.sample_rate() * self.frontend_cfg.if_fraction as f64;
+            let current = self.frontend.lock().unwrap().frequency;
+            if let Some(ch) = self.channels.iter().find(|c| {
+                c.cfg.freq + (c.cfg.high as f64) > current + half
+                    || c.cfg.freq + (c.cfg.low as f64) < current - half
+            }) {
+                if let Ok(actual) = source.tune(ch.cfg.freq) {
+                    self.frontend.lock().unwrap().frequency = actual;
+                }
+            }
+        }
         // Sources that track their own gain (SoapySDR reports the device's
         // default) seed the status so scale_AD matches the hardware even when
         // the config only sets attenuation.
