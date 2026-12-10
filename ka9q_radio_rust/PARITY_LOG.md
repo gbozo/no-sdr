@@ -86,6 +86,8 @@ Working rules for this pass:
 - `42dbaea` control port/polls/stream edge fixes.
 - `3324e89` monitor raw payload encoding.
 - `6e885ab` adaptive AFSK clock recovery + analytic filter.
+- `481efe9` squelch-tail cadence + staggered all-channel polls.
+- `cef5346` dns=no destination/status resolution.
 
 ## Open items
 
@@ -113,6 +115,6 @@ Working rules for this pass:
    averaging clamps and full-span groups; it still reconstructs history from
    overlap-save blocks rather than a front-end raw-A/D ring.
 8. Real-input filter bin selection, RTP epoch, static startup LO, C control
-   port 5006, fresh poll responses and raw tool payloads now match C.
-   Squelch-tail flush packet cadence and full Avahi/static DNS remain.
+   port 5006, fresh poll responses, raw tool payloads and squelch-tail/poll
+   cadence now match C; full Avahi service publication remains.
 9. Tests: expand parity-focused coverage for config expansion and tools.
