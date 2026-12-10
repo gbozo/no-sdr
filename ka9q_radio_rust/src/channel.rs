@@ -79,6 +79,7 @@ pub enum ChannelCommand {
     SetUpdate(i32),
     SetMaxDelay(i32),
     SetFilter2(i32),
+    SetFilter2Kaiser(f32),
     SetOutputDest(SocketAddr),
     SetOptions(u64),
     ClearOptions(u64),
@@ -342,6 +343,10 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
                 poll_only = false;
                 cmds.push(ChannelCommand::SetFilter2(t.as_i32()));
             }
+            StatusType::FILTER2_KAISER_BETA => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetFilter2Kaiser(t.as_f32().abs()));
+            }
             StatusType::OUTPUT_DATA_DEST_SOCKET => {
                 poll_only = false;
                 if let Some(mut sa) = t.as_socket() {
@@ -600,7 +605,7 @@ impl ChannelRuntime {
                     cfg.filter2,
                     lower,
                     upper,
-                    cfg.kaiser_beta,
+                    cfg.filter2_kaiser_beta,
                     blocktime,
                     cfg.independent_sideband,
                 );
@@ -1423,6 +1428,10 @@ impl ChannelRuntime {
             }
             ChannelCommand::SetFilter2(v) => {
                 self.cfg.filter2 = v.clamp(0, 10);
+                return true;
+            }
+            ChannelCommand::SetFilter2Kaiser(v) => {
+                self.cfg.filter2_kaiser_beta = v;
                 return true;
             }
             ChannelCommand::SetLifetime(v) => {

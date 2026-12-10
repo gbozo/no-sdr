@@ -101,6 +101,8 @@ pub const CHANNEL_KEYS: &[&str] = &[
     "headroom",
     "high",
     "kaiser-beta",
+    "filter2-kaiser-beta",
+    "filter2-kaiser",
     "low",
     "mode",
     "mono",
@@ -209,6 +211,8 @@ pub struct ChannelConfig {
     pub high: f32,
     pub kaiser_beta: f32,
     pub filter2: i32,
+    /// Secondary filter Kaiser beta (`chan->filter2.kaiser_beta`).
+    pub filter2_kaiser_beta: f32,
     /// Enable two-input beamforming (`beam`).  The single-input fast
     /// convolution filter in this port does not consume the weights yet, but
     /// they are parsed and retained so presets behave like ka9q-radio.
@@ -302,6 +306,7 @@ impl Default for ChannelConfig {
             high: DEFAULT_HIGH,
             kaiser_beta: DEFAULT_KAISER_BETA,
             filter2: 0,
+            filter2_kaiser_beta: DEFAULT_KAISER_BETA,
             beam: false,
             a_amp: 1.0,
             a_phase: 0.0,
@@ -516,6 +521,13 @@ impl ChannelConfig {
         }
         if let Some(v) = sec.get("kaiser-beta").and_then(parse_number) {
             self.kaiser_beta = (v as f32).abs();
+        }
+        if let Some(v) = sec
+            .get("filter2-kaiser-beta")
+            .or_else(|| sec.get("filter2-kaiser"))
+            .and_then(parse_number)
+        {
+            self.filter2_kaiser_beta = (v as f32).abs();
         }
         if let Some(v) = sec.get("filter2").and_then(|s| s.parse::<i32>().ok()) {
             // modes.c ignores an out-of-range filter2 and keeps the old value.
