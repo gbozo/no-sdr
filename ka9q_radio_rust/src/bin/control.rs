@@ -53,6 +53,8 @@ enum Command {
     SpectrumAvg(u32),
     SpectrumOverlap(f32),
     Filter2(i32),
+    MaxDelay(i32),
+    Update(i32),
     Sweep(f64, f64, f64, f64),
     IndependentSideband(bool),
     Delete,
@@ -96,6 +98,8 @@ fn usage() {
            --spectrum-avg N      spectrum FFT averages\n\
            --spectrum-overlap F  spectrum overlap 0..0.95\n\
            --filter2 N           secondary filter blocking factor\n\
+           --maxdelay N          output queue maxdelay in blocks\n\
+           --update N            status interval in blocks\n\
            --sweep RATE DUR PERIOD START  linear/Doppler sweep\n\
            --isb ON|OFF          independent sideband\n\
            --lifetime BLOCKS     set dynamic channel lifetime\n\
@@ -224,6 +228,8 @@ fn main() {
                 args.command = Some(Command::SpectrumOverlap(need().parse().unwrap_or(0.0)))
             }
             "--filter2" => args.command = Some(Command::Filter2(need().parse().unwrap_or(0))),
+            "--maxdelay" => args.command = Some(Command::MaxDelay(need().parse().unwrap_or(0))),
+            "--update" => args.command = Some(Command::Update(need().parse().unwrap_or(0))),
             "--sweep" => {
                 args.command = Some(Command::Sweep(
                     need().parse().unwrap_or(0.0),
@@ -438,6 +444,8 @@ fn run(
                     Command::SpectrumAvg(v) => client.set_spectrum_avg(ssrc, *v)?,
                     Command::SpectrumOverlap(v) => client.set_spectrum_overlap(ssrc, *v)?,
                     Command::Filter2(v) => client.set_filter2(ssrc, *v)?,
+                    Command::MaxDelay(v) => client.set_maxdelay(ssrc, *v)?,
+                    Command::Update(v) => client.set_update(ssrc, *v)?,
                     Command::Sweep(r, d, p, s) => {
                         client.set_sweep(ssrc, Some(*r), Some(*d), Some(*p), Some(*s))?
                     }

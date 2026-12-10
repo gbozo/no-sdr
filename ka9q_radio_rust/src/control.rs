@@ -311,6 +311,18 @@ impl ControlClient {
         })
     }
 
+    pub fn set_maxdelay(&self, ssrc: u32, frames: i32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.int32(StatusType::MAXDELAY, frames.unsigned_abs().min(12));
+        })
+    }
+
+    pub fn set_update(&self, ssrc: u32, frames: i32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.int32(StatusType::STATUS_INTERVAL, frames.unsigned_abs());
+        })
+    }
+
     pub fn set_sweep(
         &self,
         ssrc: u32,
