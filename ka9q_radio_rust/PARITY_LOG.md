@@ -55,6 +55,7 @@ Working rules for this pass:
 - `5f603bc` spectrum negative-shift/averaging parity.
 - `75965f8` metadump polling, powers SSM, WAV auxi.
 - `df8d2a6` RDS EON variants and ODA registry.
+- `449a0bb` template sample-rate fallback + mono squelch silence.
 
 ## Open items
 
