@@ -208,8 +208,10 @@ impl Dictionary {
                 self.ensure_section(&current);
                 continue;
             }
-            let eq = line
-                .find('=')
+            let eq = [line.find('='), line.find(':')]
+                .into_iter()
+                .flatten()
+                .min()
                 .ok_or_else(|| Error::config(format!("line {}: expected key=value", lineno + 1)))?;
             let key = line[..eq].trim();
             if key.is_empty() {
