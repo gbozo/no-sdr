@@ -1,8 +1,11 @@
 //! `pcmrecord` — record RTP PCM/Opus streams to WAV, raw or Ogg Opus files.
 //!
 //! Opus streams are muxed losslessly into Ogg Opus by default (as in the C
-//! tool) using the exact RTP payloads; `--wav` forces the decoded 16-bit PCM
-//! fallback and `--raw` selects headerless output.  PCM streams are written
+//! tool) using the exact RTP payloads; RTP timestamp gaps and DTX pauses are
+//! filled with the standard Opus silence packets so the granule timeline (and
+//! therefore file duration and playback sync) survives packet loss.  `--wav`
+//! forces the decoded 16-bit PCM fallback and `--raw` selects headerless
+//! output.  PCM streams are written
 //! as WAV (16-bit by default; F32/F16 keep their native format), or — with
 //! `--raw` — as the exact RTP payload bytes for the advertised encoding
 //! (float, mu-law, A-law, S16BE/S16LE, ...).  F32 recordings use the C tool's
@@ -26,7 +29,9 @@ use ka9q_radio::audio::{WavSampleFormat, WavWriter};
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
 use ka9q_radio::netaudio::{gap_silence, AudioPacket, AudioStream, MAX_GAP_FRAMES};
-use ka9q_radio::oggopus::{opus_packet_samples, OggOpusOptions, OggOpusWriter};
+use ka9q_radio::oggopus::{
+    opus_gap_frames, opus_packet_samples, write_opus_silence, OggOpusOptions, OggOpusWriter,
+};
 use ka9q_radio::record::{
     choose_format, exec_substitute, payload_frame_bytes, payload_frames, segment_plan,
     sender_time_ns, ExecVars, RecordFormat,
@@ -404,6 +409,9 @@ struct Session {
     /// End of the most recently written audio, in Unix nanoseconds.  Used to
     /// align the next segment to a `--length` period.
     last_sender_ns: i64,
+    /// End timestamp of the last muxed Opus packet.  Used to reconstruct a
+    /// DTX/talkspurt gap that the RTP receiver suppresses at a marker bit.
+    rtp_end_timestamp: Option<u32>,
     raw_warned: bool,
     last_active: Instant,
 }
@@ -442,6 +450,7 @@ impl Session {
             remaining_frames: None,
             no_offset: false,
             last_sender_ns: sender_ns,
+            rtp_end_timestamp: None,
             raw_warned: false,
             last_active: Instant::now(),
         }
@@ -570,7 +579,8 @@ impl Session {
     }
 
     fn write(&mut self, pkt: &AudioPacket, opts: &Options, sender_ns: i64) -> io::Result<()> {
-        if self.sink.is_none() {
+        let first_packet = self.sink.is_none();
+        if first_packet {
             self.last_sender_ns = sender_ns;
             self.open(opts)?;
         }
@@ -585,15 +595,28 @@ impl Session {
         // packet's RTP timestamp already reflects the skipped samples.
         let (written, advance) = match self.format {
             RecordFormat::Ogg => {
-                // The RTP payload is a complete Opus packet.  RTP timestamp
-                // gaps cannot be represented without re-encoding silence, so
-                // a gap is simply absent from the Ogg timeline.
+                // RTP timestamp gaps and DTX pauses are padded with the same
+                // standard Opus silence packets as C `emit_opus_silence()`, so
+                // the Ogg granule timeline (and therefore the file duration
+                // and A/V sync) survives packet loss and squelch pauses.
                 match opus_packet_samples(&pkt.payload) {
                     Some(spp) => {
+                        // The first packet after opening a file starts a new
+                        // timeline; C re-initialises RTP state on an idle
+                        // timeout, so a long quiet period must not back-fill
+                        // the new recording with minutes of silence.
+                        let gap = if first_packet { 0 } else { self.opus_gap(pkt) };
+                        let mut silence = 0u64;
+                        if gap > 0 {
+                            if let Some(sink) = &mut self.sink {
+                                silence = sink.write_opus_silence(gap)? as u64;
+                            }
+                        }
                         if let Some(sink) = &mut self.sink {
                             sink.write_opus(&pkt.payload, spp)?;
                         }
-                        (spp as u64, spp as u64)
+                        self.rtp_end_timestamp = Some(pkt.timestamp.wrapping_add(spp));
+                        (silence + spp as u64, spp as u64)
                     }
                     None => (0, 0),
                 }
@@ -629,6 +652,21 @@ impl Session {
             self.rotate(opts)?;
         }
         Ok(())
+    }
+
+    /// Silence to insert before an Opus packet, bounded by the current
+    /// segment's remaining frame budget.
+    fn opus_gap(&self, pkt: &AudioPacket) -> u32 {
+        let gap = opus_gap_frames(
+            pkt.gap_samples,
+            pkt.rate,
+            pkt.timestamp,
+            self.rtp_end_timestamp,
+        );
+        match self.remaining_frames {
+            Some(remaining) => gap.min(remaining.min(u32::MAX as u64) as u32),
+            None => gap,
+        }
     }
 
     /// Write decoded PCM (WAV fallback, or Opus with `--wav --raw`),
@@ -704,19 +742,8 @@ impl Session {
             RecordFormat::Ogg => {
                 // Ogg Opus has no PCM silence; emit standard silence packets
                 // so the file still starts at the period boundary.
-                let mut left = frames;
-                for (samples, packet) in [
-                    (960u32, &[0xf8u8, 0xff, 0xfe][..]),
-                    (480, &[0xf0, 0xff, 0xfe][..]),
-                    (240, &[0xe8, 0xff, 0xfe][..]),
-                    (120, &[0xe0, 0xff, 0xfe][..]),
-                ] {
-                    while left >= samples as u64 {
-                        if let Some(sink) = &mut self.sink {
-                            sink.write_opus(packet, samples)?;
-                        }
-                        left -= samples as u64;
-                    }
+                if let Some(sink) = &mut self.sink {
+                    sink.write_opus_silence(frames.min(u32::MAX as u64) as u32)?;
                 }
             }
             RecordFormat::Wav => {
@@ -1013,6 +1040,18 @@ impl FileSink {
         }
     }
 
+    /// Write standard Opus silence packets for an RTP timestamp gap or DTX
+    /// pause.  Returns the number of 48 kHz samples emitted.
+    fn write_opus_silence(&mut self, samples: u32) -> io::Result<u32> {
+        match self {
+            FileSink::Ogg { writer } => write_opus_silence(writer, samples),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Opus silence requires an Ogg sink",
+            )),
+        }
+    }
+
     fn data_bytes(&self) -> u64 {
         match self {
             FileSink::Wav(w) => w.data_bytes(),
@@ -1053,6 +1092,7 @@ struct CatSink {
     out: Option<CatOut>,
     format: Option<RecordFormat>,
     started: bool,
+    rtp_end_timestamp: Option<u32>,
 }
 
 impl CatSink {
@@ -1063,6 +1103,7 @@ impl CatSink {
             out: None,
             format: None,
             started: false,
+            rtp_end_timestamp: None,
         }
     }
 
@@ -1137,9 +1178,23 @@ impl CatSink {
                 let Some(CatOut::Ogg(w)) = &mut self.out else {
                     return false;
                 };
+                let gap = if self.rtp_end_timestamp.is_none() {
+                    0
+                } else {
+                    opus_gap_frames(
+                        pkt.gap_samples,
+                        pkt.rate,
+                        pkt.timestamp,
+                        self.rtp_end_timestamp,
+                    )
+                };
+                if gap > 0 && write_opus_silence(w, gap).is_err() {
+                    return false;
+                }
                 if w.write_packet(&pkt.payload, spp).is_err() {
                     return false;
                 }
+                self.rtp_end_timestamp = Some(pkt.timestamp.wrapping_add(spp));
                 if opts.flush && w.flush().is_err() {
                     return false;
                 }
@@ -1301,4 +1356,176 @@ fn unique_path(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_output(name: &str) -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ka9q-pcmrecord-test-{}-{stamp}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    fn options(output: PathBuf) -> Options {
+        Options {
+            data: None,
+            section: None,
+            status_group: None,
+            iface: None,
+            rate: 48_000,
+            channels: 1,
+            directory: output.parent().unwrap().to_path_buf(),
+            output: Some(output),
+            to_stdout: false,
+            exec: None,
+            duration: None,
+            max_packets: None,
+            center_override: None,
+            ssrc_filter: None,
+            source_ip: None,
+            raw: false,
+            ogg: false,
+            wav: false,
+            subdirs: false,
+            jt: false,
+            prefix_source: false,
+            length: None,
+            max_size: None,
+            min_file_time: 0.0,
+            timeout: 20.0,
+            reacquire: false,
+            pad: false,
+            reset: false,
+            flush: false,
+            verbose: 0,
+        }
+    }
+
+    /// A 20 ms mono Opus packet (CELT fullband, single frame).
+    fn opus_packet(timestamp: u32, sequence: u16, gap: u32) -> AudioPacket {
+        AudioPacket {
+            source: "127.0.0.1:5004".parse().unwrap(),
+            ssrc: 0x1234_5678,
+            payload_type: 111,
+            sequence,
+            timestamp,
+            marker: false,
+            rate: 48_000,
+            channels: 1,
+            encoding: Encoding::Opus,
+            samples: Vec::new(),
+            payload_len: 3,
+            payload: vec![0xf8, 0xff, 0xfe],
+            gap_samples: gap,
+        }
+    }
+
+    /// Split an Ogg file into packets and return the last valid granule.
+    fn ogg_packets(data: &[u8]) -> (Vec<Vec<u8>>, u64) {
+        let mut packets = Vec::new();
+        let mut partial = Vec::new();
+        let mut last_granule = 0u64;
+        let mut pos = 0;
+        while pos + 27 <= data.len() {
+            assert_eq!(&data[pos..pos + 4], b"OggS");
+            let granule = u64::from_le_bytes(data[pos + 6..pos + 14].try_into().unwrap());
+            if granule != u64::MAX {
+                last_granule = granule;
+            }
+            let segments = data[pos + 26] as usize;
+            let mut payload = pos + 27 + segments;
+            for &lace in &data[pos + 27..pos + 27 + segments] {
+                let len = lace as usize;
+                partial.extend_from_slice(&data[payload..payload + len]);
+                payload += len;
+                if len < 255 {
+                    packets.push(std::mem::take(&mut partial));
+                }
+            }
+            pos = payload;
+        }
+        assert_eq!(pos, data.len(), "trailing bytes in Ogg file");
+        (packets, last_granule)
+    }
+
+    #[test]
+    fn ogg_timestamp_gap_is_padded_with_standard_silence() {
+        let path = temp_output("gap.opus");
+        let opts = options(path.clone());
+        let first = opus_packet(0, 1, 0);
+        let mut session = Session::new(&first, &opts, None, 0);
+        session.description = "test".into();
+        session.write(&first, &opts, 0).unwrap();
+        // Next packet starts 480 samples later than the first packet ended
+        // (960 + 480 = 1440).  The receiver reports the jump in gap_samples.
+        let second = opus_packet(1_440, 3, 480);
+        session.write(&second, &opts, 0).unwrap();
+        let frames = session.seg_frames;
+        session.close_segment(false, &opts).unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let (packets, granule) = ogg_packets(&data);
+        assert!(packets[0].starts_with(b"OpusHead"));
+        assert!(packets[1].starts_with(b"OpusTags"));
+        assert_eq!(packets[2], vec![0xf8, 0xff, 0xfe]);
+        // 480 missing samples are one 10 ms silence packet.
+        assert_eq!(packets[3], vec![0xf0, 0xff, 0xfe]);
+        assert_eq!(packets[4], vec![0xf8, 0xff, 0xfe]);
+        assert_eq!(packets.len(), 5);
+        assert_eq!(granule, 960 + 480 + 960);
+        assert_eq!(frames, 960 + 480 + 960);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A marker bit suppresses the receiver's `gap_samples`, but a timestamp
+    /// jump (DTX/talkspurt) must still be padded using the expected timestamp.
+    #[test]
+    fn ogg_marker_suppressed_dtx_gap_is_reconstructed() {
+        let path = temp_output("dtx.opus");
+        let opts = options(path.clone());
+        let first = opus_packet(0, 1, 0);
+        let mut session = Session::new(&first, &opts, None, 0);
+        session.write(&first, &opts, 0).unwrap();
+        // 1.5 s DTX pause: timestamp 72_960, marker set so gap_samples is 0.
+        let mut resumed = opus_packet(72_960, 2, 0);
+        resumed.marker = true;
+        session.write(&resumed, &opts, 0).unwrap();
+        session.close_segment(false, &opts).unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let (_, granule) = ogg_packets(&data);
+        assert_eq!(granule, 72_960 + 960);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Opening a session after a long idle period must not back-fill the new
+    /// file with silence for the time the recorder was not running.
+    #[test]
+    fn ogg_first_packet_does_not_pad_an_old_gap() {
+        let path = temp_output("fresh.opus");
+        let opts = options(path.clone());
+        let first = opus_packet(10_000_000, 1, 48_000);
+        let mut session = Session::new(&first, &opts, None, 0);
+        session.write(&first, &opts, 0).unwrap();
+        session.close_segment(false, &opts).unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let (packets, granule) = ogg_packets(&data);
+        assert_eq!(packets.len(), 3, "no silence packets expected");
+        assert_eq!(granule, 960);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 }

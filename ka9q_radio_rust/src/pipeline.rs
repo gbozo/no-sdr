@@ -447,8 +447,9 @@ pub struct ChannelRequest {
     /// When set, send a status packet back to this requester after applying.
     pub reply: Option<SocketAddr>,
     /// Staggered all-channel poll (`chan->status.global_timer` in radio.c):
-    /// reply with one status beacon on the global metadata group only, and
-    /// leave the tag, command counter and lifetime untouched.
+    /// reply with one status beacon on the global metadata group (and to
+    /// `reply` when set), and leave the tag, command counter and lifetime
+    /// untouched.
     pub global_poll: bool,
 }
 
@@ -868,7 +869,14 @@ fn status_destinations(
         }
     };
     if global_only {
+        // A staggered all-channel poll publishes on the metadata group and,
+        // when the requester is known, unicasts the same beacon back.  A tool
+        // configured with a unicast status address has no group listener, so
+        // the metadata copy alone would be invisible to it.
         push(metadata_addr);
+        if let Some(dst) = reply {
+            push(dst);
+        }
         return out;
     }
     // Periodic channel status belongs on the channel's data group:5006.
@@ -1033,7 +1041,13 @@ mod tests {
             status_destinations(Some(channel), configured, Some(channel), false),
             vec![channel, configured]
         );
-        // Staggered all-channel polls answer on the metadata group only.
+        // Staggered all-channel polls answer on the metadata group and, when
+        // the requester is known, also unicast to it.
+        let requester: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        assert_eq!(
+            status_destinations(Some(channel), configured, Some(requester), true),
+            vec![configured, requester]
+        );
         assert_eq!(
             status_destinations(Some(channel), configured, None, true),
             vec![configured]
@@ -1075,5 +1089,17 @@ mod tests {
             vec![global]
         );
         assert_eq!(status_destinations(None, global, None, true), vec![global]);
+        // A unicast all-channel requester is reached even though it is not
+        // listening on the metadata group.
+        let requester: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        assert_eq!(
+            status_destinations(Some(global), global, Some(requester), true),
+            vec![global, requester]
+        );
+        // A requester that is the metadata group itself is not sent twice.
+        assert_eq!(
+            status_destinations(None, global, Some(global), true),
+            vec![global]
+        );
     }
 }

@@ -558,6 +558,13 @@ fn run_legacy(args: LegacyArgs) -> Result<(), String> {
             DEFAULT_MCAST_PORT,
         ),
     };
+    // A unicast status address has no multicast group to join and may share
+    // the status port with radiod and other listeners (SO_REUSEPORT makes
+    // delivery to a passive socket a coin toss).  Poll the control group
+    // instead, which gives deterministic unicast replies.
+    if !group.ip().is_multicast() {
+        return run_legacy_polling(&args);
+    }
     let local = |port| {
         SocketAddr::new(
             match group {
@@ -591,13 +598,7 @@ fn run_legacy(args: LegacyArgs) -> Result<(), String> {
         let _ = set_multicast_all(r.socket(), false);
         let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
     }
-    let mut out: Box<dyn Write> = match &args.csv {
-        Some(path) => match File::create(path) {
-            Ok(f) => Box::new(BufWriter::new(f)),
-            Err(e) => return Err(format!("{path}: {e}")),
-        },
-        None => Box::new(std::io::stdout()),
-    };
+    let mut out = legacy_csv(&args)?;
     let _ = writeln!(
         out,
         "gps_ns,ssrc,freq_mhz,bb_power_db,n0_db,output_db,if_power_db,snr_db"
@@ -619,26 +620,75 @@ fn run_legacy(args: LegacyArgs) -> Result<(), String> {
                 let mut ch = ChannelStatus::default();
                 let _ = decode_status(&buf[..n], &mut frontend, &mut ch);
                 if ch.ssrc != 0 {
-                    let snr = ka9q_radio::control::channel_snr(&ch);
-                    let _ = writeln!(
-                        out,
-                        "{},{:08x},{:.6},{:.2},{:.2},{:.2},{:.2},{:.2}",
-                        if ch.clocktime != 0 {
-                            ch.clocktime as u64
-                        } else {
-                            gps_time_ns()
-                        },
-                        ch.ssrc,
-                        ch.tune_freq / 1e6,
-                        power2dB(ch.bb_power),
-                        power2dB(ch.n0),
-                        power2dB(ch.output_level),
-                        power2dB(frontend.if_power),
-                        snr
-                    );
+                    write_legacy_row(&mut out, &ch, &frontend);
                     let _ = out.flush();
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn legacy_csv(args: &LegacyArgs) -> Result<Box<dyn Write>, String> {
+    Ok(match &args.csv {
+        Some(path) => match File::create(path) {
+            Ok(f) => Box::new(BufWriter::new(f)),
+            Err(e) => return Err(format!("{path}: {e}")),
+        },
+        None => Box::new(std::io::stdout()),
+    })
+}
+
+fn write_legacy_row(out: &mut dyn Write, ch: &ChannelStatus, frontend: &FrontendStatus) {
+    let snr = ka9q_radio::control::channel_snr(ch);
+    let _ = writeln!(
+        out,
+        "{},{:08x},{:.6},{:.2},{:.2},{:.2},{:.2},{:.2}",
+        if ch.clocktime != 0 {
+            ch.clocktime as u64
+        } else {
+            gps_time_ns()
+        },
+        ch.ssrc,
+        ch.tune_freq / 1e6,
+        power2dB(ch.bb_power),
+        power2dB(ch.n0),
+        power2dB(ch.output_level),
+        power2dB(frontend.if_power),
+        snr
+    );
+}
+
+/// Poll-driven replacement for the passive status logger on a unicast status
+/// address.  radiod replies to the requester's command socket, so this works
+/// alongside other listeners on the same status port.
+fn run_legacy_polling(args: &LegacyArgs) -> Result<(), String> {
+    let mut client =
+        ka9q_radio::control::ControlClient::connect(&args.status, args.iface.as_deref())
+            .map_err(|e| format!("{e}"))?;
+    let mut out = legacy_csv(args)?;
+    let _ = writeln!(
+        out,
+        "gps_ns,ssrc,freq_mhz,bb_power_db,n0_db,output_db,if_power_db,snr_db"
+    );
+    let start = Instant::now();
+    loop {
+        if let Some(d) = args.duration {
+            if d > 0.0 && start.elapsed().as_secs_f64() >= d {
+                break;
+            }
+        }
+        client.poll_all(0).map_err(|e| format!("{e}"))?;
+        // One row per channel per poll: the reply and a periodic beacon may
+        // both arrive inside the same window.
+        let mut seen = std::collections::HashSet::new();
+        for ev in client.wait(Duration::from_millis(800)) {
+            let Some(ch) = &ev.channel else { continue };
+            if !seen.insert(ch.ssrc) {
+                continue;
+            }
+            write_legacy_row(&mut out, ch, &ev.frontend);
+            let _ = out.flush();
         }
     }
     Ok(())

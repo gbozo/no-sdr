@@ -330,6 +330,7 @@ fn discover_channel(client: &mut ControlClient, args: &Args) -> Result<Option<u3
     if let Some(s) = args.ssrc {
         return Ok(Some(s));
     }
+    client.poll_frontend()?;
     client.poll_all(args.tag)?;
     let _ = client.wait(Duration::from_millis(800));
     match select_channel(&client.channels, args.section.as_deref(), args.section_data) {
@@ -435,6 +436,7 @@ fn run(
     interactive: bool,
 ) -> Result<()> {
     if matches!(args.command, Some(Command::List)) {
+        client.poll_frontend()?;
         client.poll_all(args.tag)?;
         let _ = client.wait(Duration::from_millis(800));
         print_frontend(&client.frontend);
@@ -474,6 +476,7 @@ fn run(
     if let Some(cmd) = &args.command {
         match cmd {
             Command::Status => {
+                client.poll_frontend()?;
                 client.poll_all(args.tag)?;
                 let _ = client.wait(Duration::from_millis(800));
                 print_frontend(&client.frontend);
@@ -535,11 +538,13 @@ fn run(
     }
 
     if args.watch {
+        client.poll_frontend()?;
         client.poll_all(args.tag)?;
         loop {
             for ev in client.wait(Duration::from_millis(1000)) {
                 print_event(&ev, args.verbose);
             }
+            client.poll_frontend()?;
             client.poll_all(args.tag)?;
         }
     }

@@ -82,6 +82,10 @@ struct ChannelHandle {
 /// (i >> 2) + 1`, four channels per pass) waiting to be handed to workers.
 struct StaggeredPoll {
     tag: u64,
+    /// Client that asked for the poll.  Its status replies are unicast back to
+    /// this address as well as published on the metadata group, so a tool
+    /// pointed at a unicast status address (`-s 127.0.0.1`) still sees them.
+    requester: Option<SocketAddr>,
     pending: VecDeque<u32>,
 }
 
@@ -98,10 +102,17 @@ impl PollScheduler {
     /// Channels answered per pass (`radio_status.c` uses `i >> 2`).
     const GROUP: usize = 4;
 
-    fn schedule(&mut self, tag: u64, ssrcs: impl IntoIterator<Item = u32>, now: Instant) {
+    fn schedule(
+        &mut self,
+        tag: u64,
+        requester: Option<SocketAddr>,
+        ssrcs: impl IntoIterator<Item = u32>,
+        now: Instant,
+    ) {
         self.queue.clear();
         self.queue.push_back(StaggeredPoll {
             tag,
+            requester,
             pending: ssrcs.into_iter().collect(),
         });
         self.next_at = Some(now);
@@ -112,8 +123,8 @@ impl PollScheduler {
         self.next_at.map(|t| t.saturating_duration_since(now))
     }
 
-    /// Take the next group of `(ssrc, tag)` requests that are due now.
-    fn due(&mut self, now: Instant, blocktime: Duration) -> Vec<(u32, u64)> {
+    /// Take the next group of `(ssrc, tag, requester)` requests that are due.
+    fn due(&mut self, now: Instant, blocktime: Duration) -> Vec<(u32, u64, Option<SocketAddr>)> {
         let Some(at) = self.next_at else {
             return Vec::new();
         };
@@ -124,7 +135,7 @@ impl PollScheduler {
         if let Some(poll) = self.queue.front_mut() {
             for _ in 0..Self::GROUP {
                 match poll.pending.pop_front() {
-                    Some(ssrc) => out.push((ssrc, poll.tag)),
+                    Some(ssrc) => out.push((ssrc, poll.tag, poll.requester)),
                     None => break,
                 }
             }
@@ -701,15 +712,25 @@ impl Radiod {
             // Polls are serviced by the channel workers so they produce fresh
             // spectrum/audio status and refresh the lifetime timer, as C does.
             match pkt.ssrc {
-                0 => self.send_frontend_status(None),
+                0 => {
+                    // Answer the requester directly as well as on the metadata
+                    // group: a tool using a unicast status address never sees
+                    // the group copy.
+                    self.send_frontend_status(None);
+                    self.send_frontend_status(Some(pkt.source));
+                }
                 0xffff_ffff => {
                     // radio_status.c staggers all-channel polls: `global_timer
                     // = (i >> 2) + 1`, i.e. four channels per pass, so a poll
                     // cannot produce a burst of status packets.  The workers
-                    // answer on the global metadata group only, and a poll does
-                    // not restart the self-destruct timers.
+                    // answer on the global metadata group and unicast to the
+                    // requester, and a poll does not restart the self-destruct
+                    // timers.
+                    self.send_frontend_status(None);
+                    self.send_frontend_status(Some(pkt.source));
                     let ssrcs: Vec<u32> = self.channels.iter().map(|c| c.ssrc).collect();
-                    self.polls.schedule(pkt.tag, ssrcs, Instant::now());
+                    self.polls
+                        .schedule(pkt.tag, Some(pkt.source), ssrcs, Instant::now());
                 }
                 ssrc => {
                     if !self.channels.iter().any(|c| c.ssrc == ssrc) {
@@ -798,13 +819,13 @@ impl Radiod {
     /// status when the countdown expires).
     fn service_staggered_polls(&mut self) {
         let blocktime = Duration::from_secs_f64(self.cfg.blocktime.max(1e-3));
-        for (ssrc, tag) in self.polls.due(Instant::now(), blocktime) {
+        for (ssrc, tag, requester) in self.polls.due(Instant::now(), blocktime) {
             if let Some(ch) = self.channels.iter().find(|c| c.ssrc == ssrc) {
                 if let Some(tx) = &ch.cmd_tx {
                     let _ = tx.send(ChannelRequest {
                         tag,
                         commands: Vec::new(),
-                        reply: None,
+                        reply: requester,
                         global_poll: true,
                     });
                 }
@@ -1314,18 +1335,38 @@ mod tests {
         let mut polls = PollScheduler::default();
         let now = Instant::now();
         let blocktime = Duration::from_millis(20);
-        polls.schedule(0xabc, 1..=10u32, now);
+        let requester: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        polls.schedule(0xabc, Some(requester), 1..=10u32, now);
 
         let first = polls.due(now, blocktime);
-        assert_eq!(first, vec![(1, 0xabc), (2, 0xabc), (3, 0xabc), (4, 0xabc)]);
+        assert_eq!(
+            first,
+            vec![
+                (1, 0xabc, Some(requester)),
+                (2, 0xabc, Some(requester)),
+                (3, 0xabc, Some(requester)),
+                (4, 0xabc, Some(requester))
+            ]
+        );
         // The next group waits one block time.
         assert!(polls
             .due(now + Duration::from_millis(5), blocktime)
             .is_empty());
         let second = polls.due(now + blocktime, blocktime);
-        assert_eq!(second, vec![(5, 0xabc), (6, 0xabc), (7, 0xabc), (8, 0xabc)]);
+        assert_eq!(
+            second,
+            vec![
+                (5, 0xabc, Some(requester)),
+                (6, 0xabc, Some(requester)),
+                (7, 0xabc, Some(requester)),
+                (8, 0xabc, Some(requester))
+            ]
+        );
         let third = polls.due(now + blocktime * 2, blocktime);
-        assert_eq!(third, vec![(9, 0xabc), (10, 0xabc)]);
+        assert_eq!(
+            third,
+            vec![(9, 0xabc, Some(requester)), (10, 0xabc, Some(requester))]
+        );
         assert!(polls.is_empty());
         assert!(polls.due(now + blocktime * 3, blocktime).is_empty());
     }
@@ -1336,11 +1377,11 @@ mod tests {
     fn newer_all_channel_poll_replaces_the_pending_one() {
         let mut polls = PollScheduler::default();
         let now = Instant::now();
-        polls.schedule(1, [1u32, 2, 3], now);
-        polls.schedule(2, [4u32, 5], now);
+        polls.schedule(1, None, [1u32, 2, 3], now);
+        polls.schedule(2, None, [4u32, 5], now);
         assert_eq!(
             polls.due(now, Duration::from_millis(20)),
-            vec![(4, 2), (5, 2)]
+            vec![(4, 2, None), (5, 2, None)]
         );
         assert!(polls.is_empty());
     }
@@ -1351,7 +1392,7 @@ mod tests {
     fn empty_channel_list_completes_immediately() {
         let mut polls = PollScheduler::default();
         let now = Instant::now();
-        polls.schedule(9, Vec::<u32>::new(), now);
+        polls.schedule(9, None, Vec::<u32>::new(), now);
         assert!(polls.due(now, Duration::from_millis(20)).is_empty());
         assert!(polls.is_empty());
         assert!(polls.next_delay(now).is_none());

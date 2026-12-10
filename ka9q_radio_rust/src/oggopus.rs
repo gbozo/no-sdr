@@ -76,6 +76,94 @@ fn opus_config_samples(config: u8) -> u32 {
     }
 }
 
+/// Standard Opus silence packets, in ascending duration.
+///
+/// These are the exact packets `pcmrecord.c` writes for RTP timestamp gaps and
+/// DTX (`OpusSilence25` through `OpusSilence60`): CELT fullband, code 0 for
+/// 2.5–20 ms and code 1/3 for 40/60 ms.  The durations are in 48 kHz samples
+/// per channel.
+pub const OPUS_SILENCE_PACKETS: [(u32, &[u8]); 6] = [
+    (120, &[0xe0, 0xff, 0xfe]),                                // 2.5 ms
+    (240, &[0xe8, 0xff, 0xfe]),                                // 5 ms
+    (480, &[0xf0, 0xff, 0xfe]),                                // 10 ms
+    (960, &[0xf8, 0xff, 0xfe]),                                // 20 ms
+    (1920, &[0xf9, 0xff, 0xfe, 0xff, 0xfe]),                   // 40 ms (2 x 20 ms)
+    (2880, &[0xfb, 0x03, 0xff, 0xfe, 0xff, 0xfe, 0xff, 0xfe]), // 60 ms (3 x 20 ms)
+];
+
+/// Largest silence packet that fits in `samples`, mirroring C
+/// `emit_opus_silence()`.  A remainder shorter than 2.5 ms still emits a
+/// 2.5 ms packet, so the padding may overshoot the requested duration by up
+/// to 119 samples (as the C tool does).
+pub fn opus_silence_packet(samples: u32) -> (u32, &'static [u8]) {
+    for &(duration, packet) in OPUS_SILENCE_PACKETS.iter().rev() {
+        if samples >= duration {
+            return (duration, packet);
+        }
+    }
+    OPUS_SILENCE_PACKETS[0]
+}
+
+/// Upper bound on silence inserted for one RTP timestamp gap.  A corrupt or
+/// wildly discontinuous timestamp must not turn a recording into hours of
+/// silence; DTX pauses are normally seconds, not minutes.
+pub const MAX_OPUS_GAP_SAMPLES: u32 = 48_000 * 300;
+
+/// Convert an RTP timestamp gap at `rate` Hz into 48 kHz Opus samples.
+pub fn gap_to_opus_samples(gap: u32, rate: u32) -> u32 {
+    if gap == 0 {
+        return 0;
+    }
+    let rate = if rate == 0 { 48_000 } else { rate };
+    if rate == 48_000 {
+        return gap;
+    }
+    let scaled = (gap as u64 * 48_000 + rate as u64 / 2) / rate as u64;
+    scaled.min(u32::MAX as u64) as u32
+}
+
+/// Silence samples to insert before a packet when muxing into Ogg Opus.
+///
+/// `announced` is the RTP timestamp jump reported by the receiver, which is
+/// suppressed at marker bits.  `expected_end` is the timestamp the previous
+/// packet implied, so a DTX/talkspurt marker still leaves a hole that the
+/// recording must fill to keep its duration and synchronisation.
+pub fn opus_gap_frames(
+    announced: u32,
+    rate: u32,
+    timestamp: u32,
+    expected_end: Option<u32>,
+) -> u32 {
+    let from_receiver = gap_to_opus_samples(announced, rate);
+    let from_timestamps = expected_end
+        .and_then(|end| {
+            let step = timestamp.wrapping_sub(end) as i32;
+            (step > 0).then_some(step as u32)
+        })
+        .map(|step| gap_to_opus_samples(step, 48_000))
+        .unwrap_or(0);
+    from_receiver.max(from_timestamps).min(MAX_OPUS_GAP_SAMPLES)
+}
+
+/// Write `samples` of standard Opus silence into an Ogg Opus stream.
+///
+/// Returns the number of 48 kHz samples actually emitted (the last packet may
+/// overshoot by less than 2.5 ms, exactly like `emit_opus_silence()`).
+pub fn write_opus_silence<W: Write>(
+    writer: &mut OggOpusWriter<W>,
+    samples: u32,
+) -> io::Result<u32> {
+    let mut left = samples;
+    let mut written = 0u32;
+    while left > 0 {
+        let (duration, packet) = opus_silence_packet(left);
+        writer.write_packet(packet, duration)?;
+        written = written.saturating_add(duration);
+        left = left.saturating_sub(duration);
+    }
+    Ok(written)
+}
+
 /// Number of decoded 48 kHz samples per channel represented by one Opus
 /// packet (RFC 6716 §3.1).  Returns `None` for an empty or malformed packet.
 pub fn opus_packet_samples(packet: &[u8]) -> Option<u32> {
@@ -391,6 +479,96 @@ mod tests {
         assert_eq!(opus_packet_channels(&[8 << 3]), Some(1));
         assert_eq!(opus_packet_channels(&[(8 << 3) | 0x04]), Some(2));
         assert_eq!(opus_packet_channels(&[]), None);
+    }
+
+    #[test]
+    fn silence_packets_have_the_standard_durations() {
+        for &(samples, packet) in &OPUS_SILENCE_PACKETS {
+            assert_eq!(
+                opus_packet_samples(packet),
+                Some(samples),
+                "silence packet {packet:02x?} duration"
+            );
+            // Every packet is mono CELT, matching the C constants.
+            assert_eq!(opus_packet_channels(packet), Some(1));
+        }
+        assert_eq!(
+            OPUS_SILENCE_PACKETS
+                .iter()
+                .map(|(s, _)| *s)
+                .collect::<Vec<_>>(),
+            vec![120, 240, 480, 960, 1920, 2880]
+        );
+    }
+
+    #[test]
+    fn silence_choice_matches_emit_opus_silence() {
+        let pick = |samples| opus_silence_packet(samples);
+        assert_eq!(pick(1).0, 120);
+        assert_eq!(pick(119).0, 120);
+        assert_eq!(pick(120).0, 120);
+        assert_eq!(pick(239).0, 120);
+        assert_eq!(pick(240).0, 240);
+        assert_eq!(pick(479).0, 240);
+        assert_eq!(pick(480).0, 480);
+        assert_eq!(pick(959).0, 480);
+        assert_eq!(pick(960).0, 960);
+        assert_eq!(pick(1919).0, 960);
+        assert_eq!(pick(1920).0, 1920);
+        assert_eq!(pick(2879).0, 1920);
+        assert_eq!(pick(2880).0, 2880);
+        assert_eq!(pick(100_000).0, 2880);
+    }
+
+    #[test]
+    fn gap_conversion_uses_48k_opus_clock() {
+        assert_eq!(gap_to_opus_samples(0, 48_000), 0);
+        assert_eq!(gap_to_opus_samples(960, 48_000), 960);
+        assert_eq!(gap_to_opus_samples(480, 24_000), 960);
+        assert_eq!(gap_to_opus_samples(240, 12_000), 960);
+        // A marker suppresses the receiver's jump, but the expected timestamp
+        // still reconstructs the DTX hole.
+        assert_eq!(opus_gap_frames(0, 48_000, 10_000, Some(9_040)), 960);
+        assert_eq!(opus_gap_frames(960, 48_000, 10_000, Some(10_000)), 960);
+        assert_eq!(opus_gap_frames(0, 48_000, 10_000, Some(11_000)), 0);
+        // Pathological jumps are capped.
+        assert_eq!(
+            opus_gap_frames(u32::MAX, 48_000, 0, None),
+            MAX_OPUS_GAP_SAMPLES
+        );
+    }
+
+    #[test]
+    fn silence_padding_advances_granules() {
+        let mut writer = OggOpusWriter::new(Vec::new(), options(0x42, 1)).unwrap();
+        writer.write_packet(&[9 << 3, 1, 2, 3], 960).unwrap();
+        // 2400 samples = 40 ms + 10 ms, no overshoot.
+        let written = write_opus_silence(&mut writer, 2400).unwrap();
+        assert_eq!(written, 2400);
+        writer.write_packet(&[9 << 3, 4, 5, 6], 960).unwrap();
+        assert_eq!(writer.total_samples(), 4320);
+        let data = writer.finish().unwrap();
+        let pages = pages(&data);
+        let last_audio = pages.iter().rev().find(|p| granule(p) != u64::MAX).unwrap();
+        assert_eq!(granule(last_audio), 4320);
+        let packets = packets(&pages);
+        assert_eq!(&packets[2], &[9 << 3, 1, 2, 3]);
+        assert_eq!(&packets[3], OPUS_SILENCE_PACKETS[4].1);
+        assert_eq!(&packets[4], OPUS_SILENCE_PACKETS[2].1);
+        assert_eq!(&packets[5], &[9 << 3, 4, 5, 6]);
+    }
+
+    /// 2.5 ms remainder overshoots like C, and the granules reflect the
+    /// samples actually written.
+    #[test]
+    fn silence_padding_overshoots_short_remainders() {
+        let mut writer = OggOpusWriter::new(Vec::new(), options(0x43, 1)).unwrap();
+        writer.write_packet(&[8 << 3], 960).unwrap();
+        assert_eq!(write_opus_silence(&mut writer, 1_000).unwrap(), 1_080);
+        let data = writer.finish().unwrap();
+        let pages = pages(&data);
+        let last_audio = pages.iter().rev().find(|p| granule(p) != u64::MAX).unwrap();
+        assert_eq!(granule(last_audio), 2_040);
     }
 
     fn pages(data: &[u8]) -> Vec<&[u8]> {

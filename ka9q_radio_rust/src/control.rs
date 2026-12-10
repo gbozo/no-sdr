@@ -789,4 +789,74 @@ mod tests {
             [crate::channel::ChannelCommand::SetLifetime(1)]
         ));
     }
+
+    /// A unicast status address (`control -s 127.0.0.1`) has no multicast
+    /// group to listen on; the poll reply must come back on the command
+    /// socket, which is the source address radiod sees in the poll.
+    #[test]
+    fn unicast_poll_reply_arrives_on_the_command_socket() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = ControlClient::connect(&addr.to_string(), None).unwrap();
+        client.poll_all(0x1234).unwrap();
+
+        let mut buf = [0u8; PKTSIZE];
+        let (n, requester) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(buf[0], PacketType::Command as u8);
+        let poll = crate::channel::decode_commands(&buf[1..n], requester);
+        assert_eq!(poll.ssrc, u32::MAX);
+        assert_eq!(poll.tag, 0x1234);
+        assert!(poll.is_poll);
+
+        let frontend = FrontendStatus::default();
+        let mut channel = ChannelStatus::default();
+        channel.ssrc = 0x00ab_cdef;
+        channel.tune_freq = 14_074_000.0;
+        let reply = crate::status::encode_channel_status(&frontend, &channel);
+        server.send_to(&reply, requester).unwrap();
+
+        let events = client.wait(Duration::from_millis(500));
+        assert!(
+            events.iter().any(|e| e.ssrc == 0x00ab_cdef),
+            "unicast status reply was not decoded: {events:?}"
+        );
+        assert_eq!(
+            client.channels.get(&0x00ab_cdef).map(|c| c.tune_freq),
+            Some(14_074_000.0)
+        );
+    }
+
+    /// `control --list` now also polls the front end; its unicast reply is
+    /// decoded from the command socket like any channel reply.
+    #[test]
+    fn unicast_frontend_poll_reply_updates_frontend() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut client = ControlClient::connect(&addr.to_string(), None).unwrap();
+        client.poll_frontend().unwrap();
+
+        let mut buf = [0u8; PKTSIZE];
+        let (n, requester) = server.recv_from(&mut buf).unwrap();
+        let poll = crate::channel::decode_commands(&buf[1..n], requester);
+        assert_eq!(poll.ssrc, 0);
+        assert!(poll.is_poll);
+
+        let mut frontend = FrontendStatus::default();
+        frontend.frequency = 100_100_000.0;
+        frontend.samprate = 2_400_000.0;
+        frontend.description = "loopback".into();
+        let reply = crate::status::encode_frontend_status(&frontend);
+        server.send_to(&reply, requester).unwrap();
+
+        let events = client.wait(Duration::from_millis(300));
+        assert!(!events.is_empty());
+        assert_eq!(client.frontend.frequency, 100_100_000.0);
+        assert_eq!(client.frontend.description, "loopback");
+    }
 }
