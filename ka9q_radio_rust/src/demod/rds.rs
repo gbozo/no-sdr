@@ -12,9 +12,16 @@
 //! expire when they are no longer refreshed, either by RDS group count or,
 //! when a wall-clock source is injected, by elapsed time.  RadioText Plus
 //! (RT+) tags are decoded from their ODA group and can be resolved against
-//! the current RadioText message, and the basic Alert-C fields of TMC group
-//! 8A are decoded (event, location, extent, direction, diversion and
-//! duration/persistence) with multi-group optional-content framing.
+//! the current RadioText message, and the Alert-C fields of TMC group 8A are
+//! decoded (event, location, extent, direction, diversion and
+//! duration/persistence) with multi-group optional-content framing.  TMC
+//! system information from the 3A ODA registration (LTN, service ID, scope,
+//! LTCC/LTECC), tuning information carried in 8A (service-provider name and
+//! other networks), encryption administration groups and the conditional
+//! access state are tracked as well.  Event codes from a built-in ISO 14819-2
+//! subset resolve to descriptions, urgency and update classes, optional-content
+//! labels resolve to human-readable values, and location codes classify as
+//! points, special values or references to another location table.
 //!
 //! Group sync follows the block offset words rather than assuming a group
 //! always starts at block A.  Every block is checked individually, short
@@ -65,6 +72,18 @@ const MAX_TMC_GROUPS: usize = 5;
 pub const ODA_RT_PLUS: u16 = 0x4bd7;
 /// Open Data Application identification for RDS-TMC (Alert-C).
 pub const ODA_TMC: u16 = 0xcd46;
+/// ALERT-C null event, used with location [`TMC_LOCATION_NONE`].
+pub const TMC_EVENT_NULL: u16 = 2047;
+/// ALERT-C location code meaning "no location".
+pub const TMC_LOCATION_NONE: u16 = 0xffff;
+/// ALERT-C location code addressing every location ("all locations").
+pub const TMC_LOCATION_EVERYBODY: u16 = 0xfffd;
+/// ALERT-C location code for a silent message.
+pub const TMC_LOCATION_SILENT: u16 = 0xfffe;
+/// Highest ordinary location code in one location table (ISO 14819-3).
+pub const TMC_LOCATION_MAX_POINT: u16 = 63_487;
+/// Top six bits set mark a reference to another location table.
+const TMC_LOCATION_FOREIGN_MASK: u16 = 0xfc00;
 
 /// Generator polynomial x^10 + x^8 + x^7 + x^5 + x^4 + x^3 + 1.
 const POLY: u32 = 0x5B9;
@@ -260,6 +279,9 @@ pub struct RdsData {
     /// Optional-content fields from the most recently completed TMC
     /// multi-group message.
     pub tmc_fields: Vec<TmcField>,
+    /// TMC service/system information collected from 3A, 8A tuning and
+    /// encryption administration groups.
+    pub tmc_system: Option<TmcSystemInfo>,
     pub synced: bool,
     pub clock: Option<RdsClock>,
     pub last_group: Option<u8>,
@@ -465,9 +487,35 @@ impl RdsData {
             .and_then(|element| element.text)
     }
 
+    /// RT+ control bits from the 3A registration, when RT+ is registered.
+    pub fn rt_plus_registration(&self) -> Option<RtPlusRegistration> {
+        self.oda
+            .iter()
+            .find_map(|entry| entry.rt_plus_registration())
+    }
+
     /// TMC application registered on group 8A, if any.
     pub fn tmc_app(&self) -> Option<u16> {
         self.oda_app_for(GROUP_8A)
+    }
+
+    /// TMC service information collected from 3A and tuning groups.
+    pub fn tmc_system_info(&self) -> Option<&TmcSystemInfo> {
+        self.tmc_system.as_ref()
+    }
+
+    /// Location table number the current TMC service refers to.  When the
+    /// service announced encrypted locations, the pre-encryption table number
+    /// from the encryption administration group is preferred.
+    pub fn tmc_location_table(&self) -> Option<u8> {
+        self.tmc_system.as_ref()?.effective_location_table()
+    }
+
+    /// Resolve the TMC location table country from LTCC/LTECC, falling back
+    /// to the station's PI country symbol and ECC.
+    pub fn tmc_country_code(&self) -> Option<&'static str> {
+        let system = self.tmc_system.as_ref()?;
+        system.country_code((self.pi >> 12) as u8, self.ecc)
     }
 }
 
@@ -545,6 +593,31 @@ impl OdaEntry {
     pub fn is_rt_plus(&self) -> bool {
         self.app_id == ODA_RT_PLUS
     }
+
+    /// Decode the RT+ control bits carried in the 3A message field.
+    pub fn rt_plus_registration(&self) -> Option<RtPlusRegistration> {
+        self.is_rt_plus().then_some(RtPlusRegistration {
+            ert: self.message & 0x2000 != 0,
+            cb: self.message & 0x1000 != 0,
+            server_control_bits: ((self.message >> 8) & 0x0f) as u8,
+            template_number: (self.message & 0xff) as u8,
+        })
+    }
+}
+
+/// RT+ control bits carried in the message field of a 3A registration
+/// (RDS Forum R06/040).  The tags themselves always arrive in a version-A
+/// group; the 3A bits announce related features.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtPlusRegistration {
+    /// Enhanced RadioText (eRT) is available alongside RT+.
+    pub ert: bool,
+    /// cB control bit as transmitted.
+    pub cb: bool,
+    /// Four server control bits used to distinguish programmes sharing a PI.
+    pub server_control_bits: u8,
+    /// RT+ template number.
+    pub template_number: u8,
 }
 
 /// Generic view of the application data carried by an ODA-assigned group.
@@ -872,8 +945,15 @@ pub struct TmcMessage {
     pub extent: u8,
     /// 11-bit ALERT-C event code (ISO 14819-2).
     pub event: u16,
-    /// 16-bit location code (ISO 14819-3).
+    /// 16-bit location code (ISO 14819-3).  When
+    /// [`TmcMessage::location_encrypted`] is true this is the encrypted value
+    /// as transmitted; the event fields are still in the clear.
     pub location: u16,
+    /// True when the service announced conditional access (LTN 0 in the TMC
+    /// system information) and the location code has not been decrypted.
+    /// Decryption needs the provider's service key table (ISO 14819-6), which
+    /// is not part of the broadcast and is not available to this decoder.
+    pub location_encrypted: bool,
 }
 
 impl TmcMessage {
@@ -889,8 +969,13 @@ impl TmcMessage {
     /// Human-readable duration/persistence code.  The three-bit DP field is
     /// exposed raw as [`TmcMessage::duration_persistence`]; this table is the
     /// commonly used duration interpretation and treats code 7 as the
-    /// open-ended "rest of the day" value.
+    /// open-ended "rest of the day" value.  In a multi-group message the same
+    /// bits are the continuity index, not a duration, so no duration is
+    /// reported there.
     pub fn duration_name(&self) -> &'static str {
+        if !self.single_group {
+            return "not a duration (continuity index)";
+        }
         const NAMES: [&str; 8] = [
             "no duration given",
             "15 minutes",
@@ -908,8 +993,12 @@ impl TmcMessage {
     }
 
     /// Duration in minutes when the DP field codes a fixed duration
-    /// (codes 1..=6).  Code 0 and the open-ended code 7 have no fixed value.
+    /// (codes 1..=6).  Code 0 and the open-ended code 7 have no fixed value,
+    /// and a multi-group message's DP field is a continuity index.
     pub fn duration_minutes(&self) -> Option<u32> {
+        if !self.single_group {
+            return None;
+        }
         match self.duration_persistence {
             0 => None,
             dp @ 1..=6 => Some(match dp {
@@ -923,17 +1012,181 @@ impl TmcMessage {
             _ => None,
         }
     }
+
+    /// Built-in ISO 14819-2 event-table entry for this message's event code,
+    /// when the code is part of the common subset in [`TMC_EVENTS`].
+    pub fn event_info(&self) -> Option<&'static TmcEventInfo> {
+        tmc_event(self.event)
+    }
+
+    /// Description of the event from the built-in ISO 14819-2 subset.
+    /// Quantifier placeholders are kept as `(Q)` for the caller to fill in
+    /// using [`TmcEventInfo::quantifier`].
+    pub fn event_description(&self) -> Option<&'static str> {
+        self.event_info().map(|info| info.description)
+    }
+
+    /// Update class (event category) of the event, when known.
+    pub fn update_class(&self) -> Option<u8> {
+        self.event_info().map(|info| info.update_class)
+    }
+
+    /// Name of the event's update class (for example `Accidents`), when known.
+    pub fn update_class_name(&self) -> Option<&'static str> {
+        self.update_class().and_then(tmc_update_class_name)
+    }
+
+    /// Urgency class of the event (normal, urgent or highly urgent).
+    pub fn urgency(&self) -> Option<TmcUrgency> {
+        self.event_info().map(|info| info.urgency)
+    }
+
+    /// Human-readable urgency wording, when the event is in the built-in
+    /// event table.
+    pub fn urgency_name(&self) -> Option<&'static str> {
+        self.urgency().map(TmcUrgency::name)
+    }
+
+    /// Nature of the event (information, forecast or silent).
+    pub fn nature(&self) -> Option<TmcEventNature> {
+        self.event_info().map(|info| info.nature)
+    }
+
+    /// Human-readable nature wording, when the event is in the built-in event
+    /// table.
+    pub fn nature_name(&self) -> Option<&'static str> {
+        self.nature().map(TmcEventNature::name)
+    }
+
+    /// True for the null event 2047, which carries no event description.
+    pub fn is_null_event(&self) -> bool {
+        self.event == TMC_EVENT_NULL
+    }
+
+    /// How the 16-bit location code should be interpreted without a location
+    /// table database.
+    pub fn location_kind(&self) -> TmcLocationKind {
+        tmc_location_kind(self.location)
+    }
+
+    /// Country of a location that references another location table, resolved
+    /// from the location table country code and the station's ECC.  The
+    /// location code carries a four-bit country code but no ECC, so `ecc`
+    /// disambiguates the shared country symbols.
+    pub fn location_country(&self, ecc: Option<u8>) -> Option<&'static str> {
+        match self.location_kind() {
+            TmcLocationKind::ForeignTable { country, .. } => {
+                ecc.and_then(|ecc| rds_country_code(country, ecc))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Optional-content field from a TMC multi-group message: a four-bit label
 /// and the value it carries.  Labels and lengths follow the ISO 14819-1
-/// optional-content table; values are not translated.
+/// optional-content table.  [`TmcField::value_text`] translates the values
+/// that have a standard meaning; the raw value is always available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TmcField {
     pub label: u8,
     /// Name of the field label (for example `Length of route affected`).
     pub name: &'static str,
     pub value: u32,
+}
+
+impl TmcField {
+    /// True for the zero-length separator label.
+    pub fn is_separator(&self) -> bool {
+        self.label == 0x0e
+    }
+
+    /// True for a label the standard reserves.
+    pub fn is_reserved(&self) -> bool {
+        matches!(self.label, 0x0c | 0x0f)
+    }
+
+    /// True for the duration label.
+    pub fn is_duration(&self) -> bool {
+        self.label == 0
+    }
+
+    /// Duration in minutes for a duration label (codes 1..=6).  Label 0
+    /// values are the same three-bit duration codes used by the single-group
+    /// DP field; 0 is not allowed and 7 means "rest of the day".
+    pub fn duration_minutes(&self) -> Option<u32> {
+        if !self.is_duration() {
+            return None;
+        }
+        match self.value {
+            1 => Some(15),
+            2 => Some(30),
+            3 => Some(60),
+            4 => Some(120),
+            5 => Some(180),
+            6 => Some(240),
+            _ => None,
+        }
+    }
+
+    /// Duration wording for a duration label.
+    pub fn duration_name(&self) -> Option<&'static str> {
+        if !self.is_duration() {
+            return None;
+        }
+        const NAMES: [&str; 8] = [
+            "no duration given",
+            "15 minutes",
+            "30 minutes",
+            "1 hour",
+            "2 hours",
+            "3 hours",
+            "4 hours",
+            "rest of the day",
+        ];
+        NAMES.get(self.value as usize).copied()
+    }
+
+    /// Length of the route affected in kilometres (label 2).  The five-bit
+    /// value is the TMC distance code: 1..=10 is direct, 11..=15 steps by two
+    /// and 16..=31 steps by five.
+    pub fn route_length_km(&self) -> Option<u16> {
+        if self.label != 2 {
+            return None;
+        }
+        match self.value {
+            0 => None,
+            value @ 1..=10 => Some(value as u16),
+            value @ 11..=15 => Some(10 + (value as u16 - 10) * 2),
+            value @ 16..=31 => Some(20 + (value as u16 - 15) * 5),
+            _ => None,
+        }
+    }
+
+    /// Speed-limit advice in km/h (label 3).  Each step is 5 km/h and 0
+    /// means that no speed-limit advice was sent.
+    pub fn speed_limit_kmh(&self) -> Option<u16> {
+        if self.label != 3 || self.value == 0 {
+            return None;
+        }
+        Some(self.value as u16 * 5)
+    }
+
+    /// Human-readable value for the labels that have a standard meaning.
+    /// Labels whose value depends on the event (the two quantifiers) or that
+    /// carry opaque data return `None`; the raw value is still available.
+    pub fn value_text(&self) -> Option<String> {
+        match self.label {
+            0 => self.duration_name().map(str::to_string),
+            1 => tmc_control_code_name(self.value as u8).map(str::to_string),
+            2 => self.route_length_km().map(|km| format!("{km} km")),
+            3 => self.speed_limit_kmh().map(|kmh| format!("{kmh} km/h")),
+            6 => tmc_supplementary_info(self.value as u8).map(str::to_string),
+            9 => tmc_event(self.value as u16).map(|event| event.description.to_string()),
+            0x0a..=0x0d => Some(tmc_location_kind(self.value as u16).name().to_string()),
+            _ => None,
+        }
+    }
 }
 
 /// Length in bits of each TMC optional-content label (ISO 14819-1).
@@ -950,13 +1203,861 @@ const TMC_FIELD_NAMES: [&str; 16] = [
     "Explicit start time",
     "Explicit stop time",
     "Additional event",
-    "Detailed diversion instructions",
+    "Diversion instruction",
     "Destination",
-    "Reserved for future use",
+    "Precise location",
     "Cross linkage",
     "Separator",
     "Reserved for future use",
 ];
+
+/// Control-code values carried by optional-content label 1 (ISO 14819-1).
+const TMC_CONTROL_CODE_NAMES: [&str; 8] = [
+    "urgency increased",
+    "urgency decreased",
+    "directionality inverted",
+    "duration/persistence inverted",
+    "spoken words inverted",
+    "diversion advice",
+    "extent + 8",
+    "extent + 16",
+];
+
+/// Name of a TMC optional-content control code (label 1 value).
+pub fn tmc_control_code_name(code: u8) -> Option<&'static str> {
+    TMC_CONTROL_CODE_NAMES.get(code as usize).copied()
+}
+
+/// Common supplementary-information phrases carried by optional-content
+/// label 6 (ISO 14819-2).  The subset covers the general driving advice and
+/// vehicle-category codes that appear most often in broadcasts.
+#[rustfmt::skip]
+static TMC_SUPPLEMENTARY: &[(u8, &str)] = &[
+    (1, "heavy lorries are recommended to avoid the area"),
+    (2, "follow signs"),
+    (3, "follow diversion signs"),
+    (4, "diversion in operation"),
+    (5, "no suitable diversion available"),
+    (6, "diversion is no longer recommended"),
+    (7, "for exceptional loads only"),
+    (8, "for heavy vehicles only"),
+    (9, "for cars and light vehicles only"),
+    (10, "snowploughs in use"),
+    (11, "gritting vehicles in use"),
+    (12, "drive carefully"),
+    (13, "keep your distance"),
+    (14, "observe signals"),
+    (15, "overtake with care"),
+    (16, "cross junction with care"),
+    (17, "no overtaking"),
+    (18, "use headlights"),
+    (19, "use fog lights"),
+    (20, "do not leave your vehicle"),
+    (21, "switch off engine"),
+    (22, "close all windows. Turn off heater and vents"),
+    (23, "test your brakes"),
+    (24, "winter equipment recommended"),
+    (25, "snow chains recommended"),
+    (26, "snow chains mandatory"),
+    (27, "keep to the left"),
+    (28, "keep to the right"),
+    (29, "use hard shoulder as lane"),
+    (30, "do not drive on the hard shoulder"),
+    (31, "in the opposite direction"),
+    (32, "in the opposing lanes"),
+    (33, "in the overtaking lane"),
+    (34, "in the crawler lane"),
+    (35, "in the right lane"),
+    (36, "in the middle lane"),
+    (37, "in the left lane"),
+    (38, "on the roadway"),
+    (39, "police directing traffic"),
+    (40, "police in attendance"),
+    (41, "extra police patrols in operation"),
+    (42, "rescue and recovery work in progress"),
+    (43, "look out for flagman"),
+    (44, "why not park-and-ride?"),
+    (45, "why not try public transport?"),
+    (46, "only travel if absolutely necessary"),
+    (47, "increased risk of accident"),
+    (48, "on bridges"),
+    (49, "in shaded areas"),
+    (50, "entering or leaving tunnels"),
+    (51, "winter closure"),
+    (52, "batch service in progress"),
+    (53, "the north"),
+    (54, "the north-east"),
+    (55, "the east"),
+    (56, "the south-east"),
+    (57, "the south"),
+    (58, "the south-west"),
+    (59, "the west"),
+    (60, "the north-west"),
+    (61, "follow special diversion markers"),
+    (62, "do not follow diversion signs"),
+    (63, "follow local diversion"),
+    (64, "compulsory diversion in operation"),
+    (65, "for petrol-engined vehicles only"),
+    (66, "for diesel-engined vehicles only"),
+    (67, "for LPG vehicles only"),
+    (68, "local drivers are recommended to avoid the area"),
+    (69, "for 4-wheel-drive with snow tyres or chains only"),
+    (70, "in the median"),
+    (71, "for cars only"),
+    (72, "for light vehicles only"),
+    (73, "for vehicles with catalytic converters"),
+    (74, "for vehicles without catalytic converters"),
+    (75, "for cars with trailers only"),
+    (76, "for cars with caravans only"),
+    (77, "for vehicles with trailers only"),
+    (78, "for heavy lorries only"),
+    (79, "for buses only"),
+    (80, "for articulated vehicles only"),
+    (81, "for high-sided vehicles only"),
+    (82, "for hazardous loads only"),
+    (83, "for abnormal loads only"),
+    (84, "with even-numbered registration plates"),
+    (85, "with odd-numbered registration plates"),
+    (86, "for all vehicles"),
+    (88, "for through traffic"),
+    (89, "for rail services"),
+    (90, "on the underground"),
+    (91, "danger"),
+    (92, "repairs in progress"),
+    (93, "pilot car in operation"),
+    (94, "emergency vehicles at scene"),
+    (95, "traffic being directed around accident area"),
+    (96, "danger of explosion"),
+    (97, "danger of fire"),
+    (98, "radiation hazard"),
+    (99, "toxic leak"),
+    (100, "firemen directing traffic"),
+];
+
+/// Description of a TMC supplementary-information code.
+pub fn tmc_supplementary_info(code: u8) -> Option<&'static str> {
+    TMC_SUPPLEMENTARY
+        .binary_search_by_key(&code, |&(code, _)| code)
+        .ok()
+        .map(|index| TMC_SUPPLEMENTARY[index].1)
+}
+
+/// Nature of a TMC event (ISO 14819-2 event list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmcEventNature {
+    /// Current information.
+    Information,
+    /// Forecast information.
+    Forecast,
+    /// A silent message (usually a cancellation).
+    Silent,
+}
+
+impl TmcEventNature {
+    pub fn name(self) -> &'static str {
+        match self {
+            TmcEventNature::Information => "information",
+            TmcEventNature::Forecast => "forecast",
+            TmcEventNature::Silent => "silent",
+        }
+    }
+}
+
+/// Urgency assigned to a TMC event by the event table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmcUrgency {
+    Normal,
+    Urgent,
+    HighlyUrgent,
+}
+
+impl TmcUrgency {
+    pub fn name(self) -> &'static str {
+        match self {
+            TmcUrgency::Normal => "normal",
+            TmcUrgency::Urgent => "urgent",
+            TmcUrgency::HighlyUrgent => "highly urgent",
+        }
+    }
+}
+
+/// Quantifier type used by an event's `(Q)` placeholder (ISO 14819-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmcQuantifier {
+    SmallNumber,
+    Number,
+    LessThanMetres,
+    Percent,
+    UpToKmh,
+    UpToMinutes,
+    DegreesCelsius,
+    Time,
+    Tonnes,
+    Metres,
+    UpToMillimetres,
+    Mhz,
+    Khz,
+}
+
+impl TmcQuantifier {
+    pub fn name(self) -> &'static str {
+        match self {
+            TmcQuantifier::SmallNumber => "small number",
+            TmcQuantifier::Number => "number",
+            TmcQuantifier::LessThanMetres => "less than (metres)",
+            TmcQuantifier::Percent => "percent",
+            TmcQuantifier::UpToKmh => "speed (km/h)",
+            TmcQuantifier::UpToMinutes => "time (minutes/hours)",
+            TmcQuantifier::DegreesCelsius => "temperature (degrees Celsius)",
+            TmcQuantifier::Time => "time",
+            TmcQuantifier::Tonnes => "weight (tonnes)",
+            TmcQuantifier::Metres => "length (metres)",
+            TmcQuantifier::UpToMillimetres => "precipitation (millimetres)",
+            TmcQuantifier::Mhz => "frequency (MHz)",
+            TmcQuantifier::Khz => "frequency (kHz)",
+        }
+    }
+}
+
+/// One entry from the built-in ISO 14819-2 event-list subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmcEventInfo {
+    pub code: u16,
+    /// Event text.  `(Q)` marks the event's quantifier placeholder.
+    pub description: &'static str,
+    pub nature: TmcEventNature,
+    pub urgency: TmcUrgency,
+    pub quantifier: TmcQuantifier,
+    /// True when the event usually lasts longer than a day.
+    pub long_lasting: bool,
+    /// True when the event duration is expressed silently.
+    pub silent_duration: bool,
+    /// True when the event applies in both directions.
+    pub bidirectional: bool,
+    /// ISO 14819-2 update class (event category), 1..=39.
+    pub update_class: u8,
+}
+
+impl TmcEventInfo {
+    /// Name of this event's update class, when the class has a standard name.
+    pub fn update_class_name(&self) -> Option<&'static str> {
+        tmc_update_class_name(self.update_class)
+    }
+}
+
+/// Update-class (event category) names from ISO 14819-2.  Classes above 31
+/// are later additions to the standard and are reported by number.
+const TMC_UPDATE_CLASS_NAMES: [&str; 32] = [
+    "unknown",
+    "Level of service",
+    "Expected level of service",
+    "Accidents",
+    "Incidents",
+    "Closures and lane restrictions",
+    "Carriageway restrictions",
+    "Exit restrictions",
+    "Entry restrictions",
+    "Traffic restrictions",
+    "Carpool information",
+    "Roadworks",
+    "Obstruction hazards",
+    "Dangerous situations",
+    "Road conditions",
+    "Temperatures",
+    "Precipitation and visibility",
+    "Wind and air quality",
+    "Activities",
+    "Security alerts",
+    "Delays",
+    "Cancellations",
+    "Travel time information",
+    "Dangerous vehicles",
+    "Exceptional loads / vehicles",
+    "Traffic equipment status",
+    "Size and weight limits",
+    "Parking restrictions",
+    "Parking",
+    "Reference to audio broadcasts",
+    "Service messages",
+    "Special messages",
+];
+
+/// Name of a TMC update class (event category), or `None` for classes the
+/// standard added after the original 31 categories.
+pub fn tmc_update_class_name(update_class: u8) -> Option<&'static str> {
+    TMC_UPDATE_CLASS_NAMES
+        .get(update_class as usize)
+        .copied()
+        .filter(|name| *name != "unknown")
+}
+
+#[rustfmt::skip]
+/// Built-in common subset of the ISO 14819-2 event list, sorted by code.
+///
+/// The full table has about 1,500 entries; this subset covers the situations
+/// most often broadcast (traffic flow, accidents, closures, roadworks,
+/// obstructions, weather, restrictions, delays, security, vehicle hazards,
+/// equipment faults and service messages).  Unknown codes return `None`
+/// rather than a guessed description.
+pub static TMC_EVENTS: &[TmcEventInfo] = &[
+    TmcEventInfo { code: 1, description: "traffic problem", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 2, description: "queuing traffic (with average speeds Q). Danger of stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 12, description: "(Q) accident(s), traffic being directed around accident area", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 16, description: "closed, rescue and recovery work in progress", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 24, description: "bridge closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 9 },
+    TmcEventInfo { code: 25, description: "tunnel closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 9 },
+    TmcEventInfo { code: 26, description: "bridge blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 6 },
+    TmcEventInfo { code: 27, description: "tunnel blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 6 },
+    TmcEventInfo { code: 28, description: "road closed intermittently", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 9 },
+    TmcEventInfo { code: 39, description: "reopening of bridge expected (Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 39 },
+    TmcEventInfo { code: 41, description: "(Q) overtaking lane(s) closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 42, description: "(Q) overtaking lane(s) blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 51, description: "roadworks, (Q) overtaking lane(s) closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 52, description: "(Q sets of) roadworks on the hard shoulder", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 11 },
+    TmcEventInfo { code: 53, description: "(Q sets of) roadworks in the emergency lane", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 11 },
+    TmcEventInfo { code: 55, description: "traffic problem expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 2 },
+    TmcEventInfo { code: 56, description: "traffic congestion expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 2 },
+    TmcEventInfo { code: 61, description: "(Q) object(s) on roadway", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 12 },
+    TmcEventInfo { code: 63, description: "(Q) object(s) on the road. Danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 12 },
+    TmcEventInfo { code: 64, description: "burst pipe. Danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 12 },
+    TmcEventInfo { code: 70, description: "traffic congestion, average speed of 10 km/h", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 71, description: "traffic congestion, average speed of 20 km/h", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 72, description: "traffic congestion, average speed of 30 km/h", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 73, description: "traffic congestion, average speed of 40 km/h", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 74, description: "traffic congestion, average speed of 50 km/h", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 75, description: "traffic congestion, average speed of 60 km/h", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 76, description: "traffic congestion, average speed of 70 km/h", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 80, description: "heavy traffic has to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 32 },
+    TmcEventInfo { code: 81, description: "traffic congestion has to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 32 },
+    TmcEventInfo { code: 88, description: "traffic congestion forecast withdrawn", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: true, bidirectional: false, update_class: 32 },
+    TmcEventInfo { code: 101, description: "stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 107, description: "stationary traffic expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 2 },
+    TmcEventInfo { code: 108, description: "queuing traffic (with average speeds Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 114, description: "queuing traffic expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 2 },
+    TmcEventInfo { code: 115, description: "slow traffic (with average speeds Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 121, description: "slow traffic expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 2 },
+    TmcEventInfo { code: 122, description: "heavy traffic (with average speeds Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 123, description: "heavy traffic expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 2 },
+    TmcEventInfo { code: 127, description: "traffic congestion cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 130, description: "danger of stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 132, description: "danger of queuing traffic (with average speeds Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 133, description: "long queues (with average speeds Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 136, description: "traffic congestion (with average speeds Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 138, description: "queuing traffic (with average speeds Q). Approach with care", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToKmh, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 141, description: "all accidents cleared, no problems to report", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 201, description: "(Q) accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 202, description: "(Q) serious accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 203, description: "multi-vehicle accident (involving Q vehicles)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 204, description: "accident involving (a/Q) heavy lorr(y/ies)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 205, description: "(Q) accident(s) involving hazardous materials", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 206, description: "(Q) fuel spillage accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 207, description: "(Q) chemical spillage accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 211, description: "(Q) broken down vehicle(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 4 },
+    TmcEventInfo { code: 212, description: "(Q) broken down heavy lorr(y/ies)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 4 },
+    TmcEventInfo { code: 213, description: "(Q) vehicle fire(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 215, description: "(Q) accident(s). Stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 221, description: "(Q) accident(s). Danger of stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 222, description: "(Q) accident(s). Queuing traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 240, description: "road closed due to (Q) accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 241, description: "(Q) accident(s). Right lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 242, description: "(Q) accident(s). Centre lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 243, description: "(Q) accident(s). Left lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 244, description: "(Q) accident(s). Hard shoulder blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 245, description: "(Q) accident(s). Two lanes blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 246, description: "(Q) accident(s). Three lanes blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 247, description: "accident. Delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 249, description: "accident. Long delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 278, description: "(Q) shed load(s). Stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 303, description: "blocked by (Q) shed load(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 304, description: "(Q) shed load(s). Right lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 305, description: "(Q) shed load(s). Centre lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 306, description: "(Q) shed load(s). Left lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 307, description: "(Q) shed load(s). Hard shoulder blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 308, description: "(Q) shed load(s). Two lanes blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 309, description: "(Q) shed load(s). Three lanes blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 310, description: "shed load. Delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 312, description: "shed load. Long delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 313, description: "(Q) broken down vehicle(s). Stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 323, description: "blocked by (Q) broken down vehicle(s).", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 324, description: "(Q) broken down vehicle(s). Right lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 325, description: "(Q) broken down vehicle(s). Centre lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 326, description: "(Q) broken down vehicle(s). Left lane blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 327, description: "(Q) broken down vehicle(s). Hard shoulder blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 328, description: "(Q) broken down vehicle(s). Two lanes blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 329, description: "(Q) broken down vehicle(s). Three lanes blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 330, description: "broken down vehicle. Delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 332, description: "broken down vehicle. Long delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 333, description: "accident cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 335, description: "accident involving (a/Q) bus(es)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 336, description: "(Q) oil spillage accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 337, description: "(Q) overturned vehicle(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 338, description: "(Q) overturned heavy lorr(y/ies)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 343, description: "(Q) earlier accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 344, description: "accident investigation work", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 345, description: "(Q) secondary accident(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 346, description: "(Q) broken down bus(es)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 4 },
+    TmcEventInfo { code: 347, description: "(Q) overheight vehicle(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 351, description: "(Q) accident(s) in roadworks area", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 359, description: "(Q) shed load(s). Danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 12 },
+    TmcEventInfo { code: 391, description: "accident investigation work. Danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 3 },
+    TmcEventInfo { code: 393, description: "(Q) broken down vehicle(s). Danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 4 },
+    TmcEventInfo { code: 394, description: "(Q) broken down heavy lorr(y/ies). Danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 4 },
+    TmcEventInfo { code: 395, description: "road cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 4 },
+    TmcEventInfo { code: 396, description: "incident cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 4 },
+    TmcEventInfo { code: 399, description: "message cancelled", nature: TmcEventNature::Silent, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 8 },
+    TmcEventInfo { code: 401, description: "closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 402, description: "blocked", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 5 },
+    TmcEventInfo { code: 403, description: "closed for heavy vehicles (over Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::Tonnes, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 9 },
+    TmcEventInfo { code: 406, description: "(Q th) entry slip road closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 8 },
+    TmcEventInfo { code: 407, description: "(Q th) exit slip road closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 7 },
+    TmcEventInfo { code: 408, description: "slip roads closed", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 7 },
+    TmcEventInfo { code: 409, description: "slip road restrictions", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 7 },
+    TmcEventInfo { code: 410, description: "closed ahead. Stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 417, description: "closed ahead. Queuing traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 435, description: "closed ahead. Delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 437, description: "closed ahead. Long delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 916, description: "road surface in poor condition", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 14 },
+    TmcEventInfo { code: 1001, description: "hazardous driving conditions (above Q hundred metres)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 14 },
+    TmcEventInfo { code: 1002, description: "danger of aquaplaning", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 14 },
+    TmcEventInfo { code: 1046, description: "ice expected (above Q hundred metres)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 34 },
+    TmcEventInfo { code: 1049, description: "icy patches expected (above Q hundred metres)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 34 },
+    TmcEventInfo { code: 1051, description: "black ice expected (above Q hundred metres)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 34 },
+    TmcEventInfo { code: 1101, description: "heavy snowfall (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMillimetres, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 16 },
+    TmcEventInfo { code: 1102, description: "heavy snowfall (Q). Visibility reduced to <30 m", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMillimetres, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 16 },
+    TmcEventInfo { code: 1103, description: "heavy snowfall (Q). Visibility reduced to <50 m", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMillimetres, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 16 },
+    TmcEventInfo { code: 1117, description: "(Q probability of) overcast weather", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Percent, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 33 },
+    TmcEventInfo { code: 1118, description: "(Q probability of) mostly cloudy", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Percent, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 33 },
+    TmcEventInfo { code: 1119, description: "(Q probability of) partly cloudy", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Percent, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 33 },
+    TmcEventInfo { code: 1190, description: "severe smog", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 17 },
+    TmcEventInfo { code: 1191, description: "severe exhaust pollution", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 17 },
+    TmcEventInfo { code: 1201, description: "tornadoes", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 17 },
+    TmcEventInfo { code: 1206, description: "moderate winds (Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToKmh, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 36 },
+    TmcEventInfo { code: 1207, description: "light winds (Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToKmh, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 36 },
+    TmcEventInfo { code: 1208, description: "calm weather", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 36 },
+    TmcEventInfo { code: 1311, description: "(Q probability of) severe exhaust pollution", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Percent, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 35 },
+    TmcEventInfo { code: 1328, description: "(Q probability of) air quality: good", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Percent, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 35 },
+    TmcEventInfo { code: 1329, description: "(Q probability of) air quality: fair", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Percent, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 35 },
+    TmcEventInfo { code: 1351, description: "maximum temperature (of Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::DegreesCelsius, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 37 },
+    TmcEventInfo { code: 1352, description: "hot, (maximum temperature Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::DegreesCelsius, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 37 },
+    TmcEventInfo { code: 1353, description: "warm, (maximum temperature Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::DegreesCelsius, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 37 },
+    TmcEventInfo { code: 1354, description: "mild, (maximum temperature Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::DegreesCelsius, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 37 },
+    TmcEventInfo { code: 1355, description: "cool, (maximum temperature Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::DegreesCelsius, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 37 },
+    TmcEventInfo { code: 1476, description: "security incident", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 19 },
+    TmcEventInfo { code: 1477, description: "police checkpoint", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 19 },
+    TmcEventInfo { code: 1478, description: "terrorist incident", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 19 },
+    TmcEventInfo { code: 1492, description: "security alert withdrawn", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 19 },
+    TmcEventInfo { code: 1496, description: "traffic disruption cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 18 },
+    TmcEventInfo { code: 1498, description: "police activity ongoing", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 13 },
+    TmcEventInfo { code: 1499, description: "medical emergency ongoing", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 13 },
+    TmcEventInfo { code: 1515, description: "security alert", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 19 },
+    TmcEventInfo { code: 1571, description: "security alert. Stationary traffic", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 1 },
+    TmcEventInfo { code: 1580, description: "closed due to security alert", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 9 },
+    TmcEventInfo { code: 1581, description: "security alert. Delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1583, description: "security alert. Long delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1588, description: "civil emergency cancelled", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 19 },
+    TmcEventInfo { code: 1601, description: "delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1602, description: "delays up to 15 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1603, description: "delays up to 30 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1604, description: "delays up to one hour", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1605, description: "delays up to two hours", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1606, description: "delays of several hours", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1607, description: "delays (Q) expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1608, description: "long delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1615, description: "service suspended (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::Time, long_lasting: true, silent_duration: true, bidirectional: false, update_class: 21 },
+    TmcEventInfo { code: 1621, description: "delays up to 5 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1622, description: "delays up to 10 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1623, description: "delays up to 20 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1624, description: "delays up to 25 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1625, description: "delays up to 40 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1626, description: "delays up to 50 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1627, description: "delays up to 90 minutes", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1628, description: "delays up to three hours", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1629, description: "delays up to four hours", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1630, description: "delays up to five hours", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1631, description: "very long delays (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1632, description: "delays of uncertain duration", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1633, description: "delayed until further notice", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 21 },
+    TmcEventInfo { code: 1635, description: "park and ride service not operating (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 21 },
+    TmcEventInfo { code: 1636, description: "special public transport services operating (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 21 },
+    TmcEventInfo { code: 1637, description: "normal services not operating (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 21 },
+    TmcEventInfo { code: 1638, description: "rail services not operating (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 21 },
+    TmcEventInfo { code: 1639, description: "bus services not operating (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 21 },
+    TmcEventInfo { code: 1640, description: "shuttle service operating (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 21 },
+    TmcEventInfo { code: 1648, description: "delays cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1653, description: "long delays expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1654, description: "very long delays expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 20 },
+    TmcEventInfo { code: 1680, description: "delays (Q) have to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 38 },
+    TmcEventInfo { code: 1681, description: "delays of several hours have to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 38 },
+    TmcEventInfo { code: 1682, description: "closed ahead. Delays (Q) have to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 38 },
+    TmcEventInfo { code: 1683, description: "roadworks. Delays (Q) have to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::UpToMinutes, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 38 },
+    TmcEventInfo { code: 1684, description: "flooding. Delays (Q) have to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::UpToMinutes, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 38 },
+    TmcEventInfo { code: 1688, description: "long delays have to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 38 },
+    TmcEventInfo { code: 1689, description: "very long delays have to be expected", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 38 },
+    TmcEventInfo { code: 1690, description: "delay forecast withdrawn", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 38 },
+    TmcEventInfo { code: 1700, description: "(Q) slow moving maintenance vehicle(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 12 },
+    TmcEventInfo { code: 1706, description: "(Q) emergency vehicles", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 23 },
+    TmcEventInfo { code: 1707, description: "(Q) high-speed emergency vehicles", nature: TmcEventNature::Information, urgency: TmcUrgency::HighlyUrgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 23 },
+    TmcEventInfo { code: 1709, description: "spillage occurring from moving vehicle", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 12 },
+    TmcEventInfo { code: 1710, description: "objects falling from moving vehicle", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 23 },
+    TmcEventInfo { code: 1712, description: "road cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 12 },
+    TmcEventInfo { code: 1731, description: "(Q) abnormal load(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1732, description: "(Q) wide load(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1733, description: "(Q) long load(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1734, description: "(Q) slow vehicle(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1735, description: "(Q) track-laying vehicle(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1736, description: "(Q) vehicle(s) carrying hazardous materials. Danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 23 },
+    TmcEventInfo { code: 1737, description: "(Q) convoy(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1738, description: "(Q) military convoy(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1739, description: "(Q) overheight load(s), danger", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1754, description: "(Q) slow vehicle(s)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 24 },
+    TmcEventInfo { code: 1765, description: "(Q) vehicle(s) carrying hazardous materials", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 23 },
+    TmcEventInfo { code: 1768, description: "Vehicles carrying hazardous materials have to stop at next safe place!", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 23 },
+    TmcEventInfo { code: 1771, description: "warning cleared", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: false, update_class: 13 },
+    TmcEventInfo { code: 1801, description: "lane control signs not working", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 25 },
+    TmcEventInfo { code: 1802, description: "emergency telephones not working", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 25 },
+    TmcEventInfo { code: 1803, description: "emergency telephone number not working", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 25 },
+    TmcEventInfo { code: 1838, description: "lane control signs working incorrectly", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 25 },
+    TmcEventInfo { code: 1839, description: "lane control signs operating", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 25 },
+    TmcEventInfo { code: 1849, description: "tunnel ventilation not working", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 25 },
+    TmcEventInfo { code: 1851, description: "temporary width limit (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Metres, long_lasting: true, silent_duration: true, bidirectional: false, update_class: 26 },
+    TmcEventInfo { code: 1855, description: "less than 50 parking spaces available", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1856, description: "no parking information available (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1861, description: "temporary height limit (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Metres, long_lasting: true, silent_duration: true, bidirectional: false, update_class: 26 },
+    TmcEventInfo { code: 1872, description: "temporary gross weight limit (Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Tonnes, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 26 },
+    TmcEventInfo { code: 1886, description: "normal parking restrictions lifted", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 27 },
+    TmcEventInfo { code: 1887, description: "special parking restrictions in force", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: true, update_class: 27 },
+    TmcEventInfo { code: 1897, description: "less than 10 parking spaces available", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1898, description: "less than 20 parking spaces available", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1899, description: "less than 30 parking spaces available", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1900, description: "less than 40 parking spaces available", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1905, description: "less than (Q) car parking spaces available", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Number, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1907, description: "(null event)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 31 },
+    TmcEventInfo { code: 1917, description: "automatic toll system not working, pay manually", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 25 },
+    TmcEventInfo { code: 1926, description: "no parking spaces available", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1927, description: "no parking (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 27 },
+    TmcEventInfo { code: 1930, description: "this TMC-service is not active (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1932, description: "detailed information is provided by another TMC service", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1938, description: "park and ride information service resumed", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 1939, description: "travel information telephone service availiable", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1940, description: "additional regional information is provided by another TMC service", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1944, description: "this service provides major road information", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1945, description: "this service provides regional travel information", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1946, description: "this service provides local travel information", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: true, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1953, description: "this TMC-service is being suspended (at Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1954, description: "active TMC-service will resume (at Q)", nature: TmcEventNature::Forecast, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 30 },
+    TmcEventInfo { code: 1990, description: "car park closed (until Q)", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::Time, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 28 },
+    TmcEventInfo { code: 2006, description: "closed for vehicles with less than three occupants", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 10 },
+    TmcEventInfo { code: 2007, description: "closed for vehicles with only one occupant", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: true, silent_duration: false, bidirectional: false, update_class: 10 },
+    TmcEventInfo { code: 2013, description: "service area busy", nature: TmcEventNature::Information, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: false, update_class: 9 },
+    TmcEventInfo { code: 2044, description: "danger of snow patches", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 14 },
+    TmcEventInfo { code: 2045, description: "snow patches", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 14 },
+    TmcEventInfo { code: 2046, description: "Convoy service required due to bad weather", nature: TmcEventNature::Information, urgency: TmcUrgency::Urgent, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: false, bidirectional: true, update_class: 9 },
+    TmcEventInfo { code: 2047, description: "(null message)", nature: TmcEventNature::Silent, urgency: TmcUrgency::Normal, quantifier: TmcQuantifier::SmallNumber, long_lasting: false, silent_duration: true, bidirectional: true, update_class: 31 },
+];
+
+/// Look up an event code in the built-in ISO 14819-2 subset.
+pub fn tmc_event(code: u16) -> Option<&'static TmcEventInfo> {
+    TMC_EVENTS
+        .binary_search_by_key(&code, |event| event.code)
+        .ok()
+        .map(|index| &TMC_EVENTS[index])
+}
+
+/// How a TMC location code is interpreted without a location-table database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmcLocationKind {
+    /// An ordinary point or segment in the service's location table.
+    Point,
+    /// A reference to another location table (the Inter-Road feature).  The
+    /// referenced country is the four-bit location table country code.
+    ForeignTable { country: u8, location_table: u8 },
+    /// The message applies to every location.
+    Everybody,
+    /// Silent message; no location is displayed.
+    Silent,
+    /// The message carries no location.
+    NoLocation,
+    /// A reserved or unassigned code.
+    Reserved,
+}
+
+impl TmcLocationKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            TmcLocationKind::Point => "point",
+            TmcLocationKind::ForeignTable { .. } => "foreign location table",
+            TmcLocationKind::Everybody => "everybody",
+            TmcLocationKind::Silent => "silent",
+            TmcLocationKind::NoLocation => "no location",
+            TmcLocationKind::Reserved => "reserved",
+        }
+    }
+
+    /// The referenced country and location table for [`Self::ForeignTable`].
+    pub fn foreign_table(self) -> Option<(u8, u8)> {
+        match self {
+            TmcLocationKind::ForeignTable {
+                country,
+                location_table,
+            } => Some((country, location_table)),
+            _ => None,
+        }
+    }
+
+    pub fn is_point(self) -> bool {
+        matches!(self, TmcLocationKind::Point)
+    }
+}
+
+/// Classify a 16-bit ALERT-C location code.
+///
+/// Codes 1..=63487 are ordinary points in the service's location table.
+/// Codes with the top six bits set reference another location table: bits
+/// 9..6 are the four-bit location table country code and bits 5..0 the six-bit
+/// location table number.  The all-ones codes are the standard special
+/// values (everybody, silent, no location).
+pub fn tmc_location_kind(code: u16) -> TmcLocationKind {
+    match code {
+        TMC_LOCATION_EVERYBODY => TmcLocationKind::Everybody,
+        TMC_LOCATION_SILENT => TmcLocationKind::Silent,
+        TMC_LOCATION_NONE | 0 => TmcLocationKind::NoLocation,
+        _ if code & TMC_LOCATION_FOREIGN_MASK == TMC_LOCATION_FOREIGN_MASK => {
+            let country = ((code >> 6) & 0x0f) as u8;
+            let location_table = (code & 0x3f) as u8;
+            if country == 0 || location_table == 0 {
+                TmcLocationKind::Reserved
+            } else {
+                TmcLocationKind::ForeignTable {
+                    country,
+                    location_table,
+                }
+            }
+        }
+        _ if code <= TMC_LOCATION_MAX_POINT => TmcLocationKind::Point,
+        _ => TmcLocationKind::Reserved,
+    }
+}
+
+/// RDS country/area code from a PI country symbol and the Extended Country
+/// Code (EN 50067 Annex D, Table D.1 / RDS Forum R08/008_7 Table D.2).
+///
+/// The four-bit PI symbol is shared between countries in different ITU
+/// regions; the ECC selects the region and country.  Returns the two-letter
+/// ISO code, or `None` when the combination is unassigned.
+#[rustfmt::skip]
+pub fn rds_country_code(country: u8, ecc: u8) -> Option<&'static str> {
+    let row: [&'static str; 15] = match ecc {
+        0xA0 => ["us", "us", "us", "us", "us", "us", "us", "us", "us", "us", "us", "--", "us", "us", "--"],
+        0xA1 => ["--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "ca", "ca", "ca", "ca", "gl"],
+        0xA2 => ["ai", "ag", "ec", "fk", "bb", "bz", "ky", "cr", "cu", "ar", "br", "bm", "an", "gp", "bs"],
+        0xA3 => ["bo", "co", "jm", "mq", "gf", "py", "ni", "--", "pa", "dm", "do", "cl", "gd", "tc", "gy"],
+        0xA4 => ["gt", "hn", "aw", "--", "ms", "tt", "pe", "sr", "uy", "kn", "lc", "sv", "ht", "ve", "--"],
+        0xA5 => ["--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "mx", "vc", "mx", "mx", "mx"],
+        0xA6 => ["--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "pm"],
+        0xD0 => ["cm", "cf", "dj", "mg", "ml", "ao", "gq", "ga", "gn", "za", "bf", "cg", "tg", "bj", "mw"],
+        0xD1 => ["na", "lr", "gh", "mr", "st", "cv", "sn", "gm", "bi", "--", "bw", "km", "tz", "et", "bg"],
+        0xD2 => ["sl", "zw", "mz", "ug", "sz", "ke", "so", "ne", "td", "gw", "zr", "ci", "tz", "zm", "--"],
+        0xD3 => ["--", "--", "eh", "--", "rw", "ls", "--", "sc", "--", "mu", "--", "sd", "--", "--", "--"],
+        0xE0 => ["de", "dz", "ad", "il", "it", "be", "ru", "ps", "al", "at", "hu", "mt", "de", "--", "eg"],
+        0xE1 => ["gr", "cy", "sm", "ch", "jo", "fi", "lu", "bg", "dk", "gi", "iq", "gb", "ly", "ro", "fr"],
+        0xE2 => ["ma", "cz", "pl", "va", "sk", "sy", "tn", "--", "li", "is", "mc", "lt", "rs", "es", "no"],
+        0xE3 => ["me", "ie", "tr", "mk", "--", "--", "--", "nl", "lv", "lb", "az", "hr", "kz", "se", "by"],
+        0xE4 => ["md", "ee", "kg", "--", "--", "ua", "ks", "pt", "si", "am", "--", "ge", "--", "--", "ba"],
+        0xF0 => ["au", "au", "au", "au", "au", "au", "au", "au", "sa", "af", "mm", "cn", "kp", "bh", "my"],
+        0xF1 => ["ki", "bt", "bd", "pk", "fj", "om", "nr", "ir", "nz", "sb", "bn", "lk", "tw", "kr", "hk"],
+        0xF2 => ["kw", "qa", "kh", "ws", "in", "mo", "vn", "ph", "jp", "sg", "mv", "id", "ae", "np", "vu"],
+        0xF3 => ["la", "th", "to", "--", "--", "--", "--", "--", "pg", "--", "ye", "--", "--", "fm", "mn"],
+        _ => return None,
+    };
+    let code = *row.get(country.checked_sub(1)? as usize)?;
+    (code != "--").then_some(code)
+}
+
+/// Message geographical scope from the four MGS bits in TMC system
+/// information (ISO 14819-1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TmcScope {
+    pub international: bool,
+    pub national: bool,
+    pub regional: bool,
+    pub urban: bool,
+}
+
+impl TmcScope {
+    pub fn from_bits(bits: u8) -> Self {
+        Self {
+            international: bits & 0x8 != 0,
+            national: bits & 0x4 != 0,
+            regional: bits & 0x2 != 0,
+            urban: bits & 0x1 != 0,
+        }
+    }
+
+    pub fn bits(self) -> u8 {
+        (self.international as u8) << 3
+            | (self.national as u8) << 2
+            | (self.regional as u8) << 1
+            | self.urban as u8
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.bits() == 0
+    }
+
+    /// Scope names in the order international, national, regional, urban.
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (self.international, "international"),
+            (self.national, "national"),
+            (self.regional, "regional"),
+            (self.urban, "urban"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect()
+    }
+}
+
+/// Test state announced by a TMC encryption administration group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmcTestMode {
+    /// No test in progress.
+    Clear,
+    /// Static test mode.
+    Static,
+    /// Dynamic test mode.
+    Dynamic,
+    /// Reserved value.
+    Reserved,
+}
+
+impl TmcTestMode {
+    pub fn from_bits(bits: u8) -> Self {
+        match bits & 0x3 {
+            0 => TmcTestMode::Clear,
+            1 => TmcTestMode::Static,
+            3 => TmcTestMode::Dynamic,
+            _ => TmcTestMode::Reserved,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TmcTestMode::Clear => "clear",
+            TmcTestMode::Static => "static test",
+            TmcTestMode::Dynamic => "dynamic test",
+            TmcTestMode::Reserved => "reserved",
+        }
+    }
+}
+
+/// One other network advertised in TMC tuning information (8A variants 6-9).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TmcOtherNetwork {
+    pub pi: u16,
+    /// Service identifier of the other network, when advertised (variant 9).
+    pub service_id: Option<u8>,
+    /// Location table number of the other network (variant 9).
+    pub location_table: Option<u8>,
+    /// Message geographical scope of the other network (variant 9).
+    pub scope: Option<TmcScope>,
+    /// Alternative-frequency channel codes (variant 6).
+    pub frequencies: Vec<u8>,
+    /// Tuning frequency channel code (variant 7).
+    pub tuning_frequency: Option<u8>,
+    /// Mapped frequency channel code (variant 7).
+    pub mapped_frequency: Option<u8>,
+}
+
+impl TmcOtherNetwork {
+    /// Alternative frequencies decoded to MHz (FM channel codes 1..=204).
+    pub fn frequencies_mhz(&self) -> Vec<f32> {
+        decode_fm_af_frequencies(&self.frequencies)
+    }
+}
+
+/// TMC service information collected from 3A system-information groups,
+/// 8A tuning information and encryption administration groups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TmcSystemInfo {
+    /// Location table number (1..=63) from 3A variant 0.
+    pub location_table: Option<u8>,
+    /// Location table number before encryption (1..=63), from an encryption
+    /// administration group.  Useful to select the right location table once
+    /// a received location code has been decrypted externally.
+    pub location_table_before_encryption: Option<u8>,
+    /// Conditional-access state: `Some(true)` when LTN 0 announced encrypted
+    /// location codes.
+    pub encrypted: Option<bool>,
+    /// Alternative-frequency indicator (AFI) from 3A variant 0.
+    pub afi: bool,
+    /// Transmission mode bit (M) from 3A variant 0.  Removed by the 2018
+    /// revision; retained as received.
+    pub mode: bool,
+    /// Message geographical scope from 3A variant 0.
+    pub scope: TmcScope,
+    /// Raw two-bit gap parameter from 3A variant 1.
+    pub gap: Option<u8>,
+    /// Service identifier (SID) from 3A variant 1 or an administration group.
+    pub service_id: Option<u8>,
+    /// Location table country code (LTCC) from 3A variant 1.
+    pub ltcc: Option<u8>,
+    /// Location table extended country code (LTECC) from 3A variant 2.
+    pub ltecc: Option<u8>,
+    /// Encryption identifier (ENCID) from an encryption administration group.
+    pub encryption_id: Option<u8>,
+    /// Test state from an encryption administration group.
+    pub test_mode: Option<TmcTestMode>,
+    /// Service provider name from 8A tuning variants 4 and 5.
+    pub service_provider_name: String,
+    /// Other networks advertised in 8A tuning variants 6-9.
+    pub other_networks: Vec<TmcOtherNetwork>,
+}
+
+impl TmcSystemInfo {
+    /// True when the service announced encrypted location codes.
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted == Some(true)
+    }
+
+    /// Gap parameter in seconds (3, 5, 8 or 11), from the raw two-bit value.
+    pub fn gap_seconds(&self) -> Option<u8> {
+        const GAP_SECONDS: [u8; 4] = [3, 5, 8, 11];
+        self.gap
+            .and_then(|gap| GAP_SECONDS.get(gap as usize).copied())
+    }
+
+    /// Location table to use for received location codes.  When the service is
+    /// encrypted the pre-encryption number from the administration group is
+    /// preferred.
+    pub fn effective_location_table(&self) -> Option<u8> {
+        self.location_table_before_encryption
+            .or(self.location_table)
+    }
+
+    /// Resolve the location table country from LTCC/LTECC, falling back to the
+    /// PI country symbol when the service does not transmit an explicit LTCC.
+    pub fn country_code(&self, pi_country: u8, fallback_ecc: Option<u8>) -> Option<&'static str> {
+        let country = self.ltcc.unwrap_or(pi_country);
+        let ecc = self.ltecc.or(fallback_ecc)?;
+        rds_country_code(country, ecc)
+    }
+
+    fn other_network_mut(&mut self, pi: u16) -> &mut TmcOtherNetwork {
+        if let Some(index) = self
+            .other_networks
+            .iter()
+            .position(|network| network.pi == pi)
+        {
+            return &mut self.other_networks[index];
+        }
+        self.other_networks.push(TmcOtherNetwork {
+            pi,
+            ..TmcOtherNetwork::default()
+        });
+        self.other_networks.last_mut().expect("just pushed")
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RdsClock {
@@ -1238,6 +2339,9 @@ struct Pipeline {
     now_ms: Option<u64>,
     /// Open TMC multi-group message, if a first group has been seen.
     tmc_pending: Option<TmcPending>,
+    /// Raw service-provider-name bytes from TMC tuning variants 4 and 5.
+    tmc_spn_buf: [u8; 8],
+    tmc_spn_mask: u8,
     missing_pi: u8,
 }
 
@@ -1276,6 +2380,8 @@ impl Pipeline {
             af_seen_ms: HashMap::new(),
             now_ms: None,
             tmc_pending: None,
+            tmc_spn_buf: [b' '; 8],
+            tmc_spn_mask: 0,
             missing_pi: 0,
         }
     }
@@ -1338,7 +2444,10 @@ impl Pipeline {
         self.data.rt_plus = None;
         self.data.tmc = None;
         self.data.tmc_fields.clear();
+        self.data.tmc_system = None;
         self.tmc_pending = None;
+        self.tmc_spn_buf = [b' '; 8];
+        self.tmc_spn_mask = 0;
         self.data.clock = None;
         self.missing_pi = 0;
     }
@@ -1480,6 +2589,15 @@ impl Pipeline {
     fn clear_rt_plus_if_unregistered(&mut self) {
         if !self.rt_plus_registered() {
             self.data.rt_plus = None;
+        }
+    }
+
+    /// Drop TMC system information when group 8A is explicitly reassigned to a
+    /// different ODA.  A missing 3A registration alone does not invalidate the
+    /// tuning information, because TMC is also decoded without one.
+    fn clear_tmc_system_if_reassigned(&mut self, group: u8, app_id: u16) {
+        if group == GROUP_8A && app_id != ODA_TMC {
+            self.data.tmc_system = None;
         }
     }
 
@@ -1697,6 +2815,7 @@ impl Pipeline {
             self.data.oda.retain(|entry| entry.group != group);
             self.oda_last_group.remove(&group);
             self.clear_rt_plus_if_unregistered();
+            self.clear_tmc_system_if_reassigned(group, 0);
             return;
         }
         if let Some(entry) = self.data.oda.iter_mut().find(|entry| entry.group == group) {
@@ -1722,7 +2841,56 @@ impl Pipeline {
         if let Some(now) = self.now_ms {
             self.oda_last_ms.insert(group, now);
         }
+        if d == ODA_TMC {
+            if let Some(message) = c {
+                self.parse_tmc_system_info(message);
+            }
+        }
         self.clear_rt_plus_if_unregistered();
+        self.clear_tmc_system_if_reassigned(group, d);
+    }
+
+    /// Decode the TMC system information carried in the message bits of a 3A
+    /// group registered to [`ODA_TMC`] (ISO 14819-1).
+    fn parse_tmc_system_info(&mut self, message: u16) {
+        match (message >> 14) & 0x3 {
+            0 => {
+                let ltn = ((message >> 6) & 0x3f) as u8;
+                let info = self.tmc_system_mut();
+                // LTN 0 means the service encrypts its location codes.
+                info.encrypted = Some(ltn == 0);
+                if ltn != 0 {
+                    info.location_table = Some(ltn);
+                }
+                info.afi = message & 0x20 != 0;
+                info.mode = message & 0x10 != 0;
+                info.scope = TmcScope::from_bits((message & 0x0f) as u8);
+            }
+            1 => {
+                let gap = ((message >> 12) & 0x3) as u8;
+                let service_id = ((message >> 6) & 0x3f) as u8;
+                let ltcc = (message & 0x0f) as u8;
+                let info = self.tmc_system_mut();
+                info.gap = Some(gap);
+                info.service_id = Some(service_id);
+                if ltcc != 0 {
+                    info.ltcc = Some(ltcc);
+                }
+            }
+            2 => {
+                let ltecc = (message & 0xff) as u8;
+                if ltecc != 0 {
+                    self.tmc_system_mut().ltecc = Some(ltecc);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tmc_system_mut(&mut self) -> &mut TmcSystemInfo {
+        self.data
+            .tmc_system
+            .get_or_insert_with(TmcSystemInfo::default)
     }
 
     fn capture_oda_data(
@@ -1751,9 +2919,11 @@ impl Pipeline {
                     .and_then(|payload| payload.rt_plus());
             }
         }
-        if is_rt_plus {
-            // A new RT+ group replaces the previous tags even when it could
-            // not be decoded (for example an incomplete version-B group).
+        if is_rt_plus && !version_b {
+            // RT+ is defined for version-A groups only (RDS Forum R06/040;
+            // "only type A groups are used").  A version-B group in an
+            // RT+-assigned group therefore carries no tags and must not
+            // replace the tags from the last valid version-A message.
             self.data.rt_plus = rt_plus;
         }
     }
@@ -1952,13 +3122,30 @@ impl Pipeline {
         let tuning = (b & 0x10) != 0;
         let single = (b & 0x08) != 0;
         let dp = (b & 0x07) as u8;
+        let variant = (b & 0x0f) as u8;
+
+        // An encryption administration group has all five low bits (T, F and
+        // the DP/CI field) cleared.  It carries ENCID, SID, test state and the
+        // location table number before encryption.
+        if b & 0x1f == 0 {
+            self.parse_tmc_encryption_group(c, d);
+            return;
+        }
+
+        // T = 1 selects tuning information: service-provider name (variants
+        // 4 and 5) or other-network data (variants 6-9).  It is not a user
+        // message.
+        if tuning {
+            self.parse_tmc_tuning(variant, c, d);
+            return;
+        }
 
         // A continuation group of an open multi-group message carries the
         // sequence flags and free-format data instead of the basic fields.
         // The first group of a multi-group message has the block-C top bit
         // set as its first-group flag; later groups clear it and use the top
         // two bits plus the 2-bit GSI for framing.
-        if !single && !tuning && (c & 0x8000) == 0 {
+        if !single && (c & 0x8000) == 0 {
             if let Some(mut pending) = self.tmc_pending.take() {
                 if pending.continuity_index == dp {
                     let gsi = ((c >> 12) & 0x3) as u8;
@@ -1981,6 +3168,11 @@ impl Pipeline {
             return;
         }
 
+        let encrypted = self
+            .data
+            .tmc_system
+            .as_ref()
+            .is_some_and(TmcSystemInfo::is_encrypted);
         let message = TmcMessage {
             raw,
             tuning_information: tuning,
@@ -1996,13 +3188,8 @@ impl Pipeline {
             extent: ((c >> 11) & 0x7) as u8,
             event: c & 0x07ff,
             location: d,
+            location_encrypted: encrypted,
         };
-
-        // A tuning-information group advertises the service and alternative
-        // frequencies; it is not a user message.
-        if tuning {
-            return;
-        }
 
         self.data.tmc = Some(message);
         if single {
@@ -2016,6 +3203,99 @@ impl Pipeline {
                 continuity_index: dp,
                 groups: Vec::new(),
             });
+        }
+    }
+
+    /// Decode a TMC encryption administration group (ISO 14819-6).
+    ///
+    /// Block C carries the three-bit encryption variant (0 for this group),
+    /// the two-bit test state, the six-bit service identifier and the
+    /// five-bit encryption identifier.  Block D carries the location table
+    /// number before encryption (LTNBE).  The actual location decryption needs
+    /// the provider's service key table, which is not broadcast.
+    fn parse_tmc_encryption_group(&mut self, c: u16, d: u16) {
+        if (c >> 13) & 0x7 != 0 {
+            return;
+        }
+        let test = ((c >> 11) & 0x3) as u8;
+        let service_id = ((c >> 5) & 0x3f) as u8;
+        let encryption_id = (c & 0x1f) as u8;
+        let location_table = ((d >> 10) & 0x3f) as u8;
+        let info = self.tmc_system_mut();
+        info.encrypted = Some(true);
+        info.service_id = Some(service_id);
+        info.encryption_id = Some(encryption_id);
+        info.test_mode = Some(TmcTestMode::from_bits(test));
+        if location_table != 0 {
+            info.location_table_before_encryption = Some(location_table);
+        }
+    }
+
+    /// Decode TMC tuning information from an 8A group with T = 1.
+    fn parse_tmc_tuning(&mut self, variant: u8, c: u16, d: u16) {
+        match variant {
+            4 | 5 => {
+                let pos = 4 * (variant as usize - 4);
+                self.tmc_spn_buf[pos] = text_char((c >> 8) as u8);
+                self.tmc_spn_buf[pos + 1] = text_char(c as u8);
+                self.tmc_spn_buf[pos + 2] = text_char((d >> 8) as u8);
+                self.tmc_spn_buf[pos + 3] = text_char(d as u8);
+                self.tmc_spn_mask |= 0x0f << pos;
+                if self.tmc_spn_mask == 0xff {
+                    let name = decode_text(&self.tmc_spn_buf, false);
+                    self.tmc_system_mut().service_provider_name = name;
+                }
+            }
+            6 => {
+                // Two alternative-frequency codes and the other network's PI.
+                if d == 0 {
+                    return;
+                }
+                let info = self.tmc_system_mut();
+                let network = info.other_network_mut(d);
+                for code in [(c >> 8) as u8, c as u8] {
+                    if (1..=204).contains(&code) && !network.frequencies.contains(&code) {
+                        network.frequencies.push(code);
+                    }
+                }
+            }
+            7 => {
+                if d == 0 {
+                    return;
+                }
+                let (tuning, mapped) = ((c >> 8) as u8, c as u8);
+                let network = self.tmc_system_mut().other_network_mut(d);
+                if (1..=204).contains(&tuning) {
+                    network.tuning_frequency = Some(tuning);
+                }
+                if (1..=204).contains(&mapped) {
+                    network.mapped_frequency = Some(mapped);
+                }
+            }
+            8 => {
+                // One or two PI codes of other networks carrying this service.
+                for pi in [c, d] {
+                    if pi != 0 {
+                        self.tmc_system_mut().other_network_mut(pi);
+                    }
+                }
+            }
+            9 => {
+                // Location table, scope and service ID of another network.
+                if d == 0 {
+                    return;
+                }
+                let location_table = ((c >> 10) & 0x3f) as u8;
+                let scope = TmcScope::from_bits(((c >> 6) & 0x0f) as u8);
+                let service_id = (c & 0x3f) as u8;
+                let network = self.tmc_system_mut().other_network_mut(d);
+                network.service_id = Some(service_id);
+                network.scope = Some(scope);
+                if location_table != 0 {
+                    network.location_table = Some(location_table);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3274,10 +4554,14 @@ mod tests {
     }
 
     fn register_oda(pipeline: &mut Pipeline, group: u8, app_id: u16) {
+        register_oda_with_message(pipeline, group, app_id, 0);
+    }
+
+    fn register_oda_with_message(pipeline: &mut Pipeline, group: u8, app_id: u16, message: u16) {
         let assignment = vec![
             (0x1234, Offset::A),
             (block_b(3, 0, false, 0, group as u16), Offset::B),
-            (0, Offset::C),
+            (message, Offset::C),
             (app_id, Offset::D),
         ];
         feed_group(pipeline, &assignment);
@@ -3799,10 +5083,22 @@ mod tests {
     fn tmc_state_clears_on_station_change() {
         let mut pipeline = Pipeline::new(0.0);
         feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0001, 42));
+        register_tmc_system(&mut pipeline, 1 << 6);
         assert!(pipeline.data.tmc.is_some());
+        assert!(pipeline.data.tmc_system.is_some());
         feed_group(&mut pipeline, &group0(0x4321, 0, b"AB", None, false));
         assert!(pipeline.data.tmc.is_none());
         assert!(pipeline.data.tmc_fields.is_empty());
+        assert!(pipeline.data.tmc_system.is_none());
+    }
+
+    #[test]
+    fn tmc_system_clears_when_group_reassigned() {
+        let mut pipeline = Pipeline::new(0.0);
+        register_tmc_system(&mut pipeline, 1 << 6);
+        assert!(pipeline.data.tmc_system.is_some());
+        register_oda(&mut pipeline, GROUP_8A, 0x1234);
+        assert!(pipeline.data.tmc_system.is_none());
     }
 
     #[test]
@@ -3872,5 +5168,359 @@ mod tests {
         decoder.reset();
         assert_eq!(decoder.wall_clock_ms(), Some(5_000));
         assert_eq!(decoder.pipelines[0].now_ms, Some(5_000));
+    }
+
+    #[test]
+    fn tmc_event_subset_lookup() {
+        assert!(TMC_EVENTS
+            .windows(2)
+            .all(|pair| pair[0].code < pair[1].code));
+        let info = tmc_event(101).expect("stationary traffic");
+        assert_eq!(info.description, "stationary traffic");
+        assert_eq!(info.nature, TmcEventNature::Information);
+        assert_eq!(info.urgency, TmcUrgency::Urgent);
+        assert_eq!(info.quantifier, TmcQuantifier::SmallNumber);
+        assert_eq!(info.update_class, 1);
+        assert_eq!(info.update_class_name(), Some("Level of service"));
+
+        let accident = tmc_event(202).expect("serious accident");
+        assert_eq!(accident.update_class_name(), Some("Accidents"));
+        assert_eq!(accident.urgency.name(), "urgent");
+
+        let delay = tmc_event(1601).expect("delays");
+        assert_eq!(delay.description, "delays (Q)");
+        assert_eq!(delay.quantifier, TmcQuantifier::UpToMinutes);
+        assert_eq!(delay.update_class_name(), Some("Delays"));
+
+        let null = tmc_event(TMC_EVENT_NULL).expect("null message");
+        assert_eq!(null.nature, TmcEventNature::Silent);
+        assert_eq!(null.update_class_name(), Some("Special messages"));
+
+        assert!(tmc_event(0).is_none());
+        assert!(tmc_event(3).is_none());
+        assert!(tmc_event(2048).is_none());
+        assert_eq!(tmc_update_class_name(3), Some("Accidents"));
+        assert_eq!(tmc_update_class_name(31), Some("Special messages"));
+        assert_eq!(tmc_update_class_name(32), None);
+        assert_eq!(tmc_update_class_name(0), None);
+
+        let message = TmcMessage {
+            event: 101,
+            single_group: true,
+            ..TmcMessage::default()
+        };
+        assert_eq!(message.event_description(), Some("stationary traffic"));
+        assert_eq!(message.update_class(), Some(1));
+        assert_eq!(message.urgency(), Some(TmcUrgency::Urgent));
+        assert_eq!(message.urgency_name(), Some("urgent"));
+        assert_eq!(message.nature(), Some(TmcEventNature::Information));
+        assert_eq!(message.nature_name(), Some("information"));
+        assert!(!message.is_null_event());
+    }
+
+    #[test]
+    fn tmc_optional_content_values_decode() {
+        let duration = TmcField {
+            label: 0,
+            name: "Duration",
+            value: 3,
+        };
+        assert!(duration.is_duration());
+        assert_eq!(duration.duration_name(), Some("1 hour"));
+        assert_eq!(duration.duration_minutes(), Some(60));
+        assert_eq!(duration.value_text().as_deref(), Some("1 hour"));
+
+        let control = TmcField {
+            label: 1,
+            name: "Control code",
+            value: 5,
+        };
+        assert_eq!(control.value_text().as_deref(), Some("diversion advice"));
+
+        let length = TmcField {
+            label: 2,
+            name: "Length of route affected",
+            value: 5,
+        };
+        assert_eq!(length.route_length_km(), Some(5));
+        assert_eq!(length.value_text().as_deref(), Some("5 km"));
+        let longer = TmcField {
+            label: 2,
+            name: "Length of route affected",
+            value: 20,
+        };
+        assert_eq!(longer.route_length_km(), Some(45));
+
+        let speed = TmcField {
+            label: 3,
+            name: "Speed limit advice",
+            value: 10,
+        };
+        assert_eq!(speed.speed_limit_kmh(), Some(50));
+        assert_eq!(speed.value_text().as_deref(), Some("50 km/h"));
+
+        let supplementary = TmcField {
+            label: 6,
+            name: "Supplementary information code",
+            value: 12,
+        };
+        assert_eq!(
+            supplementary.value_text().as_deref(),
+            Some("drive carefully")
+        );
+
+        let additional_event = TmcField {
+            label: 9,
+            name: "Additional event",
+            value: 101,
+        };
+        assert_eq!(
+            additional_event.value_text().as_deref(),
+            Some("stationary traffic")
+        );
+
+        let destination = TmcField {
+            label: 0x0b,
+            name: "Destination",
+            value: TMC_LOCATION_EVERYBODY as u32,
+        };
+        assert_eq!(destination.value_text().as_deref(), Some("everybody"));
+
+        let separator = TmcField {
+            label: 0x0e,
+            name: "Separator",
+            value: 0,
+        };
+        assert!(separator.is_separator());
+        assert_eq!(separator.value_text(), None);
+
+        let quantifier = TmcField {
+            label: 4,
+            name: "Quantifier",
+            value: 3,
+        };
+        assert_eq!(quantifier.value_text(), None);
+        assert_eq!(tmc_control_code_name(7), Some("extent + 16"));
+        assert_eq!(
+            tmc_supplementary_info(1),
+            Some("heavy lorries are recommended to avoid the area")
+        );
+        assert_eq!(tmc_supplementary_info(200), None);
+    }
+
+    fn register_tmc_system(pipeline: &mut Pipeline, message: u16) {
+        register_oda_with_message(pipeline, GROUP_8A, ODA_TMC, message);
+    }
+
+    #[test]
+    fn tmc_system_information_decodes_variants() {
+        let mut pipeline = Pipeline::new(0.0);
+        // Variant 0: LTN 1, AFI set, mode clear, scope international + urban.
+        register_tmc_system(&mut pipeline, (1 << 6) | (1 << 5) | 0b1001);
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.location_table, Some(1));
+        assert_eq!(info.encrypted, Some(false));
+        assert!(!info.is_encrypted());
+        assert!(info.afi);
+        assert!(!info.mode);
+        assert!(info.scope.international);
+        assert!(info.scope.urban);
+        assert!(!info.scope.national);
+        assert_eq!(info.scope.names(), vec!["international", "urban"]);
+        assert_eq!(pipeline.data.tmc_location_table(), Some(1));
+
+        // Variant 1: gap 2 (8 s), SID 7, LTCC 0xD.
+        register_tmc_system(&mut pipeline, (1 << 14) | (2 << 12) | (7 << 6) | 0x0d);
+        // Variant 2: LTECC 0xE0.
+        register_tmc_system(&mut pipeline, (2 << 14) | 0xe0);
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.gap, Some(2));
+        assert_eq!(info.gap_seconds(), Some(8));
+        assert_eq!(info.service_id, Some(7));
+        assert_eq!(info.ltcc, Some(0x0d));
+        assert_eq!(info.ltecc, Some(0xe0));
+        assert_eq!(info.country_code(0, None), Some("de"));
+        assert_eq!(pipeline.data.tmc_country_code(), Some("de"));
+        assert_eq!(pipeline.data.tmc_location_table(), Some(1));
+    }
+
+    #[test]
+    fn tmc_encryption_flags_and_ltn() {
+        let mut pipeline = Pipeline::new(0.0);
+        // Variant 0 with LTN 0 announces encrypted location codes.
+        register_tmc_system(&mut pipeline, 0);
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.encrypted, Some(true));
+        assert!(info.is_encrypted());
+        assert_eq!(info.location_table, None);
+        assert_eq!(pipeline.data.tmc_location_table(), None);
+
+        // An encrypted user message still decodes the clear event fields.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x08, 0x0065, 0x1234));
+        let tmc = pipeline.data.tmc.expect("TMC message");
+        assert_eq!(tmc.event, 101);
+        assert_eq!(tmc.event_description(), Some("stationary traffic"));
+        assert!(tmc.location_encrypted);
+        assert_eq!(tmc.location, 0x1234);
+
+        // Encryption administration group: static test, SID 7, ENCID 31,
+        // LTNBE 1.  It must not replace the user message.
+        let eag = group8a(0x1234, 0, (1 << 11) | (7 << 5) | 31, 1 << 10);
+        feed_group(&mut pipeline, &eag);
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert!(info.is_encrypted());
+        assert_eq!(info.service_id, Some(7));
+        assert_eq!(info.encryption_id, Some(31));
+        assert_eq!(info.location_table_before_encryption, Some(1));
+        assert_eq!(info.test_mode, Some(TmcTestMode::Static));
+        assert_eq!(pipeline.data.tmc_location_table(), Some(1));
+        assert_eq!(pipeline.data.tmc.expect("user message").event, 101);
+        assert!(pipeline.tmc_pending.is_none());
+    }
+
+    #[test]
+    fn tmc_tuning_info_and_other_networks() {
+        let mut pipeline = Pipeline::new(0.0);
+        // Variant 4 carries SPN characters 1-4, variant 5 characters 5-8.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x14, 0x5445, 0x5354));
+        feed_group(&mut pipeline, &group8a(0x1234, 0x15, 0x544d, 0x4320));
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert_eq!(info.service_provider_name, "TESTTMC");
+
+        // Variant 9: another network with LTN 2, national + urban scope,
+        // SID 7 and PI 0x4321.
+        feed_group(
+            &mut pipeline,
+            &group8a(0x1234, 0x19, (2 << 10) | (0b0101 << 6) | 7, 0x4321),
+        );
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        let network = info
+            .other_networks
+            .iter()
+            .find(|network| network.pi == 0x4321)
+            .expect("other network");
+        assert_eq!(network.location_table, Some(2));
+        assert_eq!(network.service_id, Some(7));
+        let scope = network.scope.expect("scope");
+        assert!(scope.national);
+        assert!(scope.urban);
+        assert!(!scope.international);
+
+        // Variant 6: two alternative frequencies for the same network.
+        feed_group(
+            &mut pipeline,
+            &group8a(0x1234, 0x16, (95 << 8) | 100, 0x4321),
+        );
+        // Variant 7: tuning and mapped frequency.
+        feed_group(
+            &mut pipeline,
+            &group8a(0x1234, 0x17, (95 << 8) | 100, 0x4321),
+        );
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        let network = info
+            .other_networks
+            .iter()
+            .find(|network| network.pi == 0x4321)
+            .expect("other network");
+        assert_eq!(network.frequencies, vec![95, 100]);
+        assert_eq!(network.frequencies_mhz(), vec![97.0, 97.5]);
+        assert_eq!(network.tuning_frequency, Some(95));
+        assert_eq!(network.mapped_frequency, Some(100));
+
+        // A tuning group is not a user message.
+        assert!(pipeline.data.tmc.is_none());
+        // Variant 8 advertises one or two further PI codes.
+        feed_group(&mut pipeline, &group8a(0x1234, 0x18, 0x4321, 0x4322));
+        let info = pipeline.data.tmc_system_info().expect("system info");
+        assert!(info.other_networks.iter().any(|n| n.pi == 0x4322));
+    }
+
+    #[test]
+    fn tmc_location_codes_and_country_table() {
+        assert_eq!(tmc_location_kind(0), TmcLocationKind::NoLocation);
+        assert_eq!(tmc_location_kind(1), TmcLocationKind::Point);
+        assert_eq!(tmc_location_kind(63_487), TmcLocationKind::Point);
+        assert_eq!(tmc_location_kind(63_488), TmcLocationKind::Reserved);
+        assert_eq!(
+            tmc_location_kind(TMC_LOCATION_EVERYBODY),
+            TmcLocationKind::Everybody
+        );
+        assert_eq!(
+            tmc_location_kind(TMC_LOCATION_SILENT),
+            TmcLocationKind::Silent
+        );
+        assert_eq!(
+            tmc_location_kind(TMC_LOCATION_NONE),
+            TmcLocationKind::NoLocation
+        );
+
+        let foreign = TMC_LOCATION_FOREIGN_MASK | (13 << 6) | 2;
+        assert_eq!(
+            tmc_location_kind(foreign),
+            TmcLocationKind::ForeignTable {
+                country: 13,
+                location_table: 2
+            }
+        );
+        assert_eq!(tmc_location_kind(foreign).foreign_table(), Some((13, 2)));
+        assert!(tmc_location_kind(1).is_point());
+
+        let message = TmcMessage {
+            location: foreign,
+            ..TmcMessage::default()
+        };
+        assert_eq!(message.location_country(Some(0xe0)), Some("de"));
+        assert_eq!(message.location_country(None), None);
+
+        assert_eq!(rds_country_code(13, 0xe0), Some("de"));
+        assert_eq!(rds_country_code(1, 0xe1), Some("gr"));
+        assert_eq!(rds_country_code(15, 0xe1), Some("fr"));
+        assert_eq!(rds_country_code(1, 0xf2), Some("kw"));
+        assert_eq!(rds_country_code(0, 0xe0), None);
+        assert_eq!(rds_country_code(13, 0x00), None);
+    }
+
+    #[test]
+    fn rt_plus_version_b_group_keeps_last_valid_tags() {
+        let mut pipeline = Pipeline::new(0.0);
+        register_oda(&mut pipeline, 22, ODA_RT_PLUS);
+        register_oda(&mut pipeline, 23, ODA_RT_PLUS);
+
+        let bits = rt_plus_bits((1, 0, 4), (2, 6, 8));
+        feed_group(&mut pipeline, &rt_plus_group(0x1234, 22, bits));
+        assert!(pipeline.data.rt_plus.is_some());
+
+        // RT+ is version-A only.  A version-B group in an RT+-assigned group
+        // carries the PI in block C and must not clear the valid tags.
+        let version_b = vec![
+            (0x1234, Offset::A),
+            (block_b(11, 1, false, 0, 0), Offset::B),
+            (0x1234, Offset::CPrime),
+            (0xbeef, Offset::D),
+        ];
+        feed_group(&mut pipeline, &version_b);
+        assert!(pipeline.data.rt_plus.is_some());
+        let payload = pipeline.data.oda_payload(23).expect("ODA payload");
+        assert!(payload.version_b);
+        assert_eq!(payload.rt_plus(), None);
+        assert_eq!(
+            pipeline.data.rt_plus.expect("tags").tags[0],
+            Some(RtPlusTag {
+                content_type: 1,
+                start: 0,
+                length: 4
+            })
+        );
+
+        // The 3A message bits expose the RT+ control fields.
+        register_oda_with_message(&mut pipeline, 22, ODA_RT_PLUS, 0x2f05);
+        let registration = pipeline
+            .data
+            .rt_plus_registration()
+            .expect("RT+ registration");
+        assert!(registration.ert);
+        assert!(!registration.cb);
+        assert_eq!(registration.server_control_bits, 0x0f);
+        assert_eq!(registration.template_number, 5);
     }
 }
