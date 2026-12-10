@@ -52,6 +52,9 @@ enum Command {
     SpectrumWindow(u32),
     SpectrumAvg(u32),
     SpectrumOverlap(f32),
+    Filter2(i32),
+    Sweep(f64, f64, f64, f64),
+    IndependentSideband(bool),
     Delete,
 }
 
@@ -92,6 +95,9 @@ fn usage() {
            --window N|name       spectrum window type\n\
            --spectrum-avg N      spectrum FFT averages\n\
            --spectrum-overlap F  spectrum overlap 0..0.95\n\
+           --filter2 N           secondary filter blocking factor\n\
+           --sweep RATE DUR PERIOD START  linear/Doppler sweep\n\
+           --isb ON|OFF          independent sideband\n\
            --lifetime BLOCKS     set dynamic channel lifetime\n\
            --delete              delete a dynamic channel\n\
            --interactive         read commands from stdin\n",
@@ -217,6 +223,16 @@ fn main() {
             "--spectrum-overlap" => {
                 args.command = Some(Command::SpectrumOverlap(need().parse().unwrap_or(0.0)))
             }
+            "--filter2" => args.command = Some(Command::Filter2(need().parse().unwrap_or(0))),
+            "--sweep" => {
+                args.command = Some(Command::Sweep(
+                    need().parse().unwrap_or(0.0),
+                    need().parse().unwrap_or(0.0),
+                    need().parse().unwrap_or(0.0),
+                    need().parse().unwrap_or(0.0),
+                ))
+            }
+            "--isb" => args.command = Some(Command::IndependentSideband(parse_bool_arg(&need()))),
             "--lifetime" => args.command = Some(Command::Lifetime(need().parse().unwrap_or(0))),
             "--delete" => args.command = Some(Command::Delete),
             "--interactive" => interactive = true,
@@ -421,6 +437,11 @@ fn run(
                     Command::SpectrumWindow(v) => client.set_spectrum_window(ssrc, *v)?,
                     Command::SpectrumAvg(v) => client.set_spectrum_avg(ssrc, *v)?,
                     Command::SpectrumOverlap(v) => client.set_spectrum_overlap(ssrc, *v)?,
+                    Command::Filter2(v) => client.set_filter2(ssrc, *v)?,
+                    Command::Sweep(r, d, p, s) => {
+                        client.set_sweep(ssrc, Some(*r), Some(*d), Some(*p), Some(*s))?
+                    }
+                    Command::IndependentSideband(v) => client.set_independent_sideband(ssrc, *v)?,
                     Command::Delete => client.set_lifetime(ssrc, 0)?,
                     _ => {}
                 }

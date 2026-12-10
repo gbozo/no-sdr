@@ -305,6 +305,42 @@ impl ControlClient {
         })
     }
 
+    pub fn set_filter2(&self, ssrc: u32, blocks: i32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.int(StatusType::FILTER2, blocks.abs().min(10) as i64);
+        })
+    }
+
+    pub fn set_sweep(
+        &self,
+        ssrc: u32,
+        rate: Option<f64>,
+        duration: Option<f64>,
+        period: Option<f64>,
+        start: Option<f64>,
+    ) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            if let Some(v) = rate {
+                e.double(StatusType::SWEEP_RATE, v);
+            }
+            if let Some(v) = duration {
+                e.double(StatusType::SWEEP_DURATION, v.abs());
+            }
+            if let Some(v) = period {
+                e.double(StatusType::SWEEP_PERIOD, v.abs());
+            }
+            if let Some(v) = start {
+                e.double(StatusType::SWEEP_START, v);
+            }
+        })
+    }
+
+    pub fn set_independent_sideband(&self, ssrc: u32, on: bool) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.boolean(StatusType::INDEPENDENT_SIDEBAND, on);
+        })
+    }
+
     pub fn set_preset(&self, ssrc: u32, preset: &str) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
             e.string(StatusType::PRESET, preset);
