@@ -60,6 +60,11 @@ Working rules for this pass:
 - `10e592c` RDS AF Method B, LF/MF tables, ODA routing.
 - `c3e81c1` Soapy rate/gain, scale_AD, driver gain tables.
 - `c910376` WFM tuned frequency -> RDS AF classification.
+- `5a7389a` Ogg Opus recording.
+- `6ba3e87` A-law/RTCP/status/channel lifecycle parity.
+- `0860416` Opus encoder settings + DTX clock.
+- `5a60093` RDS region-2 AF and RT+ ODA.
+- `3e8d53b` frequency-less sections and dynamic defaults.
 
 ## Open items
 
@@ -82,6 +87,8 @@ Working rules for this pass:
    full reorder/resequence queues are not.
 7. Spectrum wideband now handles negative-shift inversion, mirror blanking,
    averaging clamps and full-span groups; it still reconstructs history from
-   overlap-save blocks rather than a front-end raw-A/D ring.  Remaining RDS
-   work is ODA/EON variants and RDS2; a standalone rdsd stream is not ported.
-8. Tests: expand parity-focused coverage for config expansion and tools.
+   overlap-save blocks rather than a front-end raw-A/D ring.
+8. RTP starts with random seq/timestamp instead of C's job-number epoch;
+   static channels do not retune the LO at startup; real-input filter bin
+   selection near DC is the complex path; RDS remains in-process (no rdsd).
+9. Tests: expand parity-focused coverage for config expansion and tools.
