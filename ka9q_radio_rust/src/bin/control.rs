@@ -6,7 +6,9 @@ use std::process::exit;
 use std::time::Duration;
 
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::control::{channel_snr, parse_ssrc, ControlClient, StatusEvent};
+use ka9q_radio::control::{
+    channel_snr, parse_ssrc, section_data_group, select_channel, ControlClient, StatusEvent,
+};
 use ka9q_radio::modes::make_maddr;
 use ka9q_radio::rtp::Encoding;
 use ka9q_radio::status::{ChannelStatus, DemodType, FrontendStatus};
@@ -17,6 +19,7 @@ struct Args {
     status: Option<String>,
     config: Option<PathBuf>,
     section: Option<String>,
+    section_data: Option<std::net::SocketAddr>,
     ssrc: Option<u32>,
     tag: u64,
     iface: Option<String>,
@@ -103,8 +106,12 @@ fn usage() {
            --sweep RATE DUR PERIOD START  linear/Doppler sweep\n\
            --isb ON|OFF          independent sideband\n\
            --lifetime BLOCKS     set dynamic channel lifetime\n\
-           --delete              delete a dynamic channel\n\
-           --interactive         read commands from stdin\n",
+           --delete              delete a dynamic channel (LIFETIME 1)\n\
+           --interactive         read commands from stdin\n\
+         \n\
+         -c SECTION resolves the section preset, then the section's multicast\n\
+         data group, then a unique preset substring.  Unknown or ambiguous\n\
+         selections fail with the visible channel list; --ssrc bypasses it.\n",
         ka9q_radio::VERSION
     );
 }
@@ -121,6 +128,7 @@ fn main() {
         status: None,
         config: None,
         section: None,
+        section_data: None,
         ssrc: None,
         tag: 0,
         iface: None,
@@ -269,6 +277,10 @@ fn main() {
                 }
                 if let Some(sec) = &args.section {
                     config_channel = Some(sec.clone());
+                    // Map the config section onto the multicast group its
+                    // channels publish on; status beacons do not carry the
+                    // section name itself.
+                    args.section_data = section_data_group(&d, sec);
                 }
             }
             Err(e) => eprintln!("warning: {}: {e}", path.display()),
@@ -302,21 +314,35 @@ fn parse_freq(s: &str) -> f64 {
     ka9q_radio::config::parse_number(s).unwrap_or_else(|| s.parse().unwrap_or(0.0))
 }
 
-fn select_ssrc(client: &mut ControlClient, args: &Args) -> Result<Option<u32>> {
+/// Poll all channels and try to resolve the requested one.
+///
+/// With `-c SECTION`, an unresolved or ambiguous section is a hard error.
+/// Without a section a single visible channel is used; with several the
+/// caller decides (interactive mode starts unselected, commands error out).
+fn discover_channel(client: &mut ControlClient, args: &Args) -> Result<Option<u32>> {
     if let Some(s) = args.ssrc {
         return Ok(Some(s));
     }
     client.poll_all(args.tag)?;
     let _ = client.wait(Duration::from_millis(800));
-    if let Some(name) = &args.section {
-        let lower = name.to_ascii_lowercase();
-        for (ssrc, ch) in &client.channels {
-            if ch.preset.to_ascii_lowercase().contains(&lower) {
-                return Ok(Some(*ssrc));
-            }
-        }
+    match select_channel(&client.channels, args.section.as_deref(), args.section_data) {
+        Ok(ssrc) => Ok(Some(ssrc)),
+        Err(e) if args.section.is_some() => Err(Error::Other(e)),
+        Err(_) => Ok(None),
     }
-    Ok(client.channels.keys().copied().next())
+}
+
+/// Like [`discover_channel`] but a command always needs a channel: when no
+/// unique channel can be picked, return the resolver's candidate list.
+fn require_channel(client: &mut ControlClient, args: &Args) -> Result<u32> {
+    if let Some(s) = args.ssrc {
+        return Ok(s);
+    }
+    if let Some(ssrc) = discover_channel(client, args)? {
+        return Ok(ssrc);
+    }
+    select_channel(&client.channels, args.section.as_deref(), args.section_data)
+        .map_err(Error::Other)
 }
 
 fn print_frontend(f: &FrontendStatus) {
@@ -364,6 +390,35 @@ fn print_channel(c: &ChannelStatus) {
         power2dB(c.output_level),
         c.data_packets
     );
+    if let Some(rds) = &c.rds {
+        if rds.is_reportable() {
+            print!(
+                "        RDS PI {:04X}  PTY {} ({})",
+                rds.pi,
+                rds.pty,
+                rds.pty_name()
+            );
+            if !rds.ps.is_empty() {
+                print!("  PS \"{}\"", rds.ps);
+            }
+            if !rds.rt.is_empty() {
+                print!("  RT \"{}\"", rds.rt);
+            }
+            if !rds.af.is_empty() {
+                let af: Vec<String> = rds
+                    .af
+                    .iter()
+                    .map(|khz| format!("{:.1}", *khz as f64 / 1000.0))
+                    .collect();
+                print!("  AF {}", af.join(","));
+            }
+            println!(
+                "  {}{}",
+                if rds.tp { "TP " } else { "" },
+                if rds.synced { "synced" } else { "unsynced" }
+            );
+        }
+    }
 }
 
 fn run(
@@ -382,13 +437,19 @@ fn run(
         return Ok(());
     }
 
-    let ssrc = if let Some(Command::Status | Command::List) = args.command {
-        None
-    } else {
-        let mut a = Args {
+    let needs_channel = matches!(
+        args.command,
+        Some(ref cmd) if !matches!(cmd, Command::Status | Command::List)
+    );
+    let ssrc = if needs_channel {
+        // `-c SECTION` was already resolved against the config in main();
+        // keep it in sync with the section name that may have come from the
+        // command line only.
+        let a = Args {
             status: None,
             config: None,
-            section: config_channel.clone().or_else(|| args.section.clone()),
+            section: config_channel.or_else(|| args.section.clone()),
+            section_data: args.section_data,
             ssrc: args.ssrc,
             tag: args.tag,
             iface: None,
@@ -396,9 +457,11 @@ fn run(
             verbose: false,
             command: None,
         };
-        let s = select_ssrc(client, &a)?;
-        a.ssrc = s;
-        s
+        Some(require_channel(client, &a)?)
+    } else {
+        // Watch-only and interactive modes start without a channel; the
+        // interactive loop discovers one on demand.
+        args.ssrc
     };
 
     if let Some(cmd) = &args.command {
@@ -414,9 +477,10 @@ fn run(
             }
             Command::List => {}
             _ => {
+                // `require_channel` above already produced a candidate list
+                // when nothing unambiguous could be selected.
                 let Some(ssrc) = ssrc else {
-                    eprintln!("control: no channel found; specify --ssrc");
-                    return Ok(());
+                    return Err(Error::Other("no channel selected".into()));
                 };
                 match cmd {
                     Command::Tune(f) => client.tune(ssrc, *f)?,
@@ -450,7 +514,7 @@ fn run(
                         client.set_sweep(ssrc, Some(*r), Some(*d), Some(*p), Some(*s))?
                     }
                     Command::IndependentSideband(v) => client.set_independent_sideband(ssrc, *v)?,
-                    Command::Delete => client.set_lifetime(ssrc, 0)?,
+                    Command::Delete => client.delete_channel(ssrc)?,
                     _ => {}
                 }
                 client.poll(ssrc, args.tag)?;
@@ -490,7 +554,7 @@ fn print_event(ev: &StatusEvent, verbose: bool) {
 fn interactive_loop(client: &mut ControlClient, mut ssrc: Option<u32>, args: &Args) -> Result<()> {
     let stdin = io::stdin();
     if ssrc.is_none() {
-        ssrc = select_ssrc(client, args)?;
+        ssrc = discover_channel(client, args)?;
     }
     println!(
         "ka9q-radio control {} — channel {}; type 'help' for commands",

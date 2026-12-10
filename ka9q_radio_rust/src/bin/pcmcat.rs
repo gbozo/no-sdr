@@ -1,8 +1,10 @@
 //! `pcmcat` — copy an RTP PCM stream to stdout (or a child process).
 //!
 //! The C version is obsolete in favour of `pcmrecord --stdout`, but it is
-//! still useful for piping a single stream.  Options mirror the C tool:
-//! `-s/--ssrc`, `-q/--quiet`, `-v/--verbose` and `-V/--version`.
+//! still useful for piping a single stream.  The exact RTP payload bytes are
+//! written unchanged (after optional `-b 1` byte swapping), with opus/padding
+//! untouched.  Options mirror the C tool: `-s/--ssrc`, `-q/--quiet`,
+//! `-v/--verbose` and `-V/--version`.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -10,7 +12,8 @@ use std::process::{exit, Command, Stdio};
 
 use ka9q_radio::config::Dictionary;
 use ka9q_radio::control::parse_ssrc;
-use ka9q_radio::netaudio::AudioStream;
+use ka9q_radio::netaudio::{AudioStream, MAX_GAP_FRAMES};
+use ka9q_radio::record::payload_frame_bytes;
 
 fn usage() {
     eprintln!(
@@ -115,6 +118,11 @@ fn main() {
             eprintln!("pcmcat: {e}");
             exit(1)
         });
+    // `AudioPacket::payload` is empty unless exact-payload capture is on, and
+    // pcmcat's entire job is forwarding the RTP payload verbatim.  Opus needs
+    // no decoding here (the raw packets are the output), so skip it.
+    stream.set_raw_payload(true);
+    stream.set_decode_opus_in_raw(false);
     let mut child = exec.map(|cmd| {
         let mut parts = cmd.split_whitespace();
         let prog = parts.next().unwrap_or("aplay");
@@ -165,6 +173,18 @@ fn main() {
                     ) {
                         for pair in payload.chunks_exact_mut(2) {
                             pair.swap(0, 1);
+                        }
+                    }
+                }
+                // Fill an RTP timestamp gap with silence like the C pcmcat,
+                // but cap it at a fixed frame count (the C tool uses
+                // FULL_SAMPRATE, i.e. one second, which is far too much).
+                if pkt.gap_samples > 0 {
+                    if let Some(frame_bytes) = payload_frame_bytes(pkt.encoding, pkt.channels) {
+                        let frames = pkt.gap_samples.min(MAX_GAP_FRAMES) as usize;
+                        let zeros = vec![0u8; frames * frame_bytes];
+                        if !emit_bytes(&zeros, &mut child) {
+                            return;
                         }
                     }
                 }

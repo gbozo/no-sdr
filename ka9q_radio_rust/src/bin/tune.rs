@@ -5,7 +5,7 @@ use std::process::exit;
 use std::time::Duration;
 
 use ka9q_radio::config::Dictionary;
-use ka9q_radio::control::ControlClient;
+use ka9q_radio::control::{parse_ssrc, section_data_group, select_channel, ControlClient};
 
 fn main() {
     let mut status = None;
@@ -24,17 +24,22 @@ fn main() {
         };
         match a.as_str() {
             "-h" | "--help" => {
-                println!("usage: tune [-s STATUS] [-c SECTION] [--ssrc HEX] FREQ [config.conf]");
+                println!(
+                    "usage: tune [-s STATUS] [-c SECTION] [--ssrc HEX] FREQ [config.conf]"
+                );
                 exit(0);
             }
             "-s" | "--status" => status = Some(need()),
             "-c" | "--channel" => section = Some(need()),
             "--ssrc" => {
                 let v = need();
-                ssrc = Some(
-                    u32::from_str_radix(v.trim_start_matches("0x"), 16)
-                        .unwrap_or_else(|_| v.parse().unwrap_or(0)),
-                );
+                match parse_ssrc(&v) {
+                    Some(s) => ssrc = Some(s),
+                    None => {
+                        eprintln!("tune: invalid SSRC {v} (hex needs a 0x prefix)");
+                        exit(2);
+                    }
+                }
             }
             "--iface" => iface = Some(need()),
             _ if a.starts_with('-') => {
@@ -54,17 +59,14 @@ fn main() {
         eprintln!("tune: frequency missing");
         exit(2);
     };
+    let mut section_data = None;
     if let Some(path) = &config {
         if let Ok(d) = Dictionary::load(path) {
             if status.is_none() {
                 status = Some(d.get_string("global", "status", "radiod.local").to_string());
             }
-            if ssrc.is_none() {
-                if let Some(sec) = &section {
-                    // The server's SSRC is a hash of channel name+freq; without
-                    // the algorithm we discover it from the status beacons.
-                    let _ = sec;
-                }
+            if let Some(sec) = &section {
+                section_data = section_data_group(&d, sec);
             }
         }
     }
@@ -79,17 +81,16 @@ fn main() {
             exit(1)
         });
         let _ = client.wait(Duration::from_millis(800));
-        if let Some(sec) = &section {
-            let lower = sec.to_ascii_lowercase();
-            ssrc = client
-                .channels
-                .iter()
-                .find(|(_, c)| c.preset.to_ascii_lowercase().contains(&lower))
-                .map(|(s, _)| *s);
-        }
-        if ssrc.is_none() {
-            ssrc = client.channels.keys().copied().next();
-        }
+        // Deterministic: exact preset, then the config section's data group,
+        // then a unique substring.  No silent "first channel in the map".
+        ssrc = Some(
+            select_channel(&client.channels, section.as_deref(), section_data).unwrap_or_else(
+                |e| {
+                    eprintln!("tune: {e}");
+                    exit(1)
+                },
+            ),
+        );
     }
     let Some(ssrc) = ssrc else {
         eprintln!("tune: no channel found; use --ssrc");

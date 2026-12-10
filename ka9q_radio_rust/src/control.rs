@@ -13,22 +13,38 @@ use crate::status::{
     decode_status, ChannelStatus, DemodType, Encoder, FrontendStatus, PacketType, StatusType,
 };
 use crate::util::power2dB;
-use crate::{Result, DEFAULT_MCAST_PORT, DEFAULT_STAT_PORT, PKTSIZE};
+use crate::{Result, DEFAULT_RTP_PORT, DEFAULT_STAT_PORT, PKTSIZE};
 
 /// A client session connected to one radiod status group.
+///
+/// `radiod` publishes status beacons and accepts commands on the same
+/// multicast group and port (`group:5006` by default, `DEFAULT_STAT_PORT`).
+/// Earlier versions of this client resolved the group on the RTP port and
+/// duplicated every command to both 5004 and 5006; that split is gone — all
+/// traffic uses the single resolved status group.
 pub struct ControlClient {
     cmd: UdpSocket,
     listen: UdpReceiver,
-    /// Passive channel-status beacons arrive on `group:5006` in the C tools.
-    /// The Rust radiod also binds commands on the configured group port, so
-    /// the two addresses are kept separate here.
-    status_listen: Option<UdpReceiver>,
     group: SocketAddr,
-    /// Legacy/C-compatible command destination (`group:5006`).
-    compat_dest: Option<SocketAddr>,
     pub frontend: FrontendStatus,
     pub channels: HashMap<u32, ChannelStatus>,
     pub verbose: u8,
+}
+
+/// Resolve a `-s/--group`/config `[global] status` value to the status group.
+///
+/// An explicit `host:port` wins; a bare name or address gets
+/// [`DEFAULT_STAT_PORT`], matching `resolve_mcast(target, ..., DEFAULT_STAT_PORT)`
+/// in the C tools.  As a last resort a site name is hashed to a multicast
+/// group, exactly as radiod does.
+pub fn resolve_status_group(status: &str) -> SocketAddr {
+    match parse_dest(status, DEFAULT_STAT_PORT) {
+        Ok(g) => g,
+        Err(_) => {
+            let ip = Ipv4Addr::from(make_maddr(status));
+            SocketAddr::new(ip.into(), DEFAULT_STAT_PORT)
+        }
+    }
 }
 
 impl ControlClient {
@@ -46,72 +62,36 @@ impl ControlClient {
         iface: Option<&str>,
         source: Option<IpAddr>,
     ) -> Result<Self> {
-        let group = match parse_dest(status, DEFAULT_MCAST_PORT) {
-            Ok(g) => g,
-            Err(_) => {
-                let ip = Ipv4Addr::from(make_maddr(status));
-                SocketAddr::new(ip.into(), DEFAULT_MCAST_PORT)
-            }
+        let group = resolve_status_group(status);
+        let wildcard = |port: u16| match group {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
         };
-        let bind = match group {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let cmd = UdpSocket::bind(bind)?;
-        cmd.set_read_timeout(Some(Duration::from_millis(500)))?;
+        // Commands are sent from an ephemeral port; poll replies are unicast
+        // back to this socket as well as to the status group, so the reply
+        // port is learned from the command itself (`pkt.source`).
+        let cmd = UdpSocket::bind(wildcard(0))?;
+        cmd.set_read_timeout(Some(Duration::from_millis(20)))?;
         let _ = cmd.set_multicast_loop_v4(true);
-        let local = SocketAddr::new(
-            match group {
-                SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            },
-            group.port(),
-        );
+        // Join the status group only for multicast.  For a unicast status
+        // address radiod itself owns that port; binding it here with
+        // SO_REUSEPORT would let the kernel divert our own command datagrams
+        // away from radiod.  Unicast replies arrive on the command socket
+        // instead (`pkt.source`), so the listener is unnecessary there.
+        let multicast = group.ip().is_multicast();
         let listen = UdpReceiver::bind_source(
-            local,
-            group.ip().is_multicast().then_some(group),
+            wildcard(if multicast { group.port() } else { 0 }),
+            multicast.then_some(group),
             source,
             iface,
         )?;
         let _ = set_multicast_all(listen.socket(), false);
-        listen.set_read_timeout(Some(Duration::from_millis(250)))?;
+        listen.set_read_timeout(Some(Duration::from_millis(if multicast { 40 } else { 1 })))?;
         let _ = set_multicast_interface(&cmd, group, iface);
-        // The C tools resolve the status group with DEFAULT_STAT_PORT (5006),
-        // while this port binds commands on the configured port (usually
-        // 5004).  Join 5006 for passive channel beacons unless the caller
-        // already asked for it, and send commands to both defaults so the
-        // tool works with either daemon.
-        let status_listen = if group.port() != DEFAULT_STAT_PORT {
-            let status_local = match group {
-                SocketAddr::V4(_) => {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_STAT_PORT)
-                }
-                SocketAddr::V6(_) => {
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_STAT_PORT)
-                }
-            };
-            let status_group = group
-                .ip()
-                .is_multicast()
-                .then(|| SocketAddr::new(group.ip(), DEFAULT_STAT_PORT));
-            UdpReceiver::bind_source(status_local, status_group, source, iface)
-                .ok()
-                .map(|r| {
-                    let _ = set_multicast_all(r.socket(), false);
-                    let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
-                    r
-                })
-        } else {
-            None
-        };
-        let compat_dest = (group.port() == DEFAULT_MCAST_PORT)
-            .then(|| SocketAddr::new(group.ip(), DEFAULT_STAT_PORT));
         Ok(Self {
             cmd,
             listen,
-            status_listen,
             group,
-            compat_dest,
             frontend: FrontendStatus::default(),
             channels: HashMap::new(),
             verbose: 0,
@@ -122,27 +102,15 @@ impl ControlClient {
         self.group
     }
 
-    fn send_encoder(&self, enc: Encoder, dest: Option<SocketAddr>) -> Result<()> {
-        let packet = enc.finish();
-        match dest {
-            Some(d) => {
-                self.cmd.send_to(&packet, d)?;
-            }
-            None => {
-                self.cmd.send_to(&packet, self.group)?;
-                if let Some(d) = self.compat_dest {
-                    if d != self.group {
-                        // The C daemon listens on the status port; the Rust
-                        // daemon listens on the configured control port.
-                        let _ = self.cmd.send_to(&packet, d);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn send_raw(&self, ssrc: u32, tag: u64, build: impl FnOnce(&mut Encoder)) -> Result<()> {
+    /// Build a command packet, including the leading packet-type byte.
+    ///
+    /// Kept separate from the socket so command encoding can be tested (and
+    /// reused by tools that batch commands) without a live network.
+    pub fn command_packet(
+        ssrc: u32,
+        tag: u64,
+        build: impl FnOnce(&mut Encoder),
+    ) -> Vec<u8> {
         let mut e = Encoder::with_capacity(256);
         e.buf.push(PacketType::Command as u8);
         e.int32(StatusType::OUTPUT_SSRC, ssrc);
@@ -151,7 +119,18 @@ impl ControlClient {
         }
         build(&mut e);
         e.eol();
-        self.send_encoder(e, None)
+        e.finish()
+    }
+
+    /// Send a packet to the single resolved status group.
+    fn send_packet(&self, packet: &[u8]) -> Result<()> {
+        self.cmd.send_to(packet, self.group)?;
+        Ok(())
+    }
+
+    pub fn send_raw(&self, ssrc: u32, tag: u64, build: impl FnOnce(&mut Encoder)) -> Result<()> {
+        let packet = Self::command_packet(ssrc, tag, build);
+        self.send_packet(&packet)
     }
 
     pub fn poll_frontend(&self) -> Result<()> {
@@ -365,27 +344,35 @@ impl ControlClient {
         })
     }
 
+    /// Delete a dynamic channel.
+    ///
+    /// `radio.c` only counts a lifetime down while it is positive
+    /// (`if(chan->lifetime > 0 && --chan->lifetime <= 0)`), so `LIFETIME 0`
+    /// means *never expire* — the opposite of a delete.  A lifetime of one
+    /// block makes the channel worker tear itself down after the next block.
+    pub fn delete_channel(&self, ssrc: u32) -> Result<()> {
+        self.set_lifetime(ssrc, 1)
+    }
+
     pub fn set_dest(&self, ssrc: u32, dest: SocketAddr) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
             e.socket(StatusType::OUTPUT_DATA_DEST_SOCKET, &dest);
         })
     }
 
-    /// Receive one status packet from the command reply socket, the passive
-    /// channel-status group, or the configured status group, updating
-    /// `frontend` and `channels`.
+    /// Receive one status packet from the passive status group or from a
+    /// unicast poll reply, updating `frontend` and `channels`.
+    ///
+    /// The status group is always serviced first.  If the command-reply
+    /// socket were read first it would consume its full timeout on every
+    /// call, so an all-channel poll would only collect one channel per
+    /// timeout instead of draining the burst of beacons.
     pub fn recv(&mut self) -> Option<StatusEvent> {
         let mut buf = [0u8; PKTSIZE];
         for _ in 0..8 {
-            let got = match self.cmd.recv_from(&mut buf) {
+            let got = match self.listen.recv(&mut buf) {
                 Ok(v) => Some(v),
-                Err(_) => match self.status_listen.as_ref() {
-                    Some(r) => match r.recv(&mut buf) {
-                        Ok(v) => Some(v),
-                        Err(_) => self.listen.recv(&mut buf).ok(),
-                    },
-                    None => self.listen.recv(&mut buf).ok(),
-                },
+                Err(_) => self.cmd.recv_from(&mut buf).ok(),
             };
             let Some((n, src)) = got else {
                 return None;
@@ -410,14 +397,17 @@ impl ControlClient {
     }
 
     /// Wait up to `timeout` for status events.
+    ///
+    /// Keeps collecting for the whole window; `recv()` already bounds each
+    /// individual socket read, so an all-channel poll has time to stagger its
+    /// replies across the connected channels instead of stopping at the first
+    /// quiet gap.
     pub fn wait(&mut self, timeout: Duration) -> Vec<StatusEvent> {
         let end = Instant::now() + timeout;
         let mut events = Vec::new();
         while Instant::now() < end {
             if let Some(e) = self.recv() {
                 events.push(e);
-            } else {
-                break;
             }
         }
         events
@@ -452,6 +442,175 @@ pub fn channel_data_name(cfg: &ChannelConfig) -> String {
     cfg.data
         .clone()
         .unwrap_or_else(|| format!("{}.local", cfg.name.replace(' ', "-")))
+}
+
+/// Resolve the data group a config section's channels publish on.
+///
+/// `radiod` uses the section's `data` key, then `[global] data`, then the
+/// `<section>.local` convention (`modes.c`/`radio.c`).  Tools use this to map
+/// `-c SECTION` onto the channels whose status beacon reports that output
+/// group, because the channel name itself is not part of the C status format.
+pub fn section_data_group(dict: &Dictionary, section: &str) -> Option<SocketAddr> {
+    if let Some(v) = dict.get(section, "data") {
+        if let Ok(sa) = parse_dest(v, DEFAULT_RTP_PORT) {
+            return Some(sa);
+        }
+    }
+    if let Some(v) = dict.get("global", "data") {
+        if let Ok(sa) = parse_dest(v, DEFAULT_RTP_PORT) {
+            return Some(sa);
+        }
+    }
+    let name = format!("{}.local", section.replace(' ', "-"));
+    if let Ok(sa) = parse_dest(&name, DEFAULT_RTP_PORT) {
+        return Some(sa);
+    }
+    Some(SocketAddr::new(
+        Ipv4Addr::from(make_maddr(&name)).into(),
+        DEFAULT_RTP_PORT,
+    ))
+}
+
+/// Deterministically pick one channel from a set of status beacons.
+///
+/// Selection order:
+///
+/// 1. an exact (case-insensitive) preset/section match,
+/// 2. the config section's output data group, which both resolves sections
+///    whose preset differs from the section name and disambiguates duplicate
+///    presets,
+/// 3. a unique substring match on the preset,
+/// 4. the only channel, when no section was requested.
+///
+/// Anything else is an error naming the candidates and their SSRCs.  A plain
+/// `HashMap` iteration order is never used, so repeated invocations always
+/// choose the same channel.  The caller should present `--ssrc` as the
+/// escape hatch.
+pub fn select_channel(
+    channels: &HashMap<u32, ChannelStatus>,
+    section: Option<&str>,
+    data_group: Option<SocketAddr>,
+) -> std::result::Result<u32, String> {
+    if channels.is_empty() {
+        return Err(
+            "no channels found (is radiod running and publishing status on this group?)".into(),
+        );
+    }
+    let Some(section) = section.map(str::trim).filter(|s| !s.is_empty()) else {
+        if channels.len() == 1 {
+            return Ok(*channels.keys().next().unwrap());
+        }
+        let ssrcs = sorted_ssrcs(channels);
+        return Err(format!(
+            "multiple channels are visible; select one with -c SECTION or --ssrc HEX ({})",
+            describe_channels(channels, &ssrcs)
+        ));
+    };
+    let needle = section.to_ascii_lowercase();
+
+    // 1. Exact preset/section name.
+    let exact = matching(channels, |c| c.preset.eq_ignore_ascii_case(&needle));
+    if let [one] = exact.as_slice() {
+        return Ok(*one);
+    }
+
+    // 2. Output data group from the config section.  This disambiguates
+    //    sections that share a preset (e.g. two "fm" sections), and resolves
+    //    sections whose preset differs from the config section name.
+    if let Some(group) = data_group {
+        let on_group = matching(channels, |c| {
+            c.output_dest
+                .map(|d| d.ip() == group.ip())
+                .unwrap_or(false)
+        });
+        if exact.len() > 1 {
+            let narrowed: Vec<u32> = exact
+                .iter()
+                .copied()
+                .filter(|ssrc| on_group.contains(ssrc))
+                .collect();
+            return match narrowed.as_slice() {
+                [one] => Ok(*one),
+                [] => Err(ambiguous(section, &exact, channels)),
+                many => Err(ambiguous(section, many, channels)),
+            };
+        }
+        if let [one] = on_group.as_slice() {
+            return Ok(*one);
+        }
+        if on_group.len() > 1 {
+            return Err(format!(
+                "section '{section}' data group {} matches {} channels; use --ssrc HEX ({})",
+                group.ip(),
+                on_group.len(),
+                describe_channels(channels, &on_group)
+            ));
+        }
+    }
+
+    if exact.len() > 1 {
+        return Err(ambiguous(section, &exact, channels));
+    }
+
+    // 3. Unique substring match (e.g. preset "wfms" for -c wfm).
+    let partial = matching(channels, |c| {
+        c.preset.to_ascii_lowercase().contains(&needle)
+    });
+    if let [one] = partial.as_slice() {
+        return Ok(*one);
+    }
+    if partial.len() > 1 {
+        return Err(ambiguous(section, &partial, channels));
+    }
+
+    let ssrcs = sorted_ssrcs(channels);
+    Err(format!(
+        "no channel matches section '{section}'; visible channels: {}",
+        describe_channels(channels, &ssrcs)
+    ))
+}
+
+fn ambiguous(section: &str, matches: &[u32], channels: &HashMap<u32, ChannelStatus>) -> String {
+    format!(
+        "section '{section}' matches {} channels; use --ssrc HEX ({})",
+        matches.len(),
+        describe_channels(channels, matches)
+    )
+}
+
+fn matching<F>(channels: &HashMap<u32, ChannelStatus>, pred: F) -> Vec<u32>
+where
+    F: Fn(&ChannelStatus) -> bool,
+{
+    let mut out: Vec<u32> = channels
+        .iter()
+        .filter(|(_, c)| pred(c))
+        .map(|(&ssrc, _)| ssrc)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn sorted_ssrcs(channels: &HashMap<u32, ChannelStatus>) -> Vec<u32> {
+    let mut out: Vec<u32> = channels.keys().copied().collect();
+    out.sort_unstable();
+    out
+}
+
+fn describe_channels(channels: &HashMap<u32, ChannelStatus>, ssrcs: &[u32]) -> String {
+    ssrcs
+        .iter()
+        .filter_map(|ssrc| channels.get(ssrc).map(|c| (*ssrc, c)))
+        .map(|(ssrc, c)| {
+            let preset = if c.preset.is_empty() {
+                "-"
+            } else {
+                c.preset.as_str()
+            };
+            format!("{ssrc:08x} {preset} {:.6} MHz", c.tune_freq / 1e6)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Parse a frequency argument (`14.074m`, `14m074`, or plain Hz).
@@ -517,5 +676,123 @@ mod tests {
         c.filter_low = -100.0;
         c.filter_high = 100.0;
         assert!(channel_snr(&c).is_infinite());
+    }
+
+    fn channel(ssrc: u32, preset: &str, freq: f64) -> ChannelStatus {
+        ChannelStatus {
+            ssrc,
+            preset: preset.to_string(),
+            tune_freq: freq,
+            ..Default::default()
+        }
+    }
+
+    fn channel_map(items: &[(u32, &str, f64)]) -> HashMap<u32, ChannelStatus> {
+        items
+            .iter()
+            .map(|&(ssrc, preset, freq)| (ssrc, channel(ssrc, preset, freq)))
+            .collect()
+    }
+
+    #[test]
+    fn status_group_defaults_to_5006_and_keeps_explicit_ports() {
+        assert_eq!(resolve_status_group("239.1.2.3").port(), DEFAULT_STAT_PORT);
+        assert_eq!(resolve_status_group("127.0.0.1").port(), DEFAULT_STAT_PORT);
+        assert_eq!(resolve_status_group("239.1.2.3:5004").port(), 5004);
+        // An unknown site name still hashes to a multicast group on 5006.
+        let hashed = resolve_status_group("definitely-not-a-host.invalid");
+        assert_eq!(hashed.port(), DEFAULT_STAT_PORT);
+        assert!(hashed.ip().is_multicast());
+    }
+
+    #[test]
+    fn select_single_channel_without_section() {
+        let chans = channel_map(&[(0x1234, "usb", 14.074e6)]);
+        assert_eq!(select_channel(&chans, None, None), Ok(0x1234));
+    }
+
+    #[test]
+    fn select_without_section_and_multiple_is_an_error() {
+        let chans = channel_map(&[(0x20, "usb", 14.074e6), (0x10, "fm", 145.0e6)]);
+        let err = select_channel(&chans, None, None).unwrap_err();
+        assert!(err.contains("multiple channels"), "{err}");
+        // Candidates are listed in SSRC order, not HashMap order.
+        let a = err.find("00000010").unwrap();
+        let b = err.find("00000020").unwrap();
+        assert!(a < b, "{err}");
+    }
+
+    #[test]
+    fn select_matches_section_case_insensitively() {
+        let chans = channel_map(&[
+            (0x20, "usb", 14.074e6),
+            (0x10, "hf-20m", 14.074e6),
+        ]);
+        assert_eq!(select_channel(&chans, Some("HF-20M"), None), Ok(0x10));
+    }
+
+    #[test]
+    fn select_uses_the_section_data_group() {
+        let mut chans = channel_map(&[
+            (0x20, "usb", 14.074e6),
+            (0x10, "fm", 145.0e6),
+        ]);
+        let group: SocketAddr = "239.1.2.6:5004".parse().unwrap();
+        chans.get_mut(&0x20).unwrap().output_dest = Some(group);
+        // Presets do not carry the config section name; the data group does.
+        assert_eq!(select_channel(&chans, Some("hf-20m"), Some(group)), Ok(0x20));
+    }
+
+    #[test]
+    fn select_ambiguous_section_lists_candidates() {
+        let chans = channel_map(&[(0x20, "usb", 14.074e6), (0x10, "usb", 7.074e6)]);
+        let err = select_channel(&chans, Some("usb"), None).unwrap_err();
+        assert!(err.contains("matches 2 channels"), "{err}");
+        assert!(err.contains("00000010") && err.contains("00000020"), "{err}");
+    }
+
+    #[test]
+    fn data_group_disambiguates_duplicate_presets() {
+        let mut chans = channel_map(&[(0x20, "fm", 145.0e6), (0x10, "fm", 100.0e6)]);
+        let group: SocketAddr = "239.1.2.5:5004".parse().unwrap();
+        chans.get_mut(&0x10).unwrap().output_dest = Some(group);
+        assert_eq!(select_channel(&chans, Some("FM"), Some(group)), Ok(0x10));
+
+        // A group that matches several channels still errors deterministically.
+        let other: SocketAddr = "239.1.2.6:5004".parse().unwrap();
+        chans.get_mut(&0x10).unwrap().output_dest = Some(other);
+        chans.get_mut(&0x20).unwrap().output_dest = Some(other);
+        let err = select_channel(&chans, Some("FM"), Some(other)).unwrap_err();
+        assert!(err.contains("matches 2 channels"), "{err}");
+    }
+
+    #[test]
+    fn select_unknown_section_names_visible_channels() {
+        let chans = channel_map(&[(0x20, "usb", 14.074e6)]);
+        let err = select_channel(&chans, Some("nope"), None).unwrap_err();
+        assert!(err.contains("no channel matches section 'nope'"), "{err}");
+        assert!(err.contains("00000020 usb"), "{err}");
+    }
+
+    #[test]
+    fn select_empty_status_is_an_error() {
+        let chans = HashMap::new();
+        let err = select_channel(&chans, Some("usb"), None).unwrap_err();
+        assert!(err.contains("no channels found"), "{err}");
+    }
+
+    #[test]
+    fn delete_encodes_lifetime_one() {
+        let pkt = ControlClient::command_packet(0x1234_5678, 0, |e| {
+            e.int(StatusType::LIFETIME, 1);
+        });
+        assert_eq!(pkt[0], PacketType::Command as u8);
+        let src: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let decoded = crate::channel::decode_commands(&pkt[1..], src);
+        assert_eq!(decoded.ssrc, 0x1234_5678);
+        assert!(matches!(
+            decoded.commands.as_slice(),
+            [crate::channel::ChannelCommand::SetLifetime(1)]
+        ));
     }
 }
