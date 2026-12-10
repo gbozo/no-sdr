@@ -756,6 +756,9 @@ impl ChannelRuntime {
             self.output_power = 0.0;
             return Ok(None);
         }
+        if let Demod::Wfm(w) = &mut self.demod {
+            w.set_tuned_frequency_hz(self.cfg.freq);
+        }
         // Wideband spectrum reads the shared front-end FFT directly; narrowband
         // spectrum analyzes the downconverted baseband like spectrum.c.
         if let Demod::Spectrum(s) = &mut self.demod {

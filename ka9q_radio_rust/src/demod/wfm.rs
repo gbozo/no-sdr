@@ -123,6 +123,10 @@ impl WfmDemod {
         // The discriminator output is in cycles/sample, so the audio filters
         // and this gain stay in the same units as wfm.c.
         let output_gain = 2.0 * cfg.headroom * fs_in as f32 / bw;
+        let mut rds = Some(RdsDecoder::new(audio as f32));
+        if let Some(r) = &mut rds {
+            r.set_tuned_frequency_mhz(Some((cfg.freq / 1e6) as f32));
+        }
         Self {
             fs_in,
             audio_rate,
@@ -144,7 +148,7 @@ impl WfmDemod {
             pilot,
             lminusr,
             rds_filter,
-            rds: Some(RdsDecoder::new(audio as f32)),
+            rds,
             stereo_enable: cfg.channels != 1,
             squelch_channels: if cfg.channels == 1 { 1 } else { 2 },
             stats: DemodStats::default(),
@@ -311,6 +315,13 @@ impl WfmDemod {
 
     pub fn rds(&mut self) -> Option<&mut RdsDecoder> {
         self.rds.as_mut()
+    }
+
+    /// Update the tuned frequency used to classify RDS AF Method B pairs.
+    pub fn set_tuned_frequency_hz(&mut self, hz: f64) {
+        if let Some(r) = &mut self.rds {
+            r.set_tuned_frequency_mhz(Some((hz / 1e6) as f32));
+        }
     }
 }
 
