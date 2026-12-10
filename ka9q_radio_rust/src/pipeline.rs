@@ -268,6 +268,7 @@ pub fn spawn_reader(
             let mut last_overranges = 0u64;
             let mut scale = 1.0f32;
             let mut shutdown = false;
+            let mut read_errors = 0u32;
             while running.load(Ordering::Relaxed) && !shutdown {
                 // Apply pending source commands before blocking on the device.
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -283,10 +284,24 @@ pub fn spawn_reader(
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     }
-                    Ok(n) => n,
-                    Err(_) => {
-                        running.store(false, Ordering::Relaxed);
-                        break;
+                    Ok(n) => {
+                        read_errors = 0;
+                        n
+                    }
+                    Err(e) => {
+                        // A transient USB/network read error must not take down
+                        // every channel.  Retry briefly, then give up only if
+                        // the source remains dead.
+                        read_errors += 1;
+                        if read_errors == 1 {
+                            eprintln!("front end read: {e}");
+                        }
+                        if read_errors >= 50 {
+                            running.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
                     }
                 };
                 {

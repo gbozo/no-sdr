@@ -1719,6 +1719,7 @@ impl ChannelRuntime {
         fresh.rtp.init = self.rtp.init;
         fresh.rtp.packets = self.rtp.packets;
         fresh.rtp.bytes = self.rtp.bytes;
+        let fresh_update = fresh.update;
         self.filter = fresh.filter;
         self.filter2 = fresh.filter2;
         self.spec = fresh.spec;
@@ -1753,6 +1754,7 @@ impl ChannelRuntime {
         self.input_samples = input_samples;
         self.output_samples = output_samples;
         self.status_packets = status_packets;
+        self.update = fresh_update;
         self.packets = packets;
         self.errors = errors;
         Ok(())
