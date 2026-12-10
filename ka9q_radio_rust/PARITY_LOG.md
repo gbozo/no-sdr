@@ -93,6 +93,8 @@ Working rules for this pass:
 - `745ba0d` nonblocking packetd/sub-12k decoders.
 - `b042be1` monitor/pcmcat output + control selection.
 - `ad19e03` live cfg, Opus rebuilds, RDS status TLVs.
+- `f2292e1` wideband spectrum output channels.
+- `ee2780b` front-end read retry + status interval.
 
 ## Open items
 
