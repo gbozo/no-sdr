@@ -92,12 +92,7 @@ pub struct AnalyticBandpass {
 impl AnalyticBandpass {
     pub fn new(sample_rate: u32) -> Self {
         let fs = sample_rate.max(8000) as f64;
-        let taps = analytic_taps(
-            fs,
-            BANDPASS_LOW_HZ,
-            BANDPASS_HIGH_HZ,
-            BANDPASS_KAISER_BETA,
-        );
+        let taps = analytic_taps(fs, BANDPASS_LOW_HZ, BANDPASS_HIGH_HZ, BANDPASS_KAISER_BETA);
         Self {
             history: vec![Complex32::new(0.0, 0.0); taps.len()],
             taps,

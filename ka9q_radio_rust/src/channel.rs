@@ -864,7 +864,11 @@ impl ChannelRuntime {
         }
     }
 
-    pub fn process(&mut self, frame: &InputFrame, frontend_freq: f64) -> Result<Option<FrameOutput>> {
+    pub fn process(
+        &mut self,
+        frame: &InputFrame,
+        frontend_freq: f64,
+    ) -> Result<Option<FrameOutput>> {
         self.input_samples = self.input_samples.wrapping_add(frame.block_len as u64);
         if !self.rtp_primed {
             let rate = if self.opus.is_some() {

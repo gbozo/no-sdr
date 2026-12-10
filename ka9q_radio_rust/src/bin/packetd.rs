@@ -9,14 +9,19 @@
 //! tool) before the AFSK demodulator.
 //!
 //! `--name` and `--tos` behave like the C options (Avahi service name and IP
-//! TOS), and `--rtcp`/`--sap` add RTCP sender reports and SAP/SDP
-//! announcements for the AX.25 output.  When status beacons retune a channel,
-//! that channel's decoder session is reset and abandoned auto-joined PCM
-//! groups are left (their sockets are closed).
+//! TOS), and `--rtcp`/`--sap` add RTCP reports and SAP/SDP announcements for
+//! the AX.25 output.  While `--rtcp` is active packetd also acts as an RTCP
+//! receiver: it sends receiver reports for each input SSRC to that input
+//! group's RTCP port, listens for receiver reports about its own AX.25 output,
+//! and sends a BYE whenever an output session ends (retune, idle expiry or
+//! shutdown).  When status beacons retune a channel, that channel's decoder
+//! session is reset and abandoned auto-joined PCM groups are left (their
+//! sockets are closed).
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,10 +32,11 @@ use ka9q_radio::ax25::Ax25Frame;
 use ka9q_radio::multicast::{parse_dest, set_default_tos, UdpReceiver, UdpSender};
 use ka9q_radio::netaudio::{gap_silence, AudioStream};
 use ka9q_radio::report::{
-    local_hostname, rtcp_compound, sap_destination, sap_packet, sap_start_time, RtcpReport,
-    SapMedia, SapMediaKind, SapSession,
+    local_hostname, parse_rtcp_compound, publish_avahi, rtcp_bye, rtcp_compound,
+    rtcp_receiver_report, sap_destination, sap_packet, sap_start_time, AvahiService, RtcpPacket,
+    RtcpReceiverStats, RtcpReport, SapMedia, SapMediaKind, SapSession, AX25_SERVICE,
 };
-use ka9q_radio::rtp::{RtpSender, AX25_PT};
+use ka9q_radio::rtp::{RtcpReceiverReport, RtpSender, AX25_PT};
 use ka9q_radio::status::{decode_status, ChannelStatus, FrontendStatus, PacketType};
 use ka9q_radio::util::{gps_time_ns, unix_time_ns};
 use ka9q_radio::DEFAULT_RTCP_PORT;
@@ -54,8 +60,10 @@ fn usage() {
            -T, --ttl N           output TTL (default {DEFAULT_TTL})\n\
            -p, --tos N           IP type-of-service byte\n\
            -N, --name NAME       RTCP/SAP session name (default: program name)\n\
-           --rtcp                send RTCP sender reports for output SSRCs\n\
+           --rtcp                send RTCP SR/RR reports and BYE\n\
            --sap                 announce the AX.25 output with SAP/SDP\n\
+           --no-avahi            do not advertise _ax25._udp via Avahi\n\
+           --static              write static Avahi records instead of publishing\n\
            -v, --verbose         print decoded frames\n",
         ka9q_radio::VERSION
     );
@@ -201,6 +209,114 @@ fn note_error(last: &mut Option<(String, Instant)>, msg: String) {
     }
 }
 
+/// Host name used in the Avahi service record: strip the optional
+/// `,interface` and `:port` suffixes from an output group specification.
+fn avahi_dns_name(spec: &str, fallback: &str) -> String {
+    let host = spec.split(',').next().unwrap_or(spec).trim();
+    let host = if host.starts_with('[') {
+        host.to_string()
+    } else {
+        match host.rsplit_once(':') {
+            Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
+                host.to_string()
+            }
+            _ => host.to_string(),
+        }
+    };
+    if host.is_empty() {
+        fallback.to_string()
+    } else {
+        host
+    }
+}
+
+/// Drop output sessions, sending a single compound RTCP BYE for the ones that
+/// had emitted packets.  The C tools never end a session; this is what lets an
+/// RTCP listener distinguish a retune or expiry from a stalled stream.
+fn end_sessions(
+    sessions: &mut HashMap<u32, Session>,
+    rtcp: Option<&UdpSender>,
+    ssrcs: &[u32],
+    last_error: &mut Option<(String, Instant)>,
+) {
+    let ended: Vec<u32> = ssrcs
+        .iter()
+        .copied()
+        .filter(|ssrc| sessions.contains_key(ssrc))
+        .collect();
+    if ended.is_empty() {
+        return;
+    }
+    if let Some(out) = rtcp {
+        if let Err(e) = out.send(&rtcp_bye(&ended)) {
+            note_error(last_error, format!("RTCP BYE send: {e}"));
+        }
+    }
+    for ssrc in ended {
+        sessions.remove(&ssrc);
+    }
+}
+
+/// Receiver statistics for one input SSRC, tagged with the RTCP destination
+/// (the input group's port 5005, or the sender's address when unicast).
+struct InputReport {
+    rtcp_dest: SocketAddr,
+    stats: RtcpReceiverStats,
+}
+
+/// Last RTCP receiver report for one of our AX.25 output SSRCs.
+#[derive(Debug, Clone, Copy)]
+struct ReceiverFeedback {
+    /// RTCP SSRC of the remote endpoint that sent the report.
+    remote_ssrc: u32,
+    report: RtcpReceiverReport,
+    at: Instant,
+}
+
+/// Receiver report blocks carried by an RTCP segment.  Both a standalone RR
+/// and the optional report blocks in an SR describe reception of our output.
+fn receiver_reports(packet: &RtcpPacket) -> Vec<(u32, RtcpReceiverReport)> {
+    match packet {
+        RtcpPacket::ReceiverReport { ssrc, receivers } => {
+            receivers.iter().map(|rr| (*ssrc, *rr)).collect()
+        }
+        RtcpPacket::SenderReport { report, receivers } => {
+            receivers.iter().map(|rr| (report.ssrc, *rr)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Record the receiver reports in a parsed compound RTCP datagram.  Reports
+/// are keyed by (reported output SSRC, remote reporter SSRC), so several
+/// listeners of the same AX.25 stream are tracked independently.
+fn note_receiver_feedback(
+    packets: &[RtcpPacket],
+    feedback: &mut HashMap<(u32, u32), ReceiverFeedback>,
+    verbose: bool,
+) {
+    let now = Instant::now();
+    for packet in packets {
+        for (remote_ssrc, report) in receiver_reports(packet) {
+            feedback.insert(
+                (report.ssrc, remote_ssrc),
+                ReceiverFeedback {
+                    remote_ssrc,
+                    report,
+                    at: now,
+                },
+            );
+            if verbose {
+                eprintln!(
+                    "packetd: RTCP RR from {remote_ssrc:08x} for {:08x}: \
+                     loss {}/256 ({} packets), jitter {}",
+                    report.ssrc, report.lost_fraction, report.lost_packets, report.jitter
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let mut inputs = Vec::new();
     let mut status_in = None;
@@ -213,6 +329,8 @@ fn main() {
     let mut name: Option<String> = None;
     let mut rtcp = false;
     let mut sap = false;
+    let mut avahi = true;
+    let mut static_avahi = false;
     let program = std::env::args().next().unwrap_or_else(|| "packetd".into());
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -243,6 +361,9 @@ fn main() {
             "-N" | "--name" => name = Some(need()),
             "--rtcp" => rtcp = true,
             "--sap" => sap = true,
+            "--avahi" | "--advertise" => avahi = true,
+            "--no-avahi" | "--no-advertise" => avahi = false,
+            "--static" => static_avahi = true,
             "-v" | "--verbose" => verbose = true,
             _ if a.starts_with('-') => {
                 eprintln!("unknown option {a}");
@@ -268,6 +389,41 @@ fn main() {
         eprintln!("packetd: {e}");
         exit(1)
     });
+    // Advertise the AX.25 RTP output as _ax25._udp.  Upstream packetd does
+    // this unconditionally; keep it best-effort here so a host without the
+    // Avahi CLI tools still runs.
+    let avahi_name = avahi_dns_name(&output, &hostname);
+    let avahi_txt = vec![
+        format!("pcm-source={}", inputs.join(",")),
+        format!("pid={}", std::process::id()),
+        format!("source={hostname}"),
+    ];
+    let _advertisement = if avahi {
+        let service = AvahiService {
+            name: &name,
+            service_type: AX25_SERVICE,
+            port: out_dest.port(),
+            dns_name: &avahi_name,
+            address: out_dest.ip().is_multicast().then_some(out_dest.ip()),
+            txt: &avahi_txt,
+        };
+        match publish_avahi(&service, static_avahi) {
+            Ok(adv) => {
+                if verbose {
+                    for warning in &adv.warnings {
+                        eprintln!("packetd: {warning}");
+                    }
+                }
+                Some(adv)
+            }
+            Err(e) => {
+                eprintln!("packetd: Avahi advertisement: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let sender = UdpSender::new(out_dest, ttl, true, iface.as_deref()).unwrap_or_else(|e| {
         eprintln!("packetd: {e}");
         exit(1)
@@ -281,6 +437,26 @@ fn main() {
                 exit(1)
             }),
         )
+    } else {
+        None
+    };
+    // Listen for RTCP receiver reports from consumers of the AX.25 output.
+    // RTCP is only joinable for a multicast destination; best effort, since
+    // sending SRs still works without feedback.
+    let rtcp_listener = if rtcp && out_dest.ip().is_multicast() {
+        let mut group = out_dest;
+        group.set_port(DEFAULT_RTCP_PORT);
+        match UdpReceiver::join(group, iface.as_deref()) {
+            Ok(rx) => {
+                let _ = ka9q_radio::multicast::set_multicast_all(rx.socket(), false);
+                let _ = rx.socket().set_nonblocking(true);
+                Some(rx)
+            }
+            Err(e) => {
+                eprintln!("packetd: RTCP listen {group}: {e}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -302,6 +478,20 @@ fn main() {
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
     let mut last_rtcp = Instant::now();
     let mut last_sap = Instant::now() - Duration::from_secs(5);
+    // packetd has no RTP SSRC of its own; use one stable value for the
+    // receiver reports it sends as an RTCP receiver.
+    let reporter_ssrc = unix_time_ns() as u32 ^ std::process::id();
+
+    // Graceful shutdown on SIGINT/SIGTERM so output SSRCs get an RTCP BYE.
+    static STOP: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn on_signal(_sig: libc::c_int) {
+        STOP.store(true, Ordering::SeqCst);
+    }
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGQUIT, on_signal as *const () as libc::sighandler_t);
+    }
 
     let mut streams: Vec<AudioStream> = Vec::new();
     let mut groups: HashSet<SocketAddr> = HashSet::new();
@@ -357,10 +547,14 @@ fn main() {
     let mut sessions: HashMap<u32, Session> = HashMap::new();
     let mut status_state: HashMap<u32, StatusEvent> = HashMap::new();
     let mut status_seen: HashMap<u32, Instant> = HashMap::new();
+    let mut input_reports: HashMap<u32, InputReport> = HashMap::new();
+    let mut rr_senders: HashMap<SocketAddr, UdpSender> = HashMap::new();
+    let mut receiver_feedback: HashMap<(u32, u32), ReceiverFeedback> = HashMap::new();
+    let mut rtcp_buf = [0u8; 2048];
     let mut packet = Vec::new();
     let mut last_error: Option<(String, Instant)> = None;
     let mut last_prune = Instant::now();
-    loop {
+    while !STOP.load(Ordering::Relaxed) {
         // Join PCM groups discovered from status beacons and react to
         // retunes: a changed rate/destination resets that SSRC's decoder,
         // and a destination no longer announced by any status beacon is
@@ -371,7 +565,13 @@ fn main() {
                 if let Some(old) = status_state.insert(ev.ssrc, ev) {
                     if old != ev {
                         if old.rate != ev.rate || old.dest != ev.dest {
-                            sessions.remove(&ev.ssrc);
+                            end_sessions(
+                                &mut sessions,
+                                rtcp_sender.as_ref(),
+                                &[ev.ssrc],
+                                &mut last_error,
+                            );
+                            input_reports.remove(&ev.ssrc);
                             if verbose {
                                 eprintln!(
                                     "packetd: ssrc {:08x} retuned ({} -> {} Hz, {} -> {})",
@@ -405,6 +605,26 @@ fn main() {
                         streams.push(stream);
                     }
                     Err(e) => note_error(&mut last_error, format!("joining {}: {e}", ev.dest)),
+                }
+            }
+        }
+        // Consume RTCP receiver feedback for the AX.25 output.  The socket is
+        // non-blocking, so drain everything queued this iteration.
+        if let Some(rx) = &rtcp_listener {
+            loop {
+                match rx.recv(&mut rtcp_buf) {
+                    Ok((n, _)) => match parse_rtcp_compound(&rtcp_buf[..n]) {
+                        Ok(packets) => {
+                            note_receiver_feedback(&packets, &mut receiver_feedback, verbose)
+                        }
+                        Err(e) => note_error(&mut last_error, format!("RTCP receive parse: {e}")),
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        note_error(&mut last_error, format!("RTCP receive: {e}"));
+                        break;
+                    }
                 }
             }
         }
@@ -456,6 +676,35 @@ fn main() {
                         note_error(&mut last_error, format!("RTCP send: {e}"));
                     }
                 }
+                // Receiver reports for the PCM streams we consume go to each
+                // input group's RTCP port, not to the AX.25 output group.
+                for report in input_reports.values_mut() {
+                    if report.stats.received() == 0 {
+                        continue;
+                    }
+                    let dest = report.rtcp_dest;
+                    if !rr_senders.contains_key(&dest) {
+                        match UdpSender::new(dest, ttl, true, iface.as_deref()) {
+                            Ok(sender) => {
+                                rr_senders.insert(dest, sender);
+                            }
+                            Err(e) => {
+                                note_error(
+                                    &mut last_error,
+                                    format!("RTCP receiver socket {dest}: {e}"),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let rr = report.stats.report();
+                    let pkt = rtcp_receiver_report(reporter_ssrc, &[rr], &hostname, &name);
+                    if let Some(sender) = rr_senders.get(&dest) {
+                        if let Err(e) = sender.send(&pkt) {
+                            note_error(&mut last_error, format!("RTCP RR send: {e}"));
+                        }
+                    }
+                }
             }
         }
         if streams.is_empty() {
@@ -466,6 +715,29 @@ fn main() {
         for stream in &mut streams {
             match stream.recv_timeout(Duration::from_millis(5)) {
                 Ok(Some(pkt)) => {
+                    // Track RFC 3550 receiver statistics for the RTCP RRs.
+                    if rtcp_sender.is_some() {
+                        let rtcp_dest = match stream.socket().group {
+                            Some(group) => SocketAddr::new(group.ip(), DEFAULT_RTCP_PORT),
+                            None => SocketAddr::new(pkt.source.ip(), DEFAULT_RTCP_PORT),
+                        };
+                        let rate = pkt.rate.max(1);
+                        let entry = input_reports
+                            .entry(pkt.ssrc)
+                            .or_insert_with(|| InputReport {
+                                rtcp_dest,
+                                stats: RtcpReceiverStats::new(pkt.ssrc, rate),
+                            });
+                        entry.rtcp_dest = rtcp_dest;
+                        // A marker or rate change starts a fresh accounting
+                        // window, so a stream restart is not reported as loss.
+                        if entry.stats.clock_rate() != rate || pkt.marker {
+                            entry.stats = RtcpReceiverStats::new(pkt.ssrc, rate);
+                        }
+                        entry
+                            .stats
+                            .observe(pkt.sequence, pkt.timestamp, Instant::now());
+                    }
                     let channels = pkt.channels.max(1) as usize;
                     let spp = (pkt.samples.len() / channels) as u32;
                     let mono = if channels == 2 {
@@ -540,7 +812,39 @@ fn main() {
 
         if last_prune.elapsed() >= Duration::from_secs(60) {
             let now = Instant::now();
-            sessions.retain(|_, s| s.last_seen.elapsed() < SESSION_IDLE);
+            receiver_feedback.retain(|_, f| f.at.elapsed() < SESSION_IDLE);
+            if verbose && !receiver_feedback.is_empty() {
+                eprintln!(
+                    "packetd: {} RTCP receiver(s) reporting on {} output SSRC(s)",
+                    receiver_feedback.len(),
+                    receiver_feedback
+                        .keys()
+                        .map(|(ssrc, _)| *ssrc)
+                        .collect::<HashSet<_>>()
+                        .len()
+                );
+                for f in receiver_feedback.values() {
+                    eprintln!(
+                        "packetd:   {:08x} <- {:08x}: loss {}/256 ({}), jitter {}",
+                        f.report.ssrc,
+                        f.remote_ssrc,
+                        f.report.lost_fraction,
+                        f.report.lost_packets,
+                        f.report.jitter
+                    );
+                }
+            }
+            let expired: Vec<u32> = sessions
+                .iter()
+                .filter(|(_, s)| s.last_seen.elapsed() >= SESSION_IDLE)
+                .map(|(ssrc, _)| *ssrc)
+                .collect();
+            end_sessions(
+                &mut sessions,
+                rtcp_sender.as_ref(),
+                &expired,
+                &mut last_error,
+            );
             // Forget channels whose status beacons stopped, and leave PCM
             // groups that were auto-joined for them but are no longer
             // announced by any live channel.
@@ -549,10 +853,16 @@ fn main() {
                 .filter(|(_, t)| now.duration_since(**t) >= SESSION_IDLE)
                 .map(|(ssrc, _)| *ssrc)
                 .collect();
+            end_sessions(
+                &mut sessions,
+                rtcp_sender.as_ref(),
+                &stale_channels,
+                &mut last_error,
+            );
             for ssrc in stale_channels {
                 status_seen.remove(&ssrc);
                 status_state.remove(&ssrc);
-                sessions.remove(&ssrc);
+                input_reports.remove(&ssrc);
             }
             let active: HashSet<SocketAddr> = status_state.values().map(|s| s.dest).collect();
             let stale_groups: Vec<SocketAddr> = groups
@@ -563,6 +873,9 @@ fn main() {
             for group in stale_groups {
                 groups.remove(&group);
                 streams.retain(|s| s.socket().group != Some(group));
+                let rtcp_group = SocketAddr::new(group.ip(), DEFAULT_RTCP_PORT);
+                rr_senders.remove(&rtcp_group);
+                input_reports.retain(|_, r| r.rtcp_dest.ip() != group.ip());
                 if verbose {
                     eprintln!("packetd: expiring pcm input {group}");
                 }
@@ -570,11 +883,28 @@ fn main() {
             last_prune = Instant::now();
         }
     }
+
+    // Leaving: tell RTCP listeners that every remaining output SSRC is gone.
+    let remaining: Vec<u32> = sessions.keys().copied().collect();
+    end_sessions(
+        &mut sessions,
+        rtcp_sender.as_ref(),
+        &remaining,
+        &mut last_error,
+    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{gap_frames, should_unjoin};
+    use super::{
+        avahi_dns_name, end_sessions, gap_frames, note_receiver_feedback, receiver_reports,
+        should_unjoin, Session,
+    };
+    use ka9q_radio::multicast::UdpSender;
+    use ka9q_radio::report::{parse_rtcp_compound, rtcp_receiver_report, RtcpPacket};
+    use ka9q_radio::rtp::{gen_sr, RtcpReceiverReport, RtcpSenderReport, RTCP_BYE};
+    use std::collections::HashMap;
+    use std::time::Duration;
 
     #[test]
     fn explicit_groups_are_never_auto_unjoined() {
@@ -622,5 +952,107 @@ mod tests {
     #[test]
     fn unknown_sample_count_never_pads() {
         assert_eq!(gap_frames(true, 1000, 480, 5000, 0, false), Some(0));
+    }
+
+    #[test]
+    fn inbound_receiver_report_is_tracked_per_reporter() {
+        let rr = RtcpReceiverReport {
+            ssrc: 0x0a0b_0c0d,
+            lost_fraction: 0x40,
+            lost_packets: 1,
+            highest_seq: 99,
+            jitter: 12,
+            lsr: 0,
+            dlsr: 0,
+        };
+        let pkt = rtcp_receiver_report(0x1111_2222, &[rr], "host", "packetd");
+        let parsed = parse_rtcp_compound(&pkt).expect("RR+SDES parses");
+        let mut feedback = HashMap::new();
+        note_receiver_feedback(&parsed, &mut feedback, false);
+        let got = feedback
+            .get(&(rr.ssrc, 0x1111_2222))
+            .expect("receiver feedback");
+        assert_eq!(got.remote_ssrc, 0x1111_2222);
+        assert_eq!(got.report.ssrc, rr.ssrc);
+        assert_eq!(got.report.lost_fraction, rr.lost_fraction);
+        assert_eq!(got.report.lost_packets, rr.lost_packets);
+        assert_eq!(got.report.highest_seq, rr.highest_seq);
+        assert_eq!(got.report.jitter, rr.jitter);
+        assert_eq!(got.report.lsr, rr.lsr);
+        assert_eq!(got.report.dlsr, rr.dlsr);
+    }
+
+    #[test]
+    fn sender_report_receiver_blocks_are_tracked_too() {
+        let rr = RtcpReceiverReport {
+            ssrc: 0x0a0b_0c0d,
+            lost_fraction: 7,
+            lost_packets: 2,
+            highest_seq: 10,
+            jitter: 3,
+            lsr: 4,
+            dlsr: 5,
+        };
+        let sr = RtcpSenderReport {
+            ssrc: 0x3333_4444,
+            ..Default::default()
+        };
+        let pkt = gen_sr(&sr, &[rr]);
+        let parsed = parse_rtcp_compound(&pkt).expect("SR parses");
+        let mut feedback = HashMap::new();
+        note_receiver_feedback(&parsed, &mut feedback, false);
+        let got = feedback
+            .get(&(rr.ssrc, sr.ssrc))
+            .expect("SR receiver block");
+        assert_eq!(got.remote_ssrc, sr.ssrc);
+        assert_eq!(got.report.lost_fraction, rr.lost_fraction);
+        assert_eq!(got.report.lost_packets, rr.lost_packets);
+    }
+
+    #[test]
+    fn non_report_segments_are_ignored() {
+        let parsed =
+            parse_rtcp_compound(&ka9q_radio::report::rtcp_bye(&[1, 2])).expect("BYE parses");
+        assert_eq!(parsed.len(), 1);
+        match &parsed[0] {
+            RtcpPacket::Bye { ssrcs, reason } => {
+                assert_eq!(ssrcs, &[1, 2]);
+                assert!(reason.is_none());
+            }
+            other => panic!("expected BYE, got {other:?}"),
+        }
+        assert!(receiver_reports(&parsed[0]).is_empty());
+        let mut feedback = HashMap::new();
+        note_receiver_feedback(&parsed, &mut feedback, false);
+        assert!(feedback.is_empty());
+    }
+
+    #[test]
+    fn ending_sessions_sends_one_bye_for_live_ssrcs() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let tx = UdpSender::new(rx.local_addr().unwrap(), 1, true, None).unwrap();
+        let mut sessions = HashMap::new();
+        sessions.insert(0x1234, Session::new(0x1234, 24_000, 1));
+        let mut last_error = None;
+        // 0x5678 has no session: it must not appear in the BYE.
+        end_sessions(&mut sessions, Some(&tx), &[0x1234, 0x5678], &mut last_error);
+        assert!(sessions.is_empty());
+        let mut buf = [0u8; 64];
+        let (n, _) = rx.recv_from(&mut buf).expect("BYE datagram");
+        assert_eq!(buf[1], RTCP_BYE);
+        assert_eq!(buf[0], 0x81); // one SSRC
+        assert_eq!(&buf[4..8], &0x1234u32.to_be_bytes());
+        assert_eq!(n, 8);
+        assert!(last_error.is_none());
+    }
+
+    #[test]
+    fn avahi_name_strips_port_and_interface() {
+        assert_eq!(avahi_dns_name("ax25.local", "host"), "ax25.local");
+        assert_eq!(avahi_dns_name("ax25.local:5004", "host"), "ax25.local");
+        assert_eq!(avahi_dns_name("ax25.local:5004,eth0", "host"), "ax25.local");
+        assert_eq!(avahi_dns_name("", "host"), "host");
     }
 }
