@@ -82,6 +82,7 @@ Working rules for this pass:
 - `46d6ff4` control maxdelay/update options.
 - `c0e2894` RDS TMC events/locations/system info.
 - `c62d4c6` foreground decode persistence + AFSK bandpass.
+- `87a9fc7` packetd RTCP/SAP, float WAV, metadump formatting.
 
 ## Open items
 
@@ -91,11 +92,11 @@ Working rules for this pass:
 2. Config/modes: beam weights and GlobalConfig are parsed; beam combining is
    not used by the single-input filter, and `advertise`/`dns`/`static` have no
    Avahi consumer.
-3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls with
-   packet GPS time and compact/line TLV output; pcmrecord has per-SSRC files,
-   status naming, segmentation, raw mode, filters, timeout and `auxi`.
-   Remaining: Ogg Opus, exact payload raw mode, C `--exec` substitutions, and
-   period-aligned segmentation.
+3. Tools: powers/monitor/pcmrecord/pcmcat/packetd/metadump now cover the main
+   C flows; pcmrecord defaults to Ogg for Opus with exact raw/exec/pad, packetd
+   has RTCP/SAP/status sessions, metadump has C-style locale formatting.
+   Remaining: no Avahi, packetd no RTCP RR/BYE, F16 WAV uses C's nonstandard
+   format, locale grouping is approximate.
 4. Front-end backends: Soapy rate snapping/per-element gain and scale_AD are
    in; SDRplay/Airspy HF+/ELAD remain attenuator-only, and Airspy real-ADC
    absolute IF-power accounting differs by 3 dB.  `if_power_max` has no C TLV.
