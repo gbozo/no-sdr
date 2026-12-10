@@ -56,6 +56,7 @@ Working rules for this pass:
 - `75965f8` metadump polling, powers SSM, WAV auxi.
 - `df8d2a6` RDS EON variants and ODA registry.
 - `449a0bb` template sample-rate fallback + mono squelch silence.
+- `8fe9273` pcmrecord sessions/segmentation, metadump packet time, multicast isolation.
 
 ## Open items
 
@@ -64,10 +65,11 @@ Working rules for this pass:
    (RT+/TMC/etc.), RDS2/UCS-2 and wire/standalone `rdsd` integration remain.
 2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
    parsed; `advertise`/`dns` parsed but not consumed.
-3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls and
-   formats GPS time; pcmrecord writes SDR Console `auxi`.  Remaining:
-   pcmrecord is 16-bit WAV only (no Ogg Opus/segmentation/raw modes),
-   metadump compact formatting/GPS packet time, and the simplified control UI.
+3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls with
+   packet GPS time and compact/line TLV output; pcmrecord has per-SSRC files,
+   status naming, segmentation, raw mode, filters, timeout and `auxi`.
+   Remaining: Ogg Opus, exact payload raw mode, C `--exec` substitutions, and
+   period-aligned segmentation.
 4. Front-end backends: Soapy sample-rate range snapping, per-element gain,
    and scale_AD gaincal are incomplete; several index/step-gain drivers need
    driver-specific tables.  `if_power_max` is tracked but not on the wire.
