@@ -51,6 +51,8 @@ pub struct SpectrumDemod {
     shape: f32,
     base: f32,
     step: f32,
+    base_override: Option<f32>,
+    step_override: Option<f32>,
     noise_bw: f32,
     stats: DemodStats,
     blocktime: f64,
@@ -177,6 +179,8 @@ impl SpectrumDemod {
             shape: cfg.spectrum_shape,
             base: -150.0,
             step: 0.5,
+            base_override: None,
+            step_override: None,
             noise_bw,
             stats: DemodStats::default(),
             blocktime,
@@ -520,9 +524,19 @@ impl SpectrumDemod {
         // spectrum.c only updates base/step when both extremes are positive,
         // so a single exactly-zero bin doesn't collapse the byte range.
         if max_power > 0.0 && min_power > 0.0 && min_power.is_finite() {
-            self.base = crate::util::power2dB(min_power);
+            self.base = self
+                .base_override
+                .unwrap_or(crate::util::power2dB(min_power));
             // spectrum.c uses a 1/256 dB step across the observed range.
-            self.step = ((crate::util::power2dB(max_power) - self.base) / 256.0).max(0.01);
+            self.step = self
+                .step_override
+                .unwrap_or(((crate::util::power2dB(max_power) - self.base) / 256.0).max(0.01));
+        }
+        if let Some(b) = self.base_override {
+            self.base = b;
+        }
+        if let Some(s) = self.step_override {
+            self.step = s;
         }
         self.byte_bins.clear();
         // encode_byte_data() starts at the most-negative bin (bin_count/2)
@@ -589,6 +603,19 @@ impl SpectrumDemod {
     pub fn set_bin_count(&mut self, n: usize) {
         if n >= 8 {
             self.bin_count = n;
+        }
+    }
+
+    pub fn set_base_step(&mut self, base: Option<f32>, step: Option<f32>) {
+        if let Some(b) = base {
+            if b.is_finite() {
+                self.base_override = Some(b);
+            }
+        }
+        if let Some(s) = step {
+            if s.is_finite() && s > 0.0 {
+                self.step_override = Some(s);
+            }
         }
     }
 }

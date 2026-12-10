@@ -64,6 +64,8 @@ pub enum ChannelCommand {
     SetSpectrumShape(f32),
     SetSpectrumAvg(i32),
     SetSpectrumOverlap(f32),
+    SetSpectrumBase(f32),
+    SetSpectrumStep(f32),
     SetTone(f32),
     SetSweepRate(f64),
     SetSweepDuration(f64),
@@ -279,6 +281,14 @@ pub fn decode_commands(data: &[u8], source: SocketAddr) -> CommandPacket {
                 cmds.push(ChannelCommand::SetSpectrumOverlap(
                     t.as_f32().clamp(0.0, 0.95),
                 ));
+            }
+            StatusType::SPECTRUM_BASE => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSpectrumBase(t.as_f32()));
+            }
+            StatusType::SPECTRUM_STEP => {
+                poll_only = false;
+                cmds.push(ChannelCommand::SetSpectrumStep(t.as_f32()));
             }
             StatusType::SWEEP_RATE => {
                 poll_only = false;
@@ -1362,6 +1372,16 @@ impl ChannelRuntime {
             ChannelCommand::SetSpectrumOverlap(v) => {
                 self.cfg.spectrum_overlap = v;
                 return true;
+            }
+            ChannelCommand::SetSpectrumBase(v) => {
+                if let Demod::Spectrum(s) = &mut self.demod {
+                    s.set_base_step(Some(v), None);
+                }
+            }
+            ChannelCommand::SetSpectrumStep(v) => {
+                if let Demod::Spectrum(s) = &mut self.demod {
+                    s.set_base_step(None, Some(v));
+                }
             }
             ChannelCommand::SetTone(v) => {
                 self.cfg.tone_freq = v.abs();
