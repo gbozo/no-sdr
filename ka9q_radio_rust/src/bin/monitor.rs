@@ -29,6 +29,29 @@ enum Sink {
 }
 
 impl Sink {
+    fn is_raw(&self) -> bool {
+        matches!(self, Sink::RawStdout | Sink::Pipe(_))
+    }
+
+    fn write_payload(&mut self, payload: &[u8]) -> io::Result<()> {
+        match self {
+            Sink::RawStdout => {
+                let mut out = io::stdout().lock();
+                out.write_all(payload)?;
+                out.flush()
+            }
+            Sink::Pipe(child) => {
+                if let Some(stdin) = &mut child.stdin {
+                    stdin.write_all(payload)?;
+                    stdin.flush()
+                } else {
+                    Ok(())
+                }
+            }
+            Sink::Wav { .. } => Ok(()),
+        }
+    }
+
     fn write(&mut self, samples: &[f32], rate: u32, channels: u8) -> io::Result<()> {
         match self {
             Sink::Wav { path, writer } => {
@@ -91,8 +114,8 @@ fn usage() {
            --rate HZ              fallback sample rate (default 48000)\n\
            --channels N           fallback channel count (default 2)\n\
            -o, --output FILE      WAV output file (default monitor-PID.wav)\n\
-           --stdout               write raw S16LE to stdout\n\
-           --exec CMD             pipe raw S16LE to a player process\n\
+           --stdout               write raw RTP payload to stdout\n\
+           --exec CMD             pipe raw RTP payload to a process\n\
            --duration SEC         stop after this many seconds\n\
            --packets N            stop after N packets\n\
            --show-status          print periodic stream status\n",
@@ -252,16 +275,24 @@ fn main() {
                 }
                 packets += 1;
                 bytes += pkt.payload_len as u64;
-                // Fill network loss / sender discontinuities with silence so
-                // the recorded timeline stays aligned with RTP timestamps.
-                if pkt.gap_samples > 0 {
-                    let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
-                    if sink.write(&silence, pkt.rate, pkt.channels).is_err() {
+                if sink.is_raw() {
+                    // Preserve the advertised RTP payload (float, mu-law,
+                    // A-law, S16BE/LE) for stdout/exec, as C does.
+                    if sink.write_payload(&pkt.payload).is_err() {
                         break;
                     }
-                }
-                if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
-                    break;
+                } else {
+                    // Fill network loss / sender discontinuities with silence
+                    // so the recorded timeline stays aligned with timestamps.
+                    if pkt.gap_samples > 0 {
+                        let silence = gap_silence(pkt.gap_samples, pkt.channels, pkt.rate.max(1));
+                        if sink.write(&silence, pkt.rate, pkt.channels).is_err() {
+                            break;
+                        }
+                    }
+                    if sink.write(&pkt.samples, pkt.rate, pkt.channels).is_err() {
+                        break;
+                    }
                 }
                 if show_status && packets % 50 == 0 {
                     eprintln!(
