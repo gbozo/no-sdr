@@ -68,12 +68,15 @@ Working rules for this pass:
 - `1a609a9` RTP epoch from job number + static startup LO.
 - `b686863` colon config separators.
 - `1639836` real-input filter bin selection.
+- `f9c84e8` RDS RT+ slicing + basic TMC.
+- `f00ef83` pcmrecord default Ogg/exact raw/exec substitutions.
+- `de47b64` spectrum base/step commands.
 
 ## Open items
 
-1. RDS: EON variants, 3A ODA registration/routing, Method B pairing and
-   region-1/3 LF/MF AF tables are in; application decoders (RT+/TMC/etc.),
-   region-2 10 kHz LF/MF, RDS2/UCS-2 and wire/standalone `rdsd` remain.
+1. RDS: EON variants, ODA routing, AF Method B/region tables, RT+ slicing
+   and basic TMC are in; event/location tables, TMC encryption, RDS2/UCS-2
+   and wire/standalone `rdsd` remain.
 2. Config/modes: `beam`/`a-amp`/`a-phase`/`b-amp`/`b-phase` accepted but not
    parsed; `advertise`/`dns` parsed but not consumed.
 3. Tools: `powers` has rtl_power CSV + best-effort SSM; metadump polls with
