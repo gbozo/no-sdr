@@ -89,6 +89,7 @@ Working rules for this pass:
 - `481efe9` squelch-tail cadence + staggered all-channel polls.
 - `cef5346` dns=no destination/status resolution.
 - `c411f28` radiod Avahi/DNS-SD advertisements.
+- `7c80863` packetd RTCP RR/BYE + Avahi.
 
 ## Open items
 
@@ -106,8 +107,9 @@ Working rules for this pass:
 4. Front-end backends: Soapy rate snapping/per-element gain and scale_AD are
    in; SDRplay/Airspy HF+/ELAD remain attenuator-only, and Airspy real-ADC
    absolute IF-power accounting differs by 3 dB.  `if_power_max` has no C TLV.
-5. Packetd now follows per-SSRC sessions, status-driven input joins and rate
-   changes; RTCP/SAP/Avahi and name/TOS options remain.
+5. Packetd now follows per-SSRC sessions, status-driven input joins/rate
+   changes, RTCP SR/RR/SDES/BYE, SAP and Avahi; only unicast RTCP feedback
+   needs a source-port model upstream does not provide.
 6. Receiver: bounded RTP gap padding is in monitor/pcmrecord/pcmcat/packetd;
    full reorder/resequence queues are not.  AFSK now uses Gardner-style clock
    recovery and a 900-2500 Hz analytic filter; native decoder results persist
