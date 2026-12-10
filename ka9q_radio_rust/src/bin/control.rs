@@ -46,6 +46,12 @@ enum Command {
     Channels(u8),
     Ttl(u8),
     Lifetime(i64),
+    ResolutionBw(f32),
+    BinCount(u32),
+    Crossover(f32),
+    SpectrumWindow(u32),
+    SpectrumAvg(u32),
+    SpectrumOverlap(f32),
     Delete,
 }
 
@@ -80,6 +86,12 @@ fn usage() {
            --encoding NAME       set output encoding\n\
            --channels N          set 1 (mono) or 2 (stereo)\n\
            --ttl N               set multicast TTL\n\
+           --rbw HZ              spectrum resolution bandwidth\n\
+           --bin-count N         spectrum bin count\n\
+           --crossover HZ        spectrum wideband/narrowband crossover\n\
+           --window N|name       spectrum window type\n\
+           --spectrum-avg N      spectrum FFT averages\n\
+           --spectrum-overlap F  spectrum overlap 0..0.95\n\
            --lifetime BLOCKS     set dynamic channel lifetime\n\
            --delete              delete a dynamic channel\n\
            --interactive         read commands from stdin\n",
@@ -177,6 +189,34 @@ fn main() {
             }
             "--channels" => args.command = Some(Command::Channels(need().parse().unwrap_or(1))),
             "--ttl" => args.command = Some(Command::Ttl(need().parse().unwrap_or(0))),
+            "--rbw" | "--resolution-bw" => {
+                args.command = Some(Command::ResolutionBw(parse_freq(&need()) as f32))
+            }
+            "--bin-count" => args.command = Some(Command::BinCount(need().parse().unwrap_or(1))),
+            "--crossover" => args.command = Some(Command::Crossover(parse_freq(&need()) as f32)),
+            "--window" => {
+                let v = need();
+                let n =
+                    v.parse::<u32>()
+                        .unwrap_or_else(|_| match v.to_ascii_lowercase().as_str() {
+                            "kaiser" => 0,
+                            "rect" | "rectangular" => 1,
+                            "blackman" => 2,
+                            "exact-blackman" => 3,
+                            "gaussian" => 4,
+                            "hann" | "hanning" => 5,
+                            "hamming" => 6,
+                            "blackman-harris" => 7,
+                            _ => 0,
+                        });
+                args.command = Some(Command::SpectrumWindow(n))
+            }
+            "--spectrum-avg" => {
+                args.command = Some(Command::SpectrumAvg(need().parse().unwrap_or(1)))
+            }
+            "--spectrum-overlap" => {
+                args.command = Some(Command::SpectrumOverlap(need().parse().unwrap_or(0.0)))
+            }
             "--lifetime" => args.command = Some(Command::Lifetime(need().parse().unwrap_or(0))),
             "--delete" => args.command = Some(Command::Delete),
             "--interactive" => interactive = true,
@@ -375,6 +415,12 @@ fn run(
                     Command::Channels(n) => client.set_channels(ssrc, *n)?,
                     Command::Ttl(t) => client.set_ttl(ssrc, *t)?,
                     Command::Lifetime(l) => client.set_lifetime(ssrc, *l)?,
+                    Command::ResolutionBw(v) => client.set_resolution_bw(ssrc, *v)?,
+                    Command::BinCount(v) => client.set_bin_count(ssrc, *v)?,
+                    Command::Crossover(v) => client.set_crossover(ssrc, *v)?,
+                    Command::SpectrumWindow(v) => client.set_spectrum_window(ssrc, *v)?,
+                    Command::SpectrumAvg(v) => client.set_spectrum_avg(ssrc, *v)?,
+                    Command::SpectrumOverlap(v) => client.set_spectrum_overlap(ssrc, *v)?,
                     Command::Delete => client.set_lifetime(ssrc, 0)?,
                     _ => {}
                 }

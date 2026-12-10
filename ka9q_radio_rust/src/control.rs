@@ -269,6 +269,42 @@ impl ControlClient {
         })
     }
 
+    pub fn set_resolution_bw(&self, ssrc: u32, hz: f32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.float(StatusType::RESOLUTION_BW, hz.abs());
+        })
+    }
+
+    pub fn set_bin_count(&self, ssrc: u32, bins: u32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.int32(StatusType::BIN_COUNT, bins.max(1));
+        })
+    }
+
+    pub fn set_crossover(&self, ssrc: u32, hz: f32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.float(StatusType::CROSSOVER, hz.abs());
+        })
+    }
+
+    pub fn set_spectrum_window(&self, ssrc: u32, window: u32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.int(StatusType::WINDOW_TYPE, window as i64);
+        })
+    }
+
+    pub fn set_spectrum_avg(&self, ssrc: u32, avg: u32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.int32(StatusType::SPECTRUM_AVG, avg.max(1));
+        })
+    }
+
+    pub fn set_spectrum_overlap(&self, ssrc: u32, overlap: f32) -> Result<()> {
+        self.send_raw(ssrc, 0, |e| {
+            e.float(StatusType::SPECTRUM_OVERLAP, overlap.clamp(0.0, 0.95));
+        })
+    }
+
     pub fn set_preset(&self, ssrc: u32, preset: &str) -> Result<()> {
         self.send_raw(ssrc, 0, |e| {
             e.string(StatusType::PRESET, preset);
