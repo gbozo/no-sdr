@@ -99,6 +99,9 @@ Working rules for this pass:
 - `8efa0b8` multicast TTL, status ports, dynamic groups.
 - `cec7bdc` Ogg gap padding + unicast polls.
 - `8b486be` real WFM mono, PT sync, in-place commands, ISB.
+- `6be79ee` channel generation IDs.
+- `bb20fc7` deterministic packetd join retry.
+- `4c4cb66` global payload map, decoder reset, TTL sockets.
 
 ## Open items
 
