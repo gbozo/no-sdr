@@ -102,6 +102,7 @@ Working rules for this pass:
 - `6be79ee` channel generation IDs.
 - `bb20fc7` deterministic packetd join retry.
 - `4c4cb66` global payload map, decoder reset, TTL sockets.
+- `babfb9e` multicast status socket device binding fix.
 
 ## Open items
 
@@ -133,4 +134,8 @@ Working rules for this pass:
    port 5006, fresh poll responses, raw tool payloads, squelch-tail/poll
    cadence, DNS gating, Avahi, TTL-0 loopback and IGMP output joins now match C.
    A dedicated metadata socket for split data/status interfaces is still absent.
-9. Tests: expand parity-focused coverage for config expansion and tools.
+9. Convergence audit found no remaining P0/P1 issues.  Residual P2s:
+   per-sender receiver payload maps, full RDS databases/rdsd, beam combining,
+   SDRplay/Airspy HF+ gain, F16 WAV, approximate locale formatting, and
+   packet-arrival-driven monitor mixing.
+10. Tests: 418 lib tests plus all bin/integration targets pass.
