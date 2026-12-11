@@ -485,18 +485,14 @@ fn open_status(
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_STAT_PORT),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_STAT_PORT),
     };
-    let recv = UdpReceiver::bind(local, None, iface).ok()?;
+    // Join the channel's status group as part of bind so multicast receivers do
+    // not take SO_BINDTODEVICE (which would hide TTL-0 loopback traffic).
+    let data_status = dest
+        .ip()
+        .is_multicast()
+        .then(|| SocketAddr::new(dest.ip(), DEFAULT_STAT_PORT));
+    let recv = UdpReceiver::bind(local, data_status, iface).ok()?;
     let _ = set_multicast_all(recv.socket(), false);
-    // One socket can join both the channel's data group and the configured
-    // status group, avoiding SO_REUSEPORT delivery ambiguity on port 5006.
-    if dest.ip().is_multicast() {
-        join_one(
-            recv.socket(),
-            SocketAddr::new(dest.ip(), DEFAULT_STAT_PORT),
-            source,
-            iface,
-        );
-    }
     if let Some(group) = status_group {
         let group = SocketAddr::new(group.ip(), DEFAULT_STAT_PORT);
         join_one(recv.socket(), group, source, iface);
