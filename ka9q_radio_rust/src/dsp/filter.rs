@@ -1144,8 +1144,7 @@ mod tests {
             let n = l * 8;
             let samples: Vec<Complex32> = (0..n)
                 .map(|i| {
-                    let a =
-                        std::f32::consts::TAU * 19_000.0 * i as f32 / fs as f32 + phase;
+                    let a = std::f32::consts::TAU * 19_000.0 * i as f32 / fs as f32 + phase;
                     Complex32::new(0.0527 * a.cos(), 0.0)
                 })
                 .collect();

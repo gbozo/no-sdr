@@ -250,9 +250,7 @@ fn join_status_input(
         return JoinOutcome::AlreadyJoined;
     }
     if let Some(name) = iface {
-        if name != "lo"
-            && !std::path::Path::new(&format!("/sys/class/net/{name}")).exists()
-        {
+        if name != "lo" && !std::path::Path::new(&format!("/sys/class/net/{name}")).exists() {
             groups.remove(&dest);
             note_error(last_error, format!("interface {name} does not exist"));
             return JoinOutcome::Failed;
