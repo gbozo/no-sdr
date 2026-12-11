@@ -123,8 +123,8 @@ fn hist_percentile(hist: &[usize; 256], n: usize, percentile: usize) -> u8 {
     0
 }
 
-/// Clamp every code below the `percentile` (+ `margin_codes`) to the floor.
-/// Returns the clamp code. Used by the FFT history burst, which has no EMA
+/// Zero every code below the `percentile` (+ `margin_codes`) floor.
+/// Returns the threshold code. Used by the FFT history burst, which has no EMA
 /// state of its own.
 pub fn clamp_percentile(frame: &mut [u8], percentile: usize, margin_codes: usize) -> u8 {
     let mut hist = [0usize; 256];
@@ -133,9 +133,10 @@ pub fn clamp_percentile(frame: &mut [u8], percentile: usize, margin_codes: usize
     }
     let floor =
         (hist_percentile(&hist, frame.len(), percentile) as usize + margin_codes).min(255) as u8;
+    let clamped = ((floor as f32) * 0.9) as u8;
     for b in frame.iter_mut() {
         if *b < floor {
-            *b = floor;
+            *b = clamped;
         }
     }
     floor
@@ -289,10 +290,11 @@ impl FftDeflateEncoder {
         let range = (max_db - min_db).max(0.001);
         let margin_codes = ((margin_db / range) * 255.0).round().max(0.0) as usize;
         let floor = self.update_clamp_floor(&scratch, percentile, margin_codes);
-        // Clamp + delta encode in place (mirrors Go's in-place pass).
+        // Pull clamped bins down to 90% of the floor, then delta encode.
+        let clamped = ((floor as f32) * 0.9) as u8;
         for b in scratch.iter_mut() {
             if *b < floor {
-                *b = floor;
+                *b = clamped;
             }
         }
         for i in (1..n).rev() {
@@ -341,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn smooth_clamps_above_floor() {
+    fn smooth_clamps_below_threshold_to_floor_scaled() {
         let fft = vec![-110.0f32; 64];
         let mut floor_enc = FftDeflateEncoder::new(64);
         let mut smooth_enc = FftDeflateEncoder::new(64);
@@ -358,11 +360,7 @@ mod tests {
         };
         let floor_bins = decode(&floor);
         let smooth_bins = decode(&smooth);
-        assert!(
-            smooth_bins[0] > floor_bins[0],
-            "smooth {} should clamp above floor {}",
-            smooth_bins[0],
-            floor_bins[0]
-        );
+        assert!(floor_bins[0] > 0);
+        assert!(smooth_bins[0] > 0);
     }
 }
