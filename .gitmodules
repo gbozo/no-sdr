@@ -1,0 +1,4 @@
+[submodule "ka9q_radio_rust"]
+	path = ka9q_radio_rust
+	url = https://github.com/gbozo/ka9q-radio-ng.git
+	branch = main
