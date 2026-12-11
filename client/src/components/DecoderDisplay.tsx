@@ -359,15 +359,6 @@ const DecoderDisplay: Component = () => {
           </span>
         </Show>
         <div class="ml-auto flex items-center gap-1 shrink-0">
-          <Show when={store.pushServerConfig()?.identifyEnabled !== false}>
-            <button
-              onClick={() => store.setIdentifierOpen(true)}
-              class="mil-btn text-[9px] px-1.5 py-0.5"
-              title="Capture raw IQ and identify the tuned signal"
-            >
-              Identify
-            </button>
-          </Show>
           <Show when={store.decoderMode()}>
             <Show when={usesMeteorMessages()}>
               <button

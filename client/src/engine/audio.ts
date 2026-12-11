@@ -1,7 +1,7 @@
 // ============================================================
 // node-sdr — Audio Engine (Web Audio API + AudioWorklet)
 // ============================================================
-// Plays raw PCM audio from client-side demodulators.
+// Plays server-demodulated PCM and Opus audio.
 // Uses AudioWorklet for zero-latency playback.
 // Supports both mono and stereo output (for FM stereo).
 //
@@ -30,13 +30,6 @@ export class AudioEngine {
   private _loudnessEnabled = false;
   private volume = 1;
   private muted = false;
-
-  // Standalone capture ring — filled by every push call regardless of worklet/AudioContext state.
-  // 12s × 48kHz = 576 000 samples. Never decremented by playback.
-  private static readonly CAPTURE_CAP = 48000 * 12;
-  private captureRing = new Float32Array(AudioEngine.CAPTURE_CAP);
-  private capturePos = 0;   // next write position
-  private captureLen = 0;   // total samples written, capped at CAPTURE_CAP
 
   constructor() {}
 
@@ -136,8 +129,6 @@ export class AudioEngine {
         constructor() {
           super();
           // Ring buffers: 12 seconds at 48kHz, separate L and R.
-          // 12s matches the server-side Opus PCM ring so ADPCM/none and Opus paths
-          // both have the same capture window for music identification.
           this.bufferLen = 48000 * 12;
           this.bufferL = new Float32Array(this.bufferLen);
           this.bufferR = new Float32Array(this.bufferLen);
@@ -146,7 +137,7 @@ export class AudioEngine {
           this.buffered = 0;
 
           // Jitter buffer: don't start playing until we have this many samples.
-          // 200ms provides headroom for variable IQ chunk sizes and Opus 60ms frames.
+          // 200ms provides headroom for variable network packet sizes and Opus 60ms frames.
           this.minBuffer = 9600; // 200ms at 48kHz
           // Target buffer level for adaptive rate control.
           // The proportional controller always nudges toward this level.
@@ -176,7 +167,7 @@ export class AudioEngine {
           // Underrun detection
           this.underruns = 0;
           // Consecutive underrun counter — only reset playing after 3 in a row
-          // to avoid a 200ms silence gap from a single late IQ chunk
+          // to avoid a 200ms silence gap from a single late audio packet
           this.consecutiveUnderruns = 0;
 
           // Proportional controller gain for drift correction.
@@ -230,33 +221,6 @@ export class AudioEngine {
                 this.writeFadeRemaining = fade;
                 this.fastResume = true;
               }
-              return;
-            }
-
-            // Exact retune boundary for the IQ/ADPCM path: the server flagged
-            // the first frame after switching the NCO. Keep only a short tail
-            // of the old frequency, fade it out, and fade the new frame in.
-            if (e.data && e.data.type === 'boundary') {
-              const fade = Math.max(1, Math.round((e.data.ms > 0 ? e.data.ms : 10) * 48));
-              this.retuneGuard = 48000;
-              this.writeFadeLen = fade;
-              this.writeFadeRemaining = fade;
-              if (!this.playing) {
-                this.buffered = 0;
-                this.readPos = this.writePos;
-                this.tailRemaining = 0;
-                this.tailFadeOutLen = 0;
-                this.fastResume = true;
-                return;
-              }
-              if (this.buffered > fade) {
-                const drop = this.buffered - fade;
-                this.readPos = (this.readPos + drop) % this.bufferLen;
-                this.buffered = fade;
-              }
-              this.tailRemaining = this.buffered;
-              this.tailFadeOutLen = Math.min(this.buffered, fade);
-              this.fastResume = true;
               return;
             }
 
@@ -347,7 +311,7 @@ export class AudioEngine {
             this.underruns++;
             this.consecutiveUnderruns++;
             // Only drop back to re-fill mode after 3 consecutive underruns
-            // (i.e. ~8ms of silence). A single late IQ chunk must not cause
+            // (i.e. ~8ms of silence). A single late packet must not cause
             // a 200ms hard rebuffer — that produces the audible pop/click.
             if (this.consecutiveUnderruns >= 3) {
               this.playing = false;
@@ -444,7 +408,7 @@ export class AudioEngine {
       this.workletNode.connect(this.pannerNode);
       // Ensure context is running before marking initialized.
       // Firefox (Android) may leave AudioContext in 'suspended' state even after
-      // a user gesture. Without this, audio_enabled is sent to the server, IQ/Opus
+      // a user gesture. Without this, audio_enabled is sent to the server, audio
       // data arrives, worklet ring fills for ~12s, then overflows — silence.
       if (this.audioCtx.state !== 'running') {
         await this.audioCtx.resume();
@@ -468,7 +432,6 @@ export class AudioEngine {
     for (let i = 0; i < int16Data.length; i++) {
       float32[i] = int16Data[i] / 32768;
     }
-    this.writeCaptureRing(float32);
     if (!this.workletNode) return;
     // Mono → duplicated to both channels by worklet
     // Transfer ownership to worklet thread (zero-copy, reduces GC pressure)
@@ -476,10 +439,9 @@ export class AudioEngine {
   }
 
   /**
-   * Push mono Float32 audio data from client-side demodulator
+   * Push mono Float32 server-demodulated audio (Opus decoded).
    */
   pushDemodulatedAudio(float32Data: Float32Array): void {
-    this.writeCaptureRing(float32Data);
     if (!this.workletNode) return;
     // Copy to a fresh buffer for transfer — the source may be a subarray of a
     // reusable pre-allocated buffer that must not be detached.
@@ -495,16 +457,12 @@ export class AudioEngine {
   }
 
   /**
-   * Push stereo Float32 audio data from client-side demodulator (e.g., WFM stereo)
+   * Push stereo Float32 server-demodulated audio (Opus decoded).
    */
   pushStereoAudio(left: Float32Array, right: Float32Array): void {
-    // Capture mono downmix (L+R)*0.5 into the capture ring
-    const mono = new Float32Array(left.length);
-    for (let i = 0; i < left.length; i++) mono[i] = (left[i] + right[i]) * 0.5;
-    this.writeCaptureRing(mono);
     if (!this.workletNode) return;
     // Copy to fresh buffers for transfer — sources may be subarrays of reusable
-    // pre-allocated demodulator buffers that must not be detached.
+    // buffers that must not be detached.
     const leftCopy = new Float32Array(left.length);
     const rightCopy = new Float32Array(right.length);
     for (let i = 0; i < left.length; i++) {
@@ -525,27 +483,14 @@ export class AudioEngine {
    * Reset the audio buffer (call on frequency/mode change to flush stale data)
    */
   resetBuffer(): void {
-    // Flush the capture ring so identify doesn't see audio from the old frequency
-    this.capturePos = 0;
-    this.captureLen = 0;
     if (this.workletNode) {
       this.workletNode.port.postMessage('reset');
     }
   }
 
   /**
-   * Clear the standalone capture ring without touching playback. Used on a
-   * retune so music identification does not see audio from the old frequency.
-   */
-  resetCapture(): void {
-    this.capturePos = 0;
-    this.captureLen = 0;
-  }
-
-  /**
    * Soft retune: keep playback running, trim the backlog to `retainMs`, and
    * crossfade over the dropped audio instead of flushing the jitter buffer.
-   * The capture ring is left intact so identify still has its history.
    */
   retune(opts?: { retainMs?: number; fadeMs?: number; trim?: boolean }): void {
     if (!this.workletNode) return;
@@ -555,45 +500,6 @@ export class AudioEngine {
       fadeMs: opts?.fadeMs ?? 10,
       trim: opts?.trim !== false,
     });
-  }
-
-  /**
-   * Trim to the exact server-side retune boundary and crossfade. Used on the
-   * IQ/ADPCM path, where the client demodulates and the server flags the first
-   * frame after the NCO switch.
-   */
-  retuneBoundary(ms = 10): void {
-    if (!this.workletNode) return;
-    this.workletNode.port.postMessage({ type: 'boundary', ms });
-  }
-
-  /**
-   * Capture the last `secs` seconds of audio from the standalone ring buffer.
-   * Works regardless of whether the Web Audio context / worklet is active.
-   * Returns a mono Float32Array at 48kHz, or null if nothing has been buffered yet.
-   */
-  captureAudio(secs = 10): Promise<Float32Array | null> {
-    const cap = AudioEngine.CAPTURE_CAP;
-    const want = Math.min(secs * 48000, this.captureLen, cap);
-    if (want === 0) return Promise.resolve(null);
-    const out = new Float32Array(want);
-    const startPos = (this.capturePos - want + cap) % cap;
-    for (let i = 0; i < want; i++) {
-      out[i] = this.captureRing[(startPos + i) % cap];
-    }
-    return Promise.resolve(out);
-  }
-
-  /** Write mono samples into the standalone capture ring. */
-  private writeCaptureRing(samples: Float32Array): void {
-    const cap = AudioEngine.CAPTURE_CAP;
-    for (let i = 0; i < samples.length; i++) {
-      this.captureRing[this.capturePos] = samples[i];
-      this.capturePos = (this.capturePos + 1) % cap;
-    }
-    if (this.captureLen < cap) {
-      this.captureLen = Math.min(this.captureLen + samples.length, cap);
-    }
   }
 
   /**

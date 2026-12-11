@@ -829,7 +829,7 @@ export interface ClientSession {
   squelch: number | null;
   /** Whether audio is muted */
   muted: boolean;
-  /** Whether the client has enabled audio playback (IQ data only sent when true) */
+  /** Whether the client has enabled audio playback (server audio only sent when true) */
   audioEnabled: boolean;
 }
 

@@ -19,9 +19,6 @@ const _textEncoder = new TextEncoder();
 /** FFT magnitude data — Float32Array of dB values, broadcast to all on dongle */
 export const MSG_FFT = 0x01;
 
-/** IQ sub-band data — Int16Array of interleaved I/Q samples, per-user */
-export const MSG_IQ = 0x02;
-
 /** JSON metadata — profile info, decoder output, status updates */
 export const MSG_META = 0x03;
 
@@ -39,9 +36,6 @@ export const MSG_SIGNAL_LEVEL = 0x07;
 
 /** ADPCM-compressed FFT — Int16 dB×100 encoded as IMA-ADPCM nibbles with warmup padding */
 export const MSG_FFT_ADPCM = 0x08;
-
-/** ADPCM-compressed IQ — Int16 interleaved I/Q encoded as IMA-ADPCM nibbles */
-export const MSG_IQ_ADPCM = 0x09;
 
 /** Deflate-compressed FFT — delta-encoded Uint8 dB values compressed with raw deflate */
 export const MSG_FFT_DEFLATE = 0x0B;
@@ -89,11 +83,8 @@ export const MSG_ANALYSIS_SCOPE = 0x0F;
 /** Available compression codecs for FFT data */
 export type FftCodecType = 'none' | 'adpcm' | 'deflate' | 'deflate-floor' | 'deflate-smooth' | 'range';
 
-/** Available codecs for IQ/audio data */
+/** Available server audio codecs. The client only requests the Opus variants. */
 export type IqCodecType = 'none' | 'adpcm' | 'opus-lo' | 'opus' | 'opus-hq';
-
-/** Union for backward compatibility */
-export type CodecType = FftCodecType | IqCodecType;
 
 // ---- Client Command Types ----
 
@@ -340,13 +331,6 @@ export function packCompressedFftMessage(data: Uint8Array, minDb: number, maxDb:
 }
 
 /**
- * Pack IQ sub-band data (Int16Array interleaved I/Q) into a binary message
- */
-export function packIqMessage(iqData: Int16Array): ArrayBuffer {
-  return packBinaryMessage(MSG_IQ, iqData.buffer as ArrayBuffer);
-}
-
-/**
  * Pack audio PCM data (Int16Array mono) into a binary message
  */
 export function packAudioMessage(audioData: Int16Array): ArrayBuffer {
@@ -387,21 +371,6 @@ export function packFftAdpcmMessage(adpcmPayload: Uint8Array): ArrayBuffer {
   const view = new Uint8Array(buf);
   view[0] = MSG_FFT_ADPCM;
   view.set(adpcmPayload, 1);
-  return buf;
-}
-
-/**
- * Pack ADPCM-compressed IQ data into a binary message.
- * Header: [type byte] [uint32 LE sampleCount] [adpcm nibbles]
- * sampleCount is the original Int16 sample count (I and Q interleaved)
- * so the decoder knows the exact output size.
- */
-export function packIqAdpcmMessage(adpcmData: Uint8Array, sampleCount: number): ArrayBuffer {
-  const buf = new ArrayBuffer(1 + 4 + adpcmData.length);
-  const view = new DataView(buf);
-  view.setUint8(0, MSG_IQ_ADPCM);
-  view.setUint32(1, sampleCount, true); // little-endian
-  new Uint8Array(buf, 5).set(adpcmData);
   return buf;
 }
 

@@ -1349,7 +1349,7 @@ const SignalAnalysis: Component = () => {
 
           <Show when={store.mode() === 'wfm' || store.mode() === 'am-stereo'}>
             <div class="grid grid-cols-4 gap-px bg-border/40 border-t border-border/40 shrink-0">
-              <Stat label="Stereo Blend" value={stereoBlend() >= 0 ? `${(stereoBlend() * 100).toFixed(0)}%` : 'n/a'} title={store.mode() === 'am-stereo' ? 'C-QUAM lock (IQ) or decoded L/R stereo width (Opus); 0% = mono' : 'Pilot-derived stereo blend (IQ) or decoded L/R width (Opus)'} tone="text-cyan" />
+              <Stat label="Stereo Blend" value={stereoBlend() >= 0 ? `${(stereoBlend() * 100).toFixed(0)}%` : 'n/a'} title="Decoded L/R stereo width from the server audio stream; 0% = mono" tone="text-cyan" />
               <Stat label="Carrier" value={stats() ? fmtFreqCompact(stats()!.carrierHz) : '—'} sub={stats() ? fmtLevel(stats()!.carrierDb) : undefined} title="Strongest carrier near the tuned frequency" />
               <Stat label="Activity" value={`${activityPct().toFixed(0)}%`} sub="last 200 frames" title="Percentage of recent frames above noise floor + 6 dB" />
               <Stat label="Occ BW 99%" value={stats() ? fmtSpan(stats()!.occupiedBwHz) : '—'} title="Occupied bandwidth estimate" />
