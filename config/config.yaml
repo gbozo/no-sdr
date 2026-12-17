@@ -1,32 +1,40 @@
 server:
-  port: 3000
-  host: 0.0.0.0
+  port: 3100
+  host: 127.0.0.1
   adminPassword: admin
-  callsign: ''
-  description: ''
-  location: ''
-  receiverLatitude: 0.0
-  receiverLongitude: 0.0
+  callsign: Mitsos
+  description: O Stathmos Attica
+  location: Athens / Greece
+  receiverLatitude: 38.039468
+  receiverLongitude: 23.763937
+  receiverAltitudeM: 139.0
   demoMode: false
   identifyEnabled: true
-  usersRibbon: users
+  usersRibbon: ip
+  bookmarkRegions:
+  - global
+  - r1
+  bandplanRegion: r1
+  decoderBookmarksEnabled: true
+  decoderCatalogUrl: https://raw.githubusercontent.com/gbozo/no-sdr/main/serverrs/decoder-catalog.json
+  decoderCatalogRefreshHours: 24
   logLevel: info
   fftHistoryFftSize: 4096
-  fftHistoryCompression: deflate-smooth
-  fftDeflateLevel: 2
-  fftSmoothMarginDb: 2.0
+  fftHistoryCompression: range
   fftHistorySmoothMarginDb: 2.0
+  fftDeflateLevel: 2
+  fftSmoothMarginDb: 0.0
   allowedFftCodecs:
-  - none
   - adpcm
   - deflate-smooth
   - range
-  allowedIqCodecs:
   - none
+  allowedIqCodecs:
   - adpcm
   - opus-lo
   - opus
   - opus-hq
+  - none
   opusComplexity: 0
   realIPHeader: ''
   auddApiKey: c63a4f2cf56674c6041b73f4feef055b
@@ -34,6 +42,8 @@ server:
   acrcloudAccessKey: 9233f967382c7a171794366539a2ff2b
   acrcloudAccessSecret: TM2aWry4BU6bnnR2lxNYZMdggZp7QjuJnwybut3O
   openWeatherMapApiKey: ''
+  airportRangeKm: 250
+  navaidRangeKm: 350
 dongles:
 - id: dongle-mooroo30
   name: Remote-GBserv
@@ -48,16 +58,9 @@ dongles:
     binary: ''
     extraArgs: []
     spawnRtlTcp: false
-    # Native USB only. In-flight bulk transfers (default 16 x 16 KiB). On an
-    # old host/USB 1.1 port the bulk endpoint can stall repeatedly; try more
-    # and smaller transfers (e.g. 32 / 8) or fewer and larger (8 / 32), or run
-    # rtl_tcp on a host where the dongle enumerates at high speed.
-    # settings:
-    #   transfers: 16
-    #   transferKib: 16
-  sampleRate: 2400000
+  sampleRate: 3200000
   gain: 0.0
-  ppmCorrection: 0
+  ppmCorrection: 45
   deviceIndex: 0
   directSampling: 0
   biasT: false
@@ -65,154 +68,302 @@ dongles:
   offsetTuning: false
   iqCorrection: false
   profiles:
-  - id: profile-moorpqzg
-    name: FM Broadcast
-    centerFrequency: 100000000
+  - id: profile-mxadxj9n-5
+    name: 160m Band (1.8–2 MHz)
+    centerFrequency: 1295638
     sampleRate: 2400000
     dcOffsetRemoval: true
-    defaultBandwidth: 200000
-    gain: 23.0
-    fftSize: 8192
-    fftFps: 8
-    defaultMode: wfm
-    tuningStep: 1000
-    swapIQ: false
-    oscillatorOffset: 0
-    directSampling: 0
-    description: FM radio 87.5–108 MHz (stereo, RDS)
-    dongleId: ''
-    preFilterNb: true
-    preFilterNbThreshold: 0
-    defaultTuneOffset: 0
-  - id: profile-mootuxy2
-    name: Aviation VHF
-    centerFrequency: 127500000
-    sampleRate: 2400000
-    dcOffsetRemoval: true
-    defaultBandwidth: 8330
+    defaultBandwidth: 2700
     gain: 0.0
-    fftSize: 8192
-    fftFps: 25
+    fftSize: 32768
+    fftFps: 12
     defaultMode: am
     tuningStep: 1000
     swapIQ: false
     oscillatorOffset: 0
-    directSampling: 0
-    description: Airband 118–137 MHz — tower, approach, ATIS
-    dongleId: ''
-    preFilterNb: false
-    preFilterNbThreshold: 0
-    defaultTuneOffset: 0
-  - id: profile-mp07v3bz
-    name: MW Broadcast (AM)
-    centerFrequency: 1400000
-    sampleRate: 2400000
-    dcOffsetRemoval: true
-    defaultBandwidth: 10000
-    gain: 0.0
-    fftSize: 8192
-    fftFps: 10
-    defaultMode: am
-    tuningStep: 1000
-    swapIQ: false
-    oscillatorOffset: 0
+    ppmCorrection: null
     directSampling: 2
-    description: Medium wave 530–1700 kHz (requires direct sampling)
-    dongleId: ''
+    description: HF amateur 160m — SSB/CW, FT8 1.840 MHz (direct sampling)
+    dongleId: dongle-mooroo30
     preFilterNb: false
-    preFilterNbThreshold: 0
+    preFilterNbThreshold: 50
     defaultTuneOffset: 0
-  - id: profile-mp7f9a3s
-    name: Shortwave Broadcast
-    centerFrequency: 1300000
+  - id: profile-mxadxj7t-0
+    name: 80m Band (3.5–4 MHz)
+    centerFrequency: 3750000
     sampleRate: 2400000
     dcOffsetRemoval: true
-    defaultBandwidth: 10000
+    defaultBandwidth: 2700
     gain: 0.0
     fftSize: 4096
     fftFps: 15
-    defaultMode: am
+    defaultMode: lsb
     tuningStep: 1000
     swapIQ: false
     oscillatorOffset: 0
+    ppmCorrection: null
     directSampling: 2
-    description: International shortwave 5.9–6.2 MHz (requires direct sampling)
-    dongleId: ''
-    preFilterNb: true
-    preFilterNbThreshold: 0
-    defaultTuneOffset: 0
-  - id: profile-mwdrlvdg
-    name: ADS-B (1090 MHz)
-    centerFrequency: 1090000000
-    sampleRate: 2400000
-    dcOffsetRemoval: true
-    defaultBandwidth: 2000000
-    gain: 0.0
-    fftSize: 2048
-    fftFps: 10
-    defaultMode: nfm
-    tuningStep: 1000
-    swapIQ: false
-    oscillatorOffset: 0
-    directSampling: 0
-    description: Aircraft transponder 1090 MHz
+    description: HF amateur 80m — SSB, CW, digital (direct sampling)
     dongleId: dongle-mooroo30
     preFilterNb: false
     preFilterNbThreshold: 0
     defaultTuneOffset: 0
-  - id: profile-acars
-    name: ACARS (131.550 MHz)
-    centerFrequency: 131550000
+  - id: profile-mxadxj8b-1
+    name: 40m Band (7–7.3 MHz)
+    centerFrequency: 7100000
     sampleRate: 2400000
     dcOffsetRemoval: true
-    defaultBandwidth: 6000
+    defaultBandwidth: 2700
     gain: 0.0
     fftSize: 4096
-    fftFps: 10
-    defaultMode: am
+    fftFps: 15
+    defaultMode: lsb
     tuningStep: 1000
     swapIQ: false
     oscillatorOffset: 0
-    directSampling: 0
-    description: VHF aircraft datalink 131.55 MHz
+    ppmCorrection: null
+    directSampling: 2
+    description: HF amateur 40m — SSB, CW, FT8 (direct sampling)
     dongleId: dongle-mooroo30
     preFilterNb: false
     preFilterNbThreshold: 0
     defaultTuneOffset: 0
-  - id: profile-ais
-    name: AIS (162.000 MHz)
-    centerFrequency: 162000000
+  - id: profile-mxadxj8m-2
+    name: 20m Band (14–14.35 MHz)
+    centerFrequency: 14175000
     sampleRate: 2400000
     dcOffsetRemoval: true
-    defaultBandwidth: 25000
+    defaultBandwidth: 2700
     gain: 0.0
     fftSize: 4096
-    fftFps: 10
-    defaultMode: nfm
+    fftFps: 15
+    defaultMode: usb
     tuningStep: 1000
     swapIQ: false
     oscillatorOffset: 0
-    directSampling: 0
-    description: Marine VHF AIS channels 161.975 and 162.025 MHz
+    ppmCorrection: null
+    directSampling: 2
+    description: HF amateur 20m — SSB, CW, FT8 (direct sampling)
     dongleId: dongle-mooroo30
     preFilterNb: false
     preFilterNbThreshold: 0
     defaultTuneOffset: 0
-  - id: profile-vdl2
-    name: VDL2 (136.8125 MHz)
-    centerFrequency: 136812500
+  - id: profile-mxadxj8y-3
+    name: 2m Band (144–148 MHz)
+    centerFrequency: 146000000
     sampleRate: 2400000
     dcOffsetRemoval: true
-    defaultBandwidth: 25000
+    defaultBandwidth: 12500
     gain: 0.0
-    fftSize: 4096
-    fftFps: 10
+    fftSize: 8192
+    fftFps: 25
     defaultMode: nfm
     tuningStep: 1000
     swapIQ: false
     oscillatorOffset: 0
+    ppmCorrection: null
     directSampling: 0
-    description: VHF VDL Mode 2 datalink, 136.650–136.975 MHz
+    description: VHF amateur 2m — FM repeaters, SSB, APRS
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxadxj9e-4
+    name: 70cm Band (430–440 MHz)
+    centerFrequency: 435000000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 12500
+    gain: 0.0
+    fftSize: 8192
+    fftFps: 25
+    defaultMode: nfm
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 0
+    description: UHF amateur 70cm — FM repeaters, digital, satellite
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxadxja2-6
+    name: 60m Band (5.25–5.45 MHz)
+    centerFrequency: 5350000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 2700
+    gain: 0.0
+    fftSize: 4096
+    fftFps: 15
+    defaultMode: usb
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 2
+    description: HF amateur 60m — USB/CW, FT8 5.357 MHz (direct sampling)
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxadxjaa-7
+    name: 30m Band (10.1–10.15 MHz)
+    centerFrequency: 10125000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 2700
+    gain: 0.0
+    fftSize: 4096
+    fftFps: 15
+    defaultMode: usb
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 2
+    description: HF amateur 30m — USB/CW, FT8 10.136 MHz (direct sampling)
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxadxjaj-8
+    name: 17m Band (18.068–18.168 MHz)
+    centerFrequency: 18118000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 2700
+    gain: 0.0
+    fftSize: 4096
+    fftFps: 15
+    defaultMode: usb
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 0
+    description: HF amateur 17m — USB/CW, FT8 18.100 MHz (upconverter for RTL)
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxadxjau-9
+    name: 15m Band (21–21.45 MHz)
+    centerFrequency: 21225000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 2700
+    gain: 0.0
+    fftSize: 4096
+    fftFps: 15
+    defaultMode: usb
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 0
+    description: HF amateur 15m — USB/CW, FT8 21.074 MHz (upconverter for RTL)
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxadxjb7-10
+    name: 12m Band (24.89–24.99 MHz)
+    centerFrequency: 24940000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 2700
+    gain: 0.0
+    fftSize: 4096
+    fftFps: 15
+    defaultMode: usb
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 2
+    description: HF amateur 12m — USB/CW, FT8 24.915 MHz (upconverter for RTL)
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 50
+    defaultTuneOffset: 0
+  - id: profile-mxadxjbh-11
+    name: 10m Band (28–29.7 MHz)
+    centerFrequency: 28850000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 2700
+    gain: 0.0
+    fftSize: 8192
+    fftFps: 20
+    defaultMode: usb
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 0
+    description: HF amateur 10m — USB/CW/FM, FT8 28.074 MHz (upconverter for RTL)
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxadxjby-12
+    name: 6m Band (50–54 MHz)
+    centerFrequency: 52000000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 2700
+    gain: 0.0
+    fftSize: 8192
+    fftFps: 20
+    defaultMode: usb
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 0
+    description: VHF amateur 6m — SSB/CW, FT8 50.313, FM 52.525 MHz
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxagjqbj
+    name: NOAA Weather Satellites
+    centerFrequency: 137500000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 40000
+    gain: 40.0
+    fftSize: 4096
+    fftFps: 15
+    defaultMode: nfm
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 0
+    description: NOAA APT 137 MHz — weather imagery
+    dongleId: dongle-mooroo30
+    preFilterNb: false
+    preFilterNbThreshold: 0
+    defaultTuneOffset: 0
+  - id: profile-mxbzgrxi
+    name: ISM 433 MHz
+    centerFrequency: 433920000
+    sampleRate: 2400000
+    dcOffsetRemoval: true
+    defaultBandwidth: 12500
+    gain: 0.0
+    fftSize: 8192
+    fftFps: 25
+    defaultMode: nfm
+    tuningStep: 1000
+    swapIQ: false
+    oscillatorOffset: 0
+    ppmCorrection: null
+    directSampling: 0
+    description: IoT, sensors, remotes, weather stations 433–434 MHz
     dongleId: dongle-mooroo30
     preFilterNb: false
     preFilterNbThreshold: 0
@@ -224,27 +375,184 @@ bookmarks:
   mode: wfm
   bandwidth: 200000
   description: Cool sttion
+decoders:
+- id: acars-131
+  enabled: false
+  dongleId: dongle-mooroo30
+  mode: acars
+  frequencyHz: 131725000
+  bandwidthHz: 12000
+  retentionDays: 7
+- id: ais-162
+  enabled: false
+  dongleId: dongle-mooroo30
+  mode: ais
+  frequencyHz: 162000000
+  bandwidthHz: 25000
+  retentionDays: 0
+- id: vdl2-136
+  enabled: false
+  dongleId: dongle-mooroo30
+  mode: vdl2
+  frequencyHz: 136812500
+  bandwidthHz: 25000
+  retentionDays: 0
+- id: adsb-1090000000
+  enabled: false
+  dongleId: dongle-mooroo30
+  mode: adsb
+  frequencyHz: 1090000000
+  bandwidthHz: 2400000
+  retentionDays: 7
+- id: ft8-14074000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: ft8
+  frequencyHz: 14074000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: acars-131550000-2
+  enabled: false
+  dongleId: dongle-mooroo30
+  mode: acars
+  frequencyHz: 131550000
+  bandwidthHz: 12000
+  retentionDays: 7
+- id: wefax-7880000
+  enabled: false
+  dongleId: dongle-mooroo30
+  mode: wefax
+  frequencyHz: 7880000
+  bandwidthHz: 3000
+  retentionDays: 7
+- id: ft8-3573000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: ft8
+  frequencyHz: 3573000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: ft8-1840000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: ft8
+  frequencyHz: 1840000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: ft8-7074000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: ft8
+  frequencyHz: 7074000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: wspr-1836600
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: wspr
+  frequencyHz: 1836600
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: wspr-3568600
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: wspr
+  frequencyHz: 3568600
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: wspr-7038600
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: wspr
+  frequencyHz: 7038600
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: wspr-14095600
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: wspr
+  frequencyHz: 14095600
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: jt65-1838000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: jt65
+  frequencyHz: 1838000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: jt65-3570000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: jt65
+  frequencyHz: 3570000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: jt65-7076000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: jt65
+  frequencyHz: 7076000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: jt65-14076000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: jt65
+  frequencyHz: 14076000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: ft4-3575000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: ft4
+  frequencyHz: 3575000
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: ft4-7047500
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: ft4
+  frequencyHz: 7047500
+  bandwidthHz: 3000
+  retentionDays: 0
+- id: ft4-14080000
+  enabled: true
+  dongleId: dongle-mooroo30
+  mode: ft4
+  frequencyHz: 14080000
+  bandwidthHz: 3000
+  retentionDays: 0
 database:
   decoderPath: ''
   retentionDays: 0
   purgeIntervalMinutes: 30
   maxMessages: 0
-decoders:
-  - id: acars-131
-    enabled: false
-    dongleId: dongle-mooroo30
-    mode: acars
-    frequencyHz: 131550000
-    bandwidthHz: 6000
-  - id: ais-162
-    enabled: false
-    dongleId: dongle-mooroo30
-    mode: ais
-    frequencyHz: 162000000
-    bandwidthHz: 25000
-  - id: vdl2-136
-    enabled: false
-    dongleId: dongle-mooroo30
-    mode: vdl2
-    frequencyHz: 136812500
-    bandwidthHz: 25000
+  userRetentionDays: 90
+  userPurgeIntervalMinutes: 360
+  userMapRecentMinutes: 60
+edge:
+  enabled: false
+  url: ''
+  instanceId: ''
+  ingestToken: ''
+  codec: range
+  maxViewers: 200
+  clientDefaultTransport: auto
+  fallback:
+    connectTimeoutMs: 2500
+    firstFrameTimeoutMs: 3000
+    staleTimeoutMs: 5000
+    retryMs: 30000
+  history:
+    mode: do-ring
+    bins: 2048
+    frames: 512
+  reconnect:
+    minMs: 500
+    maxMs: 30000
+geoip:
+  enabled: true
+  databasePath: ../data/dbip-city-lite.mmdb
+  autoUpdate: true
+  updateIntervalHours: 24
