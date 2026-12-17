@@ -160,8 +160,9 @@ const WaterfallDisplay: Component = () => {
   const [panAnchor, setPanAnchor] = createSignal<number | null>(null);
 
   // ---- Click-to-tune fine tuning state ----
-  // 'finetune': mouse drag adjusts frequency by small steps from the base offset
-  const [tuneMode,        setTuneMode]        = createSignal<'finetune' | null>(null);
+  // 'finetune': drag inside the passband adjusts frequency from the base offset
+  // 'outside': press outside the passband; release tunes, drag starts panning
+  const [tuneMode,        setTuneMode]        = createSignal<'finetune' | 'outside' | null>(null);
   // Offset (Hz from center) at the moment the mouse button went down
   const [tuneBaseOffset,  setTuneBaseOffset]  = createSignal(0);
   // clientX at the moment the mouse button went down (for delta computation)
@@ -170,6 +171,9 @@ const WaterfallDisplay: Component = () => {
   const [tuneInsideBand,  setTuneInsideBand]  = createSignal(false);
   // Clicked Hz at mousedown (for inside-band nudge direction)
   const [tuneClickHz,     setTuneClickHz]     = createSignal(0);
+  // Press position for an outside-band press that may turn into a pan drag.
+  let pendingOutsideRx = 0;
+  const PAN_DRAG_THRESHOLD_PX = 5;
 
   // Fine-tune sensitivity: Hz of frequency change per pixel of mouse movement.
   // This is computed from the current zoom so that the feel is consistent
@@ -394,7 +398,6 @@ const WaterfallDisplay: Component = () => {
     // Left-click tuning logic
     if (e.button === 0 && !e.shiftKey && !store.spectrumRangeSelect()) {
       const clickedHz = xFracToHz(rx);
-      const clickedOffset = Math.round(clickedHz - store.centerFrequency());
       if (isInsideFilterBand(rx)) {
         // --- Inside band: fine-tune from current position (no jump) ---
         setTuneMode('finetune');
@@ -403,13 +406,12 @@ const WaterfallDisplay: Component = () => {
         setTuneInsideBand(true);
         setTuneClickHz(clickedHz);
       } else {
-        // --- Outside band: instant tune, then fine-tune from new position ---
-        engine.tune(clickedOffset);
-        setTuneMode('finetune');
-        setTuneBaseOffset(clickedOffset);
+        // --- Outside band: defer tuning until release; a drag pans instead ---
+        setTuneMode('outside');
         setTuneBaseX(e.clientX);
         setTuneInsideBand(false);
         setTuneClickHz(clickedHz);
+        pendingOutsideRx = rx;
       }
     }
   };
@@ -433,6 +435,19 @@ const WaterfallDisplay: Component = () => {
       pan((panAnchor()! - rx) * span);
       setPanAnchor(rx); // update anchor so pan is incremental
       engine.drawWaterfallPan();
+    } else if (tuneMode() === 'outside') {
+      // Pressed outside the passband: once dragged past the threshold this
+      // becomes a pan gesture (same as middle-click drag), never fine-tune.
+      if (Math.abs(e.clientX - tuneBaseX()) >= PAN_DRAG_THRESHOLD_PX) {
+        setTuneMode(null);
+        const rx = surfaceRelX(e, el, rect);
+        const [zs, ze] = store.spectrumZoom();
+        const span = ze - zs;
+        engine.beginWaterfallPan();
+        pan((pendingOutsideRx - rx) * span);
+        setPanAnchor(rx);
+        engine.drawWaterfallPan();
+      }
     } else if (tuneMode() === 'finetune') {
       // Fine-tune: mouse delta * hz-per-px * fine factor = frequency nudge
       const dxPx = e.clientX - tuneBaseX();
@@ -470,23 +485,29 @@ const WaterfallDisplay: Component = () => {
 
     const mode = tuneMode();
     if (mode !== null && e.button === 0) {
-      flushFineTune();
-      // Pure click inside band (no drag) → nudge toward clicked position,
-      // scaled by how far from center the click landed (0 = center → tiny step,
-      // 1 = band edge → full step equal to half the bandwidth).
-      const dxPx = Math.abs(e.clientX - tuneBaseX());
-      if (tuneInsideBand() && dxPx < 3) {
-        const targetOffset  = Math.round(tuneClickHz() - store.centerFrequency());
-        const currentOffset = store.tuneOffset();
-        const diff = targetOffset - currentOffset;
-        if (Math.abs(diff) > 1) {
-          // t: 0 at center, 1 at band edge
-          const halfBw = store.bandwidth() / 2;
-          const t = Math.min(1, Math.abs(diff) / halfBw);
-          // Step scales from ~5% of halfBw near center to ~25% near the edge
-          const step = halfBw * (0.05 + t * 0.20);
-          engine.tune(Math.round(currentOffset + Math.sign(diff) * Math.min(step, Math.abs(diff))));
+      if (mode === 'finetune') {
+        flushFineTune();
+        // Pure click inside band (no drag) → nudge toward clicked position,
+        // scaled by how far from center the click landed (0 = center → tiny step,
+        // 1 = band edge → full step equal to half the bandwidth).
+        const dxPx = Math.abs(e.clientX - tuneBaseX());
+        if (tuneInsideBand() && dxPx < 3) {
+          const targetOffset  = Math.round(tuneClickHz() - store.centerFrequency());
+          const currentOffset = store.tuneOffset();
+          const diff = targetOffset - currentOffset;
+          if (Math.abs(diff) > 1) {
+            // t: 0 at center, 1 at band edge
+            const halfBw = store.bandwidth() / 2;
+            const t = Math.min(1, Math.abs(diff) / halfBw);
+            // Step scales from ~5% of halfBw near center to ~25% near the edge
+            const step = halfBw * (0.05 + t * 0.20);
+            engine.tune(Math.round(currentOffset + Math.sign(diff) * Math.min(step, Math.abs(diff))));
+          }
         }
+      } else if (mode === 'outside') {
+        // Released without dragging: commit the tune to the release location.
+        const clickedHz = xFracToHz(surfaceRelX(e, el, rect));
+        engine.tune(Math.round(clickedHz - store.centerFrequency()));
       }
 
       setTuneMode(null);
@@ -576,6 +597,9 @@ const WaterfallDisplay: Component = () => {
   let touchPinchDist: number | null = null;       // last pinch distance in px
   let touchPinchMid:  number | null = null;       // last pinch midpoint (0-1)
   let touchTune = false;                          // touch began on the tuner dial
+  let touchOutsidePending = false;                // touch outside: tap tunes, drag pans
+  let touchOutsideStartX = 0;
+  let touchOutsideRx = 0;
 
   const touchRelX = (t: Touch, el: HTMLElement, cached?: DOMRect | null): number => {
     const r = cached ?? el.getBoundingClientRect();
@@ -592,9 +616,10 @@ const WaterfallDisplay: Component = () => {
       const relX = touchRelX(e.touches[0], el, activeRect);
       touchPinchDist = null;
       touchPinchMid  = null;
+      touchOutsidePending = false;
 
-      // A touch that starts on the tuner passband adjusts the dial; panning is
-      // reserved for the rest of the surface.
+      // A touch that starts on the tuner passband adjusts the dial; a touch
+      // outside defers: a tap tunes on release, a drag pans.
       if (isInsideFilterBand(relX)) {
         touchTune = true;
         touchPanAnchor = null;
@@ -607,14 +632,17 @@ const WaterfallDisplay: Component = () => {
       }
 
       touchTune = false;
-      touchPanAnchor = relX;
-      engine.beginWaterfallPan();
+      touchOutsidePending = true;
+      touchOutsideStartX = e.touches[0].clientX;
+      touchOutsideRx = relX;
+      touchPanAnchor = null;
     } else if (e.touches.length === 2) {
       if (touchTune) {
         touchTune = false;
         setTuneMode(null);
         setTuneInsideBand(false);
       }
+      touchOutsidePending = false;
       touchPanAnchor = null;
       touchPinchDist = pinchDist(e.touches[0], e.touches[1]);
       const r = el.getBoundingClientRect();
@@ -629,6 +657,12 @@ const WaterfallDisplay: Component = () => {
       const dxPx = e.touches[0].clientX - tuneBaseX();
       scheduleFineTune(tuneBaseOffset() + Math.round(dxPx * fineTuneHzPerPx()));
       return;
+    }
+    if (touchOutsidePending && e.touches.length === 1) {
+      if (Math.abs(e.touches[0].clientX - touchOutsideStartX) < PAN_DRAG_THRESHOLD_PX) return;
+      touchOutsidePending = false;
+      touchPanAnchor = touchOutsideRx;
+      engine.beginWaterfallPan();
     }
     if (e.touches.length === 1 && touchPanAnchor !== null) {
       const rx = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : geomEl.getBoundingClientRect());
@@ -654,10 +688,13 @@ const WaterfallDisplay: Component = () => {
 
   const surfaceTouchEnd = (e: TouchEvent, el: HTMLElement, geomEl: HTMLElement = el) => {
     if (e.touches.length === 0) {
+      const rect = activeRect ?? geomEl.getBoundingClientRect();
       activeSurface = null;
       activeRect = null;
       const wasTuning = touchTune;
+      const wasOutsideTap = touchOutsidePending && touchPanAnchor === null;
       touchTune = false;
+      touchOutsidePending = false;
       touchPanAnchor = null;
       touchPinchDist = null;
       touchPinchMid  = null;
@@ -679,12 +716,19 @@ const WaterfallDisplay: Component = () => {
         }
         setTuneMode(null);
         setTuneInsideBand(false);
+      } else if (wasOutsideTap) {
+        const touch = e.changedTouches[0];
+        if (touch) {
+          const clickedHz = xFracToHz(touchRelX(touch, el, rect));
+          engine.tune(Math.round(clickedHz - store.centerFrequency()));
+        }
       } else {
         engine.endWaterfallPan();
       }
     } else if (e.touches.length === 1) {
       // Lifted one finger during pinch → switch to pan
       touchTune = false;
+      touchOutsidePending = false;
       touchPinchDist = null;
       touchPinchMid  = null;
       touchPanAnchor = touchRelX(e.touches[0], el, activeSurface === el ? activeRect : geomEl.getBoundingClientRect());
