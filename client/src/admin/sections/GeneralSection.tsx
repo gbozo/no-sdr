@@ -8,10 +8,9 @@ import ReceiverLocationMap from './ReceiverLocationMap';
 import { gridFromLatLon } from '~/shared';
 
 // All available codecs for checkboxes
-const ALL_FFT_CODECS = ['none', 'adpcm', 'deflate-smooth', 'range'];
-const ALL_IQ_CODECS = ['none', 'adpcm', 'opus-lo', 'opus', 'opus-hq'];
+const ALL_FFT_CODECS = ['adpcm', 'deflate-smooth', 'range'];
+const ALL_IQ_CODECS = ['adpcm', 'opus-lo', 'opus', 'opus-hq'];
 const FFT_CODEC_META: Record<string, { label: string; title: string }> = {
-  none: { label: 'None', title: 'Uncompressed uint8 bins' },
   adpcm: { label: 'ADPCM', title: 'IMA ADPCM — 4 bits per bin' },
   'deflate-smooth': { label: 'DF-SM', title: 'Deflate Smooth — delta + median clamp with adjustable margin' },
   range: { label: 'RC', title: 'Range Coder — adaptive zero-run entropy coding (smallest frames)' },
@@ -225,7 +224,6 @@ const GeneralSection: Component = () => {
                 value={cfg().fftHistoryCompression}
                 onChange={(v) => adminStore.updateServerConfigField('fftHistoryCompression', v)}
                 options={[
-                  { value: 'none', label: 'None' },
                   { value: 'adpcm', label: 'ADPCM' },
                   { value: 'deflate-smooth', label: 'DF-SM' },
                   { value: 'range', label: 'RC' },
@@ -313,7 +311,7 @@ const GeneralSection: Component = () => {
               </div>
               <div>
                 <label class="text-[11px] font-mono uppercase tracking-wider text-text-secondary mb-2 block">
-                  IQ Codecs
+                  Audio Codecs
                 </label>
                 <CodecCheckboxes
                   all={ALL_IQ_CODECS}

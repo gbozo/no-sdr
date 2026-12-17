@@ -10,14 +10,11 @@ use serde_json::Value;
 
 // Message type bytes (server -> client)
 pub const MSG_FFT: u8 = 0x01; // Float32Array (dB magnitudes)
-pub const MSG_IQ: u8 = 0x02; // Int16Array (interleaved I/Q)
 pub const MSG_META: u8 = 0x03; // UTF-8 JSON (ServerMeta)
 pub const MSG_FFT_COMPRESSED: u8 = 0x04; // Int16(minDb) + Int16(maxDb) + Uint8[N]
-pub const MSG_AUDIO: u8 = 0x05; // Int16Array mono samples
 pub const MSG_DECODER: u8 = 0x06; // JSON-encoded decoder messages
 pub const MSG_SIGNAL_LEVEL: u8 = 0x07; // Float32 dB value
 pub const MSG_FFT_ADPCM: u8 = 0x08; // ADPCM on Int16(dB x 100)
-pub const MSG_IQ_ADPCM: u8 = 0x09; // Uint32(sampleCount) + Uint32(sampleRate) + Uint8(channels) + Uint8(reserved) + ADPCM bytes
 pub const MSG_RDS: u8 = 0x0A; // UTF-8 JSON (RDS data)
 pub const MSG_FFT_DEFLATE: u8 = 0x0B; // Int16(minDb) + Int16(maxDb) + Uint32(binCount) + deflate
 pub const MSG_AUDIO_OPUS: u8 = 0x0C; // Uint16(sampleCount) + Uint8(channels) + Opus packet
@@ -358,41 +355,6 @@ pub fn pack_fft_deflate_message(
     buf
 }
 
-/// Pack raw IQ samples with a self-describing header:
-/// `[0x02][u32 sampleRate][u8 channels=2][u8 flags][i16 samples...]`.
-///
-/// `flags` bit 0 marks the first IQ frame produced after a user retune, so the
-/// client can fade the demodulated audio in at exactly the new frequency.
-pub fn pack_iq_message(samples: &[i16], sample_rate: u32, retune: bool) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + 6 + samples.len() * 2);
-    buf.push(MSG_IQ);
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.push(2); // always 2-channel interleaved I/Q
-    buf.push(if retune { 1 } else { 0 });
-    for s in samples {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
-    buf
-}
-
-/// Pack ADPCM-compressed IQ data:
-/// `[0x09][u32 sampleCount][u32 sampleRate][u8 channels=2][u8 flags][adpcm]`.
-pub fn pack_iq_adpcm_message(
-    adpcm: &[u8],
-    sample_count: u32,
-    sample_rate: u32,
-    retune: bool,
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + 10 + adpcm.len());
-    buf.push(MSG_IQ_ADPCM);
-    buf.extend_from_slice(&sample_count.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.push(2); // always 2-channel interleaved I/Q
-    buf.push(if retune { 1 } else { 0 });
-    buf.extend_from_slice(adpcm);
-    buf
-}
-
 /// Pack an Opus-encoded audio frame:
 /// `[0x0C][u16 sampleCount][u8 channels][Opus packet]`.
 pub fn pack_audio_opus_message(packet: &[u8], sample_count: u16, channels: u8) -> Vec<u8> {
@@ -432,16 +394,6 @@ pub fn pack_fft_message(bins: &[f32]) -> Vec<u8> {
     buf
 }
 
-/// Pack a mono audio frame: `[0x05][i16 LE...]`.
-pub fn pack_audio_message(samples: &[i16]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + samples.len() * 2);
-    buf.push(MSG_AUDIO);
-    for s in samples {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
-    buf
-}
-
 /// Pack a signal-level frame: `[0x07][f32 LE]`.
 pub fn pack_signal_level_message(level_db: f32) -> Vec<u8> {
     let mut buf = Vec::with_capacity(5);
@@ -475,24 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn pack_iq_adpcm() {
-        let msg = pack_iq_adpcm_message(&[0xAB, 0xCD, 0xEF, 0x12], 1024, 48000, false);
-        assert_eq!(msg[0], MSG_IQ_ADPCM);
-        assert_eq!(u32::from_le_bytes([msg[1], msg[2], msg[3], msg[4]]), 1024);
-        assert_eq!(u32::from_le_bytes([msg[5], msg[6], msg[7], msg[8]]), 48000);
-        assert_eq!(msg[9], 2);
-        assert_eq!(msg[10], 0);
-        assert_eq!(&msg[11..], &[0xAB, 0xCD, 0xEF, 0x12]);
-        assert_eq!(msg.len(), 1 + 10 + 4);
-    }
-
-    #[test]
-    fn pack_iq_adpcm_retune_flag() {
-        let msg = pack_iq_adpcm_message(&[0xAB], 128, 48000, true);
-        assert_eq!(msg[10], 1);
-    }
-
-    #[test]
     fn pack_fft_deflate() {
         let msg = pack_fft_deflate_message(&[0x78, 0x9C, 1, 2, 3], -100, -10, 4096);
         assert_eq!(msg[0], MSG_FFT_DEFLATE);
@@ -509,24 +443,6 @@ mod tests {
         assert_eq!(u16::from_le_bytes([msg[1], msg[2]]), 960);
         assert_eq!(msg[3], 2);
         assert_eq!(&msg[4..], &[0xFC, 0xFF, 0xFE, 0, 1]);
-    }
-
-    #[test]
-    fn pack_iq() {
-        let samples = [100i16, -200, 32767, -32768, 0];
-        let msg = pack_iq_message(&samples, 240_000, false);
-        assert_eq!(msg[0], MSG_IQ);
-        assert_eq!(
-            u32::from_le_bytes([msg[1], msg[2], msg[3], msg[4]]),
-            240_000
-        );
-        assert_eq!(msg[5], 2);
-        assert_eq!(msg[6], 0);
-        for (i, expected) in samples.iter().enumerate() {
-            let off = 7 + i * 2;
-            assert_eq!(i16::from_le_bytes([msg[off], msg[off + 1]]), *expected);
-        }
-        assert_eq!(msg.len(), 1 + 6 + samples.len() * 2);
     }
 
     #[test]

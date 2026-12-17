@@ -688,14 +688,6 @@ export const ReceiverPanel: Component = () => {
     }
   };
 
-  const toggleRade = () => {
-    const next = !store.freedvRade();
-    if (next && !['usb', 'lsb'].includes(store.mode())) {
-      engine.setMode(store.tunedFrequency() >= 10_000_000 ? 'usb' : 'lsb');
-    }
-    engine.setFreedvRade(next);
-  };
-
   return (
     <div class="sdr-panel">
       <div
@@ -785,23 +777,6 @@ export const ReceiverPanel: Component = () => {
               {store.decoderPanelOpen() ? 'ON' : 'OFF'}
             </span>
           </button>
-          <Show when={store.serverRadeAvailable()}>
-            <button
-              class={`mil-btn flex-row w-full items-center justify-between ${store.freedvRade() ? 'active' : ''}`}
-              onClick={toggleRade}
-              title="Server-side FreeDV RADE decode; switches to USB/LSB and sends decoded speech through the selected codec"
-            >
-              <span>FreeDV RADE</span>
-              <span class={`text-[9px] tracking-wider ${store.freedvRade() ? 'text-cyan' : 'text-text-dim'}`}>
-                {store.freedvRade() ? 'ON' : 'OFF'}
-              </span>
-            </button>
-            <Show when={store.freedvRade()}>
-              <div class="text-[8px] font-mono text-text-dim leading-snug">
-                Server-side RADE decode · USB/LSB · audio uses the selected compression codec.
-              </div>
-            </Show>
-          </Show>
         </div>
       </div>
       </Show>
@@ -3142,7 +3117,6 @@ const ModQualityContent: Component = () => {
 // ---- Codec Settings ----
 export const CodecSettings: Component = () => {
   const allFftCodecs: { value: FftCodecType; label: string; title: string }[] = [
-    { value: 'none', label: 'None', title: 'Uncompressed uint8 bins' },
     { value: 'adpcm', label: 'ADPCM', title: 'IMA ADPCM — 4 bits per bin' },
     { value: 'deflate-smooth', label: 'DF-SM', title: 'Deflate Smooth — delta + median clamp with adjustable margin' },
     { value: 'range', label: 'RC', title: 'Range Coder — adaptive zero-run entropy coding (smallest frames)' },

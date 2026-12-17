@@ -67,7 +67,7 @@ import {
 export type NrMode = 'lms' | 'spectral';
 
 // All codecs supported by the client (used as fallback when server doesn't send allowedCodecs)
-const ALL_FFT_CODECS: FftCodecType[] = ['none', 'adpcm', 'deflate-smooth', 'range'];
+const ALL_FFT_CODECS: FftCodecType[] = ['adpcm', 'deflate-smooth', 'range'];
 
 // ---- Bookmark type (client localStorage) ----
 export interface Bookmark {

@@ -25,9 +25,6 @@ export const MSG_META = 0x03;
 /** Compressed FFT — Uint8Array (0-255 mapped dB), low-bandwidth alternative */
 export const MSG_FFT_COMPRESSED = 0x04;
 
-/** Audio PCM — Int16Array mono samples, per-user demodulated audio */
-export const MSG_AUDIO = 0x05;
-
 /** Decoder data — JSON-encoded decoder messages (ADS-B positions, ACARS, etc.) */
 export const MSG_DECODER = 0x06;
 
@@ -81,10 +78,10 @@ export const MSG_ANALYSIS_SCOPE = 0x0F;
 // ---- Codec Types ----
 
 /** Available compression codecs for FFT data */
-export type FftCodecType = 'none' | 'adpcm' | 'deflate' | 'deflate-floor' | 'deflate-smooth' | 'range';
+export type FftCodecType = 'adpcm' | 'deflate' | 'deflate-floor' | 'deflate-smooth' | 'range';
 
 /** Available server audio codecs. The client only requests the Opus variants. */
-export type IqCodecType = 'none' | 'adpcm' | 'opus-lo' | 'opus' | 'opus-hq';
+export type IqCodecType = 'adpcm' | 'opus-lo' | 'opus' | 'opus-hq';
 
 // ---- Client Command Types ----
 
@@ -206,8 +203,8 @@ export interface UserLocation {
 
 export type ServerMeta =
   | { type: 'welcome'; clientId: string; connIndex: number; serverVersion: string; allowedFftCodecs?: FftCodecType[]; allowedIqCodecs?: IqCodecType[]; radeAvailable?: boolean }
-  | { type: 'subscribed'; dongleId: string; profileId: string; centerFreq: number; sampleRate: number; fftSize: number; iqSampleRate: number; mode: string; tuningStep?: number; tuneOffset?: number }
-  | { type: 'profile_changed'; dongleId: string; profileId: string; centerFreq: number; sampleRate: number; fftSize: number; iqSampleRate: number; mode: string; tuningStep?: number; tuneOffset?: number }
+  | { type: 'subscribed'; dongleId: string; profileId: string; centerFreq: number; sampleRate: number; fftSize: number; iqSampleRate: number; mode: string; bandwidth?: number; tuningStep?: number; tuneOffset?: number }
+  | { type: 'profile_changed'; dongleId: string; profileId: string; centerFreq: number; sampleRate: number; fftSize: number; iqSampleRate: number; mode: string; bandwidth?: number; tuningStep?: number; tuneOffset?: number }
   | { type: 'dongle_status'; dongleId: string; running: boolean; clientCount: number }
   | { type: 'user_locations'; dongleId: string; users: UserLocation[] }
   | { type: 'error'; message: string; code?: string }
@@ -328,13 +325,6 @@ export function packCompressedFftMessage(data: Uint8Array, minDb: number, maxDb:
   view.setInt16(3, Math.round(maxDb), true);
   new Uint8Array(buf, 5).set(data);
   return buf;
-}
-
-/**
- * Pack audio PCM data (Int16Array mono) into a binary message
- */
-export function packAudioMessage(audioData: Int16Array): ArrayBuffer {
-  return packBinaryMessage(MSG_AUDIO, audioData.buffer as ArrayBuffer);
 }
 
 /**

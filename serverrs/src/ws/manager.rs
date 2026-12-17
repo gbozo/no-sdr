@@ -472,7 +472,8 @@ impl WsManager {
             server_version: Some(SERVER_VERSION.into()),
             allowed_fft_codecs: Some(allowed_fft),
             allowed_iq_codecs: Some(allowed_iq),
-            rade_available: Some(cfg!(feature = "rade")),
+            // FreeDV RADE is temporarily disabled server-side.
+            rade_available: Some(false),
             ..Default::default()
         }));
 

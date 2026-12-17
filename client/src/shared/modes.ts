@@ -52,7 +52,7 @@ export const DEMOD_MODES: Record<DemodMode, DemodModeInfo> = {
     shortName: 'AM',
     description: 'Aviation, AM broadcast, shortwave',
     bandwidthRange: [3_000, 10_000],
-    defaultBandwidth: 6_000,
+    defaultBandwidth: 8_000,
     minSampleRate: 24_000,
     hasAudio: true,
     sideband: 'both',

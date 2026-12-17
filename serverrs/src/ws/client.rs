@@ -148,14 +148,23 @@ pub struct AllowedCodecs {
     pub iq: HashSet<String>,
 }
 
+fn preferred_allowed(allowed: &HashSet<String>, preference: &[&str]) -> String {
+    preference
+        .iter()
+        .find(|codec| allowed.contains(**codec))
+        .map(|codec| (*codec).to_string())
+        .or_else(|| allowed.iter().next().cloned())
+        .unwrap_or_else(|| preference.last().copied().unwrap_or("adpcm").to_string())
+}
+
 impl Default for AllowedCodecs {
     fn default() -> Self {
         Self {
-            fft: ["none", "adpcm", "deflate", "deflate-floor"]
+            fft: ["adpcm", "deflate-smooth", "range"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            iq: ["none", "adpcm", "opus-lo", "opus", "opus-hq"]
+            iq: ["adpcm", "opus-lo", "opus", "opus-hq"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -579,11 +588,13 @@ impl Client {
                     if allowed.fft.contains(&cmd.fft_codec) {
                         st.fft_codec = cmd.fft_codec.clone();
                     } else {
-                        st.fft_codec = "none".to_string();
+                        let fallback =
+                            preferred_allowed(&allowed.fft, &["range", "deflate-smooth", "adpcm"]);
+                        st.fft_codec = fallback.clone();
                         status = Some(CodecStatus {
-                            fft_codec: "none".to_string(),
+                            fft_codec: fallback.clone(),
                             fft_msg: format!(
-                                "codec '{}' not available on this server, using 'none'",
+                                "codec '{}' not available on this server, using '{fallback}'",
                                 cmd.fft_codec
                             ),
                             ..Default::default()
@@ -594,11 +605,15 @@ impl Client {
                     if allowed.iq.contains(&cmd.iq_codec) {
                         st.iq_codec = cmd.iq_codec.clone();
                     } else {
-                        st.iq_codec = "none".to_string();
+                        let fallback = preferred_allowed(
+                            &allowed.iq,
+                            &["opus-hq", "opus", "opus-lo", "adpcm"],
+                        );
+                        st.iq_codec = fallback.clone();
                         let s = status.get_or_insert_with(CodecStatus::default);
-                        s.iq_codec = "none".to_string();
+                        s.iq_codec = fallback.clone();
                         s.iq_msg = format!(
-                            "codec '{}' not available on this server, using 'none'",
+                            "codec '{}' not available on this server, using '{fallback}'",
                             cmd.iq_codec
                         );
                     }
@@ -805,19 +820,19 @@ mod tests {
 
         // Valid codecs are accepted silently.
         let st = c.update_from_command(
-            &cmd(r#"{"cmd":"codec","fftCodec":"deflate","iqCodec":"opus"}"#),
+            &cmd(r#"{"cmd":"codec","fftCodec":"range","iqCodec":"opus"}"#),
             &allowed,
         );
         assert!(st.is_none());
-        assert_eq!(c.fft_codec(), "deflate");
+        assert_eq!(c.fft_codec(), "range");
         assert_eq!(c.iq_codec(), "opus");
 
-        // Unknown codecs fall back to none and produce a status message.
+        // Unknown codecs fall back to a compressed codec and produce a status message.
         let st = c
             .update_from_command(&cmd(r#"{"cmd":"codec","fftCodec":"bogus"}"#), &allowed)
             .unwrap();
-        assert_eq!(st.fft_codec, "none");
-        assert_eq!(c.fft_codec(), "none");
+        assert_eq!(st.fft_codec, "range");
+        assert_eq!(c.fft_codec(), "range");
         assert!(st.fft_msg.contains("bogus"));
 
         c.apply_profile_change("p2", "am", 8330);

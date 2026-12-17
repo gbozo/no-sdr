@@ -26,8 +26,8 @@ pub const VALID_MODES: [&str; 9] = [
     "sam",
 ];
 
-pub const DEFAULT_FFT_CODECS: [&str; 4] = ["none", "adpcm", "deflate-smooth", "range"];
-pub const DEFAULT_IQ_CODECS: [&str; 5] = ["none", "adpcm", "opus-lo", "opus", "opus-hq"];
+pub const DEFAULT_FFT_CODECS: [&str; 3] = ["adpcm", "deflate-smooth", "range"];
+pub const DEFAULT_IQ_CODECS: [&str; 4] = ["adpcm", "opus-lo", "opus", "opus-hq"];
 
 /// Upstream decoder calling-frequency catalogue refreshed periodically.
 pub const DEFAULT_DECODER_CATALOG_URL: &str =
@@ -741,9 +741,12 @@ pub fn apply_defaults(cfg: &mut Config) {
     // Retired history codecs migrate to the current default.
     let history_compression = cfg.server.fft_history_compression.trim().to_string();
     cfg.server.fft_history_compression = match history_compression.as_str() {
-        "none" | "adpcm" | "deflate-smooth" | "range" => history_compression,
+        "adpcm" | "deflate-smooth" | "range" => history_compression,
         _ => "deflate-smooth".to_string(),
     };
+    cfg.server
+        .allowed_iq_codecs
+        .retain(|c| DEFAULT_IQ_CODECS.contains(&c.as_str()));
     if cfg.server.allowed_iq_codecs.is_empty() {
         cfg.server.allowed_iq_codecs = DEFAULT_IQ_CODECS.iter().map(|s| s.to_string()).collect();
     }

@@ -1102,15 +1102,31 @@ pub async fn update_server_config(State(state): State<AppState>, body: Bytes) ->
         if let Some(arr) = map.get("allowedFftCodecs").and_then(|v| v.as_array()) {
             s.allowed_fft_codecs = arr
                 .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter_map(|v| v.as_str())
+                .filter(|codec| config::DEFAULT_FFT_CODECS.contains(codec))
+                .map(|codec| codec.to_string())
                 .collect();
+            if s.allowed_fft_codecs.is_empty() {
+                s.allowed_fft_codecs = config::DEFAULT_FFT_CODECS
+                    .iter()
+                    .map(|codec| codec.to_string())
+                    .collect();
+            }
             codecs_changed = true;
         }
         if let Some(arr) = map.get("allowedIqCodecs").and_then(|v| v.as_array()) {
             s.allowed_iq_codecs = arr
                 .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter_map(|v| v.as_str())
+                .filter(|codec| config::DEFAULT_IQ_CODECS.contains(codec))
+                .map(|codec| codec.to_string())
                 .collect();
+            if s.allowed_iq_codecs.is_empty() {
+                s.allowed_iq_codecs = config::DEFAULT_IQ_CODECS
+                    .iter()
+                    .map(|codec| codec.to_string())
+                    .collect();
+            }
             codecs_changed = true;
         }
         if let Some(v) = map.get("realIPHeader").and_then(|v| v.as_str()) {

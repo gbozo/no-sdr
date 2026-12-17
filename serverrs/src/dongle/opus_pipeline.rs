@@ -1,12 +1,13 @@
-//! Server-side demodulation + Opus encoding pipeline.
+//! Server-side demodulation + compressed audio encoding pipeline.
 //!
-//! Ported from the original Go backend. Used when the client
-//! selects an `opus` / `opus-lo` / `opus-hq` IQ codec.
+//! Ported from the original Go backend. Used when the client selects an
+//! `opus` / `opus-lo` / `opus-hq` or `adpcm` server audio codec. The browser
+//! never demodulates IQ.
 
 use anyhow::{bail, Result};
 use num_complex::Complex32;
 
-use crate::codec::{OpusEncoder, OpusEncoderConfig};
+use crate::codec::{ImaAdpcmEncoder, OpusEncoder, OpusEncoderConfig};
 use crate::demod::{
     AmDemod, CquamDemod, CwDemod, Demodulator, FmMonoDemod, FmStereoDemod, RdsDecoder, SamDemod,
     SsbDemod, SsbMode,
@@ -55,10 +56,17 @@ impl Default for OpusPipelineConfig {
 const STEREO_HOLD_FRAMES: usize = 10;
 const CAPTURE_SECS: usize = 12;
 
-/// Server-side demodulation + Opus encoding.
+/// Encoder backend for the server-demodulated audio stream.
+enum AudioEncoder {
+    Opus(OpusEncoder),
+    /// IMA ADPCM, 48 kHz mono audio frames (`MSG_AUDIO_ADPCM`).
+    Adpcm(ImaAdpcmEncoder),
+}
+
+/// Server-side demodulation + compressed audio encoding.
 pub struct OpusPipeline {
     demodulator: Box<dyn Demodulator>,
-    encoder: Option<OpusEncoder>,
+    encoder: Option<AudioEncoder>,
     mode: String,
     sample_rate: i32,
     channels: usize,
@@ -102,6 +110,7 @@ pub struct OpusPipeline {
     complex_buf: Vec<Complex32>,
     rate_buf: Vec<f32>,
     pcm_buf: Vec<i16>,
+    adpcm_buf: Vec<u8>,
 }
 
 impl OpusPipeline {
@@ -124,16 +133,38 @@ impl OpusPipeline {
             cfg.mode.clone()
         };
 
-        let mut channels = channels_for_mode(&mode);
-        let stereo_enabled = cfg.stereo_enabled.unwrap_or(true);
+        let is_adpcm = quality == "adpcm";
+        let mut channels = if is_adpcm {
+            1
+        } else {
+            channels_for_mode(&mode)
+        };
+        let stereo_enabled = if is_adpcm {
+            false
+        } else {
+            cfg.stereo_enabled.unwrap_or(true)
+        };
         if !stereo_enabled {
             channels = 1;
         }
 
-        let bitrate = if cfg.bitrate > 0 {
-            cfg.bitrate
+        let encoder = if is_adpcm {
+            AudioEncoder::Adpcm(ImaAdpcmEncoder::new())
         } else {
-            bitrate_for_quality(&quality, channels)
+            let bitrate = if cfg.bitrate > 0 {
+                cfg.bitrate
+            } else {
+                bitrate_for_quality(&quality, channels)
+            };
+            AudioEncoder::Opus(
+                OpusEncoder::new(OpusEncoderConfig {
+                    sample_rate: 48000,
+                    channels: channels as i32,
+                    bitrate,
+                    complexity: cfg.complexity,
+                })
+                .map_err(|e| anyhow::anyhow!("opus_pipeline: encoder creation failed: {e}"))?,
+            )
         };
 
         let mut demodulator = create_demod_block(&mode)?;
@@ -141,14 +172,6 @@ impl OpusPipeline {
             .init(cfg.sample_rate as f64)
             .map_err(|e| anyhow::anyhow!("opus_pipeline: demod init failed: {e}"))?;
         demodulator.set_agc_enabled(true);
-
-        let encoder = OpusEncoder::new(OpusEncoderConfig {
-            sample_rate: 48000,
-            channels: channels as i32,
-            bitrate,
-            complexity: cfg.complexity,
-        })
-        .map_err(|e| anyhow::anyhow!("opus_pipeline: encoder creation failed: {e}"))?;
 
         let mut demod_out_rate = cfg.sample_rate;
         if mode == "wfm" {
@@ -213,6 +236,7 @@ impl OpusPipeline {
             complex_buf: Vec::new(),
             rate_buf: Vec::new(),
             pcm_buf: Vec::new(),
+            adpcm_buf: Vec::new(),
         })
     }
 
@@ -280,8 +304,8 @@ impl OpusPipeline {
         let stereo_locked = stereo_output && self.demodulator.stereo_detected();
         let demod_frames = if stereo_output { written / 2 } else { written };
 
-        // Stereo/mono encoder hysteresis.
-        if !self.stereo_enabled {
+        // Stereo/mono encoder hysteresis. ADPCM is mono-only (48 kHz mono).
+        if !self.stereo_enabled || self.is_adpcm() {
             self.pending_channels = 0;
             self.stereo_hold_counter = 0;
             if self.channels != 1 {
@@ -460,25 +484,47 @@ impl OpusPipeline {
             self.rate_buf = buf;
         }
 
-        let packets = match self.encoder.as_mut() {
-            Some(enc) => enc.encode(&self.pcm_buf),
-            None => return Vec::new(),
+        let mut adpcm_buf = std::mem::take(&mut self.adpcm_buf);
+        let results = match self.encoder.as_mut() {
+            Some(AudioEncoder::Opus(enc)) => {
+                let packets = enc.encode(&self.pcm_buf);
+                let mut results = Vec::with_capacity(packets.len());
+                for (i, pkt) in packets.into_iter().enumerate() {
+                    results.push(OpusResult {
+                        packet: pkt.data,
+                        samples: pkt.samples,
+                        channels: pkt.channels,
+                        rds_json: if i == 0 { rds_json.clone() } else { None },
+                    });
+                }
+                results
+            }
+            Some(AudioEncoder::Adpcm(enc)) => {
+                let needed = self.pcm_buf.len().div_ceil(2);
+                if adpcm_buf.len() < needed {
+                    adpcm_buf.resize(needed, 0);
+                }
+                let written = enc.encode_into(&self.pcm_buf, &mut adpcm_buf);
+                vec![OpusResult {
+                    packet: adpcm_buf[..written].to_vec(),
+                    samples: self.pcm_buf.len(),
+                    channels: 1,
+                    rds_json,
+                }]
+            }
+            None => Vec::new(),
         };
-        let mut results = Vec::with_capacity(packets.len());
-        for (i, pkt) in packets.into_iter().enumerate() {
-            results.push(OpusResult {
-                packet: pkt.data,
-                samples: pkt.samples,
-                channels: pkt.channels,
-                rds_json: if i == 0 { rds_json.clone() } else { None },
-            });
-        }
+        self.adpcm_buf = adpcm_buf;
         results
     }
 
+    fn is_adpcm(&self) -> bool {
+        matches!(self.encoder.as_ref(), Some(AudioEncoder::Adpcm(_)))
+    }
+
     fn apply_encoder_channels(&mut self, channels: usize) {
-        let bitrate = bitrate_for_quality(&self.quality, channels);
-        if let Some(enc) = self.encoder.as_mut() {
+        if let Some(AudioEncoder::Opus(enc)) = self.encoder.as_mut() {
+            let bitrate = bitrate_for_quality(&self.quality, channels);
             if enc.set_channels(channels as i32).is_ok() {
                 let _ = enc.set_bitrate(bitrate);
             }
@@ -495,15 +541,18 @@ impl OpusPipeline {
         // A freshly built demodulator has no pilot lock yet, so start mono and
         // let the hysteresis in `process` promote to stereo once the pilot is
         // present. This avoids a brief fake-stereo flash on a mode change.
-        let new_channels =
-            if self.stereo_enabled && channels_for_mode(mode) == 2 && new_demod.stereo_detected() {
-                2
-            } else {
-                1
-            };
+        // ADPCM stays mono regardless.
+        let new_channels = if self.is_adpcm() {
+            1
+        } else if self.stereo_enabled && channels_for_mode(mode) == 2 && new_demod.stereo_detected()
+        {
+            2
+        } else {
+            1
+        };
         if new_channels != self.channels {
-            let bitrate = bitrate_for_quality(&self.quality, new_channels);
-            if let Some(enc) = self.encoder.as_mut() {
+            if let Some(AudioEncoder::Opus(enc)) = self.encoder.as_mut() {
+                let bitrate = bitrate_for_quality(&self.quality, new_channels);
                 enc.set_channels(new_channels as i32).map_err(|e| {
                     anyhow::anyhow!("opus_pipeline: failed to set channels to {new_channels}: {e}")
                 })?;
@@ -512,6 +561,9 @@ impl OpusPipeline {
                 })?;
             }
             self.channels = new_channels;
+        }
+        if let Some(AudioEncoder::Adpcm(enc)) = self.encoder.as_mut() {
+            enc.reset();
         }
 
         self.demodulator = new_demod;
@@ -569,6 +621,9 @@ impl OpusPipeline {
         self.stereo_enabled = stereo;
         self.pending_channels = 0;
         self.stereo_hold_counter = 0;
+        if self.is_adpcm() {
+            return;
+        }
         let mut new_channels = 1;
         if stereo && (self.mode == "wfm" || self.mode == "am-stereo") {
             new_channels = 2;
@@ -582,8 +637,10 @@ impl OpusPipeline {
 
     pub fn reset(&mut self) {
         self.demodulator.reset();
-        if let Some(enc) = self.encoder.as_mut() {
-            enc.reset();
+        match self.encoder.as_mut() {
+            Some(AudioEncoder::Opus(enc)) => enc.reset(),
+            Some(AudioEncoder::Adpcm(enc)) => enc.reset(),
+            None => {}
         }
         if self.mode == "wfm" {
             self.rds_decoder = Some(RdsDecoder::new(self.sample_rate as f64));
@@ -650,7 +707,7 @@ impl OpusPipeline {
     }
 
     pub fn close(&mut self) {
-        if let Some(enc) = self.encoder.as_mut() {
+        if let Some(AudioEncoder::Opus(enc)) = self.encoder.as_mut() {
             enc.close();
         }
         self.encoder = None;
@@ -675,7 +732,17 @@ impl OpusPipeline {
 
     /// Updates the encoder bitrate.
     pub fn set_bitrate(&mut self, bitrate: i32) {
-        if let Some(enc) = self.encoder.as_mut() {
+        if let Some(AudioEncoder::Opus(enc)) = self.encoder.as_mut() {
+            let _ = enc.set_bitrate(bitrate);
+        }
+    }
+
+    /// Updates the Opus quality preference and bitrate for the current channels.
+    pub fn set_quality(&mut self, quality: &str) {
+        let quality = if quality.is_empty() { "opus" } else { quality };
+        self.quality = quality.to_string();
+        if let Some(AudioEncoder::Opus(enc)) = self.encoder.as_mut() {
+            let bitrate = bitrate_for_quality(quality, self.channels);
             let _ = enc.set_bitrate(bitrate);
         }
     }

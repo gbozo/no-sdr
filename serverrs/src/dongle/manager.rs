@@ -20,18 +20,16 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::codec::adpcm::encode_fft_adpcm;
-use crate::codec::fft::compress_fft;
-use crate::codec::{FftDeflateEncoder, FftRangeEncoder, ImaAdpcmEncoder};
+use crate::codec::{FftDeflateEncoder, FftRangeEncoder};
 use crate::config::{Config, DongleConfig, DongleProfile};
 use crate::dsp::fft_processor::INV_U8_SCALE;
 use crate::dsp::iq_extractor::Sideband;
 use crate::dsp::{FftProcessor, FftProcessorConfig, IqCorrect, IqExtractor, IqExtractorConfig};
 use crate::history::FftBuffer;
 use crate::ws::{
-    pack_audio_adpcm_message, pack_audio_message, pack_audio_opus_message,
-    pack_codec_status_message, pack_fft_adpcm_message, pack_fft_compressed_message,
-    pack_iq_adpcm_message, pack_iq_message, pack_meta_message, pack_rds_message, ClientCommand,
-    CodecStatus, ServerMeta, UserLocation, WsManager, MSG_META,
+    pack_audio_adpcm_message, pack_audio_opus_message, pack_codec_status_message,
+    pack_fft_adpcm_message, pack_meta_message, pack_rds_message, ClientCommand, CodecStatus,
+    ServerMeta, UserLocation, WsManager, MSG_META,
 };
 
 #[cfg(feature = "airspy")]
@@ -49,10 +47,9 @@ use super::hackrf::{config_from_dongle as hackrf_config, HackRfSource};
 use super::hydrasdr::{config_from_dongle as hydrasdr_config, HydraSdrSource};
 #[cfg(feature = "lime")]
 use super::lime::{config_from_dongle as lime_config, LimeSource};
-use super::opus_pipeline::{bitrate_for_quality, OpusPipeline, OpusPipelineConfig};
+use super::opus_pipeline::{OpusPipeline, OpusPipelineConfig};
 #[cfg(feature = "pluto")]
 use super::pluto::{config_from_dongle as pluto_config, PlutoSource};
-use super::rade::{RadePacket, RadePipeline};
 use super::recorder::{Recorder, RecordingStatus};
 #[cfg(feature = "rtlsdr")]
 use super::rtlsdr::RtlSdrSource;
@@ -293,13 +290,8 @@ impl IsmWorker {
 /// Per-client IQ extraction + encoding pipeline.
 struct ClientPipeline {
     extractor: IqExtractor,
-    adpcm_enc: ImaAdpcmEncoder,
     opus_pipeline: Option<OpusPipeline>,
-    rade_pipeline: Option<RadePipeline>,
     sub_band: Vec<i16>,
-    accum_buf: Vec<i16>,
-    accum_pos: usize,
-    chunk_size: usize,
     iq_codec: String,
     dongle_id: String,
     /// Current demod mode — decides whether the extractor bandwidth is a full
@@ -317,13 +309,9 @@ struct ClientPipeline {
     stereo_enabled: bool,
     /// Client-selected server-side AGC for the Opus/server-demod path.
     server_agc_enabled: bool,
-    adpcm_buf: Vec<u8>,
     /// Whether this client has audio switched on. A decoder-only pipeline can
     /// skip the whole extractor/encoder path and still receive decoder output.
     audio_enabled: bool,
-    /// Set when a user retune is waiting for the next IQ frame. The frame gets
-    /// a flag so the client can fade the demodulated audio at the boundary.
-    retune_flag: bool,
     /// Last user retune, used to apply the crossfade only to discrete jumps
     /// (a fine-tune drag should not ramp the audio on every step).
     last_tune_at: Option<Instant>,
@@ -1899,14 +1887,6 @@ impl Manager {
                 "adpcm" => Ok(pack_fft_adpcm_message(&encode_fft_adpcm(
                     frame, MIN_DB, MAX_DB,
                 ))),
-                "none" | "" => {
-                    let bins = compress_fft(frame, MIN_DB, MAX_DB);
-                    Ok(pack_fft_compressed_message(
-                        &bins,
-                        MIN_DB.round() as i16,
-                        MAX_DB.round() as i16,
-                    ))
-                }
                 other => Err(format!("unknown FFT codec: {other}")),
             }
         };
@@ -1920,10 +1900,10 @@ impl Manager {
             }
 
             let codec = client.fft_codec();
-            let key = if codec.is_empty() {
-                "none".to_string()
-            } else {
-                codec.clone()
+            let key = match codec.as_str() {
+                "adpcm" | "deflate-smooth" | "range" => codec,
+                // Never fall back to an uncompressed FFT stream.
+                _ => "deflate-smooth".to_string(),
             };
             let msg = cache.entry(key.clone()).or_insert_with(|| encode(&key));
 
@@ -1938,10 +1918,9 @@ impl Manager {
         if edge_enabled {
             if let Some(service) = edge.as_ref() {
                 let codec = service.codec();
-                let key = if codec.is_empty() {
-                    "none".to_string()
-                } else {
-                    codec
+                let key = match codec.as_str() {
+                    "adpcm" | "deflate-smooth" | "range" => codec,
+                    _ => "deflate-smooth".to_string(),
                 };
                 let msg = cache.entry(key.clone()).or_insert_with(|| encode(&key));
                 match msg {
@@ -2175,105 +2154,33 @@ impl Manager {
             return;
         }
 
-        if cp.rade_pipeline.is_some() {
-            if cp.audio_enabled {
-                let packets = {
-                    let rade = cp.rade_pipeline.as_mut().unwrap();
-                    rade.process(&sub_band)
-                };
-                for packet in packets {
-                    match packet {
-                        RadePacket::Opus {
-                            packet,
-                            samples,
-                            channels,
-                        } => {
-                            self.ws.send_to(
-                                client_id,
-                                pack_audio_opus_message(&packet, samples as u16, channels as u8),
-                            );
-                        }
-                        RadePacket::Adpcm { data, samples } => {
-                            self.ws.send_to(
-                                client_id,
-                                pack_audio_adpcm_message(&data, samples as u16),
-                            );
-                        }
-                        RadePacket::Pcm { samples } => {
-                            self.ws.send_to(client_id, pack_audio_message(&samples));
-                        }
-                    }
-                }
-            }
-            cp.sub_band = sub_band;
-            return;
-        }
-
         if cp.opus_pipeline.is_some() {
+            let is_adpcm = cp.iq_codec == "adpcm";
             let fade_out_finished = {
-                let opus = cp.opus_pipeline.as_mut().unwrap();
-                let results = opus.process(&sub_band);
+                let audio_pipe = cp.opus_pipeline.as_mut().unwrap();
+                let results = audio_pipe.process(&sub_band);
                 for r in results {
-                    self.ws.send_to(
-                        client_id,
-                        pack_audio_opus_message(&r.packet, r.samples as u16, r.channels as u8),
-                    );
+                    let msg = if is_adpcm {
+                        pack_audio_adpcm_message(&r.packet, r.samples as u16)
+                    } else {
+                        pack_audio_opus_message(&r.packet, r.samples as u16, r.channels as u8)
+                    };
+                    self.ws.send_to(client_id, msg);
                     if let Some(rds) = r.rds_json {
                         self.ws.send_to(client_id, pack_rds_message(&rds));
                     }
                 }
-                opus.fade_out_finished()
+                audio_pipe.fade_out_finished()
             };
             // The old frequency has now faded to silence: switch the NCO and
             // fade the new frequency in. The next chunk carries the new audio.
             if fade_out_finished {
                 if let Some(target) = cp.pending_tune.take() {
                     cp.extractor.set_tune_offset_smooth(target, 6.0);
-                    if let Some(opus) = cp.opus_pipeline.as_mut() {
-                        opus.begin_fade_in(12.0);
+                    if let Some(audio_pipe) = cp.opus_pipeline.as_mut() {
+                        audio_pipe.begin_fade_in(12.0);
                     }
                 }
-            }
-            cp.sub_band = sub_band;
-            return;
-        }
-
-        let out_rate = cp.extractor.output_sample_rate() as u32;
-        let mut copied = 0;
-        let mut retune_flag = std::mem::take(&mut cp.retune_flag);
-        while copied < sub_band.len() {
-            let space = cp.chunk_size.saturating_sub(cp.accum_pos);
-            let n = space.min(sub_band.len() - copied);
-            let pos = cp.accum_pos;
-            cp.accum_buf[pos..pos + n].copy_from_slice(&sub_band[copied..copied + n]);
-            cp.accum_pos += n;
-            copied += n;
-
-            if cp.accum_pos >= cp.chunk_size {
-                let encoded = if cp.iq_codec == "adpcm" {
-                    let cp = &mut *cp;
-                    let n = cp.adpcm_enc.encode_into(&cp.accum_buf, &mut cp.adpcm_buf);
-                    Some(n)
-                } else {
-                    None
-                };
-                let retune = retune_flag;
-                retune_flag = false;
-                match encoded {
-                    Some(n) => self.ws.send_to(
-                        client_id,
-                        pack_iq_adpcm_message(
-                            &cp.adpcm_buf[..n],
-                            cp.chunk_size as u32,
-                            out_rate,
-                            retune,
-                        ),
-                    ),
-                    None => self
-                        .ws
-                        .send_to(client_id, pack_iq_message(&cp.accum_buf, out_rate, retune)),
-                }
-                cp.accum_pos = 0;
             }
         }
         cp.sub_band = sub_band;
@@ -2310,13 +2217,23 @@ impl Manager {
         let requested_bw = if client.bandwidth() > 0 {
             client.bandwidth() as i32
         } else {
-            default_bandwidth_for_mode(&mode)
+            profile_default_bandwidth(&profile, &mode)
         };
         let output_rate = output_rate_for_mode_bandwidth(&mode, requested_bw);
         let iq_codec = {
             let c = client.iq_codec();
-            if c.is_empty() {
-                "none".to_string()
+            if c.is_empty() || c == "none" {
+                let cfg = self.cfg.read();
+                ["opus-hq", "opus", "opus-lo", "adpcm"]
+                    .iter()
+                    .find(|pref| {
+                        cfg.server
+                            .allowed_iq_codecs
+                            .iter()
+                            .any(|a| a == **pref)
+                    })
+                    .map(|pref| (*pref).to_string())
+                    .unwrap_or_else(|| "adpcm".to_string())
             } else {
                 c
             }
@@ -2419,7 +2336,6 @@ impl Manager {
             }
         };
 
-        let chunk_size = (extractor.output_sample_rate() as f64 * 2.0 * 0.020) as usize;
         let stereo_enabled = client.stereo_enabled();
         let server_agc_enabled = client.server_agc_enabled();
         let audio_enabled = client.audio_enabled();
@@ -2432,13 +2348,8 @@ impl Manager {
         };
         let mut cp = ClientPipeline {
             extractor,
-            adpcm_enc: ImaAdpcmEncoder::new(),
             opus_pipeline: None,
-            rade_pipeline: None,
             sub_band: Vec::new(),
-            accum_buf: vec![0; chunk_size.max(2)],
-            accum_pos: 0,
-            chunk_size: chunk_size.max(2),
             iq_codec: iq_codec.clone(),
             dongle_id: dongle_id.clone(),
             mode: mode.clone(),
@@ -2449,9 +2360,7 @@ impl Manager {
             iq_chunk_count: 0,
             stereo_enabled,
             server_agc_enabled,
-            adpcm_buf: vec![0; (chunk_size + 1) / 2],
             audio_enabled,
-            retune_flag: false,
             last_tune_at: None,
             pending_tune: None,
             #[cfg(feature = "decoders")]
@@ -2512,79 +2421,71 @@ impl Manager {
             if b > 0 {
                 b
             } else {
-                default_bandwidth_for_mode(&mode)
+                profile_default_bandwidth(&profile, &mode)
             }
         };
         cp.set_bandwidth(bandwidth);
         #[cfg(feature = "decoders")]
         Self::rebuild_analysis_scope(client_id, &mut cp);
 
-        let mut fallback_status: Option<CodecStatus> = None;
-        let mut rade_active = false;
-
-        if client.freedv_rade() {
-            let complexity = self.cfg.read().server.opus_complexity;
-            match RadePipeline::new(&mode, output_rate, bandwidth, &iq_codec, complexity) {
-                Ok(p) => {
-                    cp.rade_pipeline = Some(p);
-                    rade_active = true;
-                }
-                Err(e) => {
-                    error!(client = %client_id, error = %e, "failed to create FreeDV RADE pipeline");
-                    client.set_freedv_rade(false);
-                    self.ws.send_to(
-                        client_id,
-                        pack_meta_message(&ServerMeta {
-                            msg_type: "freedv_status".to_string(),
-                            freedv_enabled: Some(false),
-                            freedv_error: Some(format!("FreeDV RADE unavailable: {e}")),
-                            ..Default::default()
-                        }),
-                    );
-                }
-            }
-        }
-
-        if !rade_active && is_opus_codec(&iq_codec) {
-            let complexity = self.cfg.read().server.opus_complexity;
-            match OpusPipeline::new(OpusPipelineConfig {
+        let complexity = self.cfg.read().server.opus_complexity;
+        let build_pipeline = |quality: &str| {
+            OpusPipeline::new(OpusPipelineConfig {
                 mode: mode.clone(),
                 sample_rate: output_rate,
                 bitrate: 0,
                 stereo_enabled: Some(stereo_enabled),
-                quality: iq_codec.clone(),
+                quality: quality.to_string(),
                 complexity,
-            }) {
-                Ok(mut p) => {
-                    // OpusPipeline starts with bandwidth 0; without this the
-                    // server-side demod would run with its audio/IF filters
-                    // disabled until the client sends a separate bandwidth
-                    // command.
-                    p.set_bandwidth(bandwidth);
-                    p.set_deemphasis(cp.deemphasis_us);
-                    p.set_agc_enabled(cp.server_agc_enabled);
-                    cp.opus_pipeline = Some(p);
-                }
-                Err(e) => {
-                    error!(client = %client_id, error = %e, "failed to create Opus pipeline; falling back to ADPCM");
-                    cp.iq_codec = "adpcm".to_string();
-                    fallback_status = Some(CodecStatus {
-                        iq_codec: "adpcm".to_string(),
-                        iq_msg: format!(
-                            "codec '{iq_codec}' not available on this server, using 'adpcm': {e}"
-                        ),
-                        ..Default::default()
-                    });
+            })
+        };
+        let mut selected_codec = iq_codec.clone();
+        let mut fallback_status: Option<CodecStatus> = None;
+        match build_pipeline(&selected_codec) {
+            Ok(mut p) => {
+                // The pipeline starts with bandwidth 0; without this the
+                // server-side demod would run with its audio/IF filters
+                // disabled until the client sends a separate bandwidth command.
+                p.set_bandwidth(bandwidth);
+                p.set_deemphasis(cp.deemphasis_us);
+                p.set_agc_enabled(cp.server_agc_enabled);
+                cp.opus_pipeline = Some(p);
+            }
+            Err(e) => {
+                if is_opus_codec(&selected_codec) {
+                    error!(client = %client_id, error = %e, "failed to create Opus pipeline; falling back to ADPCM audio");
+                    match build_pipeline("adpcm") {
+                        Ok(mut p) => {
+                            p.set_bandwidth(bandwidth);
+                            p.set_deemphasis(cp.deemphasis_us);
+                            p.set_agc_enabled(cp.server_agc_enabled);
+                            cp.opus_pipeline = Some(p);
+                            selected_codec = "adpcm".to_string();
+                            fallback_status = Some(CodecStatus {
+                                iq_codec: "adpcm".to_string(),
+                                iq_msg: format!(
+                                    "codec '{iq_codec}' not available on this server, using 'adpcm': {e}"
+                                ),
+                                ..Default::default()
+                            });
+                        }
+                        Err(e2) => {
+                            error!(client = %client_id, error = %e2, "failed to create ADPCM audio pipeline");
+                        }
+                    }
+                } else {
+                    error!(client = %client_id, error = %e, "failed to create audio pipeline");
                 }
             }
         }
+        cp.iq_codec = selected_codec.clone();
 
         self.client_pipelines
             .lock()
             .insert(client_id.to_string(), Arc::new(Mutex::new(cp)));
 
         if let Some(status) = fallback_status {
-            self.ws.set_client_iq_codec(client_id, "adpcm");
+            self.ws.set_client_iq_codec(client_id, &selected_codec);
             self.ws
                 .send_to(client_id, pack_codec_status_message(&status));
         }
@@ -2593,19 +2494,12 @@ impl Manager {
     fn destroy_client_pipeline(&self, client_id: &str) {
         let removed = self.client_pipelines.lock().remove(client_id);
         if let Some(cp) = removed {
-            let (dongle_id, opus, rade) = {
+            let (dongle_id, opus) = {
                 let mut cp = cp.lock();
-                (
-                    cp.dongle_id.clone(),
-                    cp.opus_pipeline.take(),
-                    cp.rade_pipeline.take(),
-                )
+                (cp.dongle_id.clone(), cp.opus_pipeline.take())
             };
             if let Some(mut opus) = opus {
                 opus.close();
-            }
-            if let Some(mut rade) = rade {
-                rade.close();
             }
             // The WS client is already removed from the manager, so the ribbon
             // must be refreshed from the pipeline's last dongle id.
@@ -2767,17 +2661,6 @@ impl Manager {
             }
         }
         Self::rebuild_analysis_scope(client_id, cp);
-    }
-
-    fn update_chunk_size(cp: &mut ClientPipeline, rate: i32) {
-        let size = (rate as f64 * 2.0 * 0.020) as usize;
-        if size > 0 && size != cp.chunk_size {
-            cp.chunk_size = size;
-            cp.accum_buf = vec![0; size];
-            cp.adpcm_buf = vec![0; (size + 1) / 2];
-            cp.accum_pos = 0;
-            cp.adpcm_enc.reset();
-        }
     }
 
     pub fn capture_pcm_for_client(&self, client_id: &str, secs: i32) -> Option<Vec<f32>> {
@@ -3000,7 +2883,7 @@ impl Manager {
         let meta_bw = if client.bandwidth() > 0 {
             client.bandwidth() as i32
         } else {
-            default_bandwidth_for_mode(&mode)
+            profile_default_bandwidth(&profile, &mode)
         };
         // The server's copy of the client state is also the source for the
         // users ribbon. Apply the profile defaults the client is about to see
@@ -3021,6 +2904,7 @@ impl Manager {
             fft_size: Some(profile.fft_size as i64),
             iq_sample_rate: Some(output_rate_for_mode_bandwidth(&mode, meta_bw) as i64),
             mode: Some(mode),
+            bandwidth: Some(meta_bw as i64),
             tuning_step: Some(profile.tuning_step as i64),
             tune_offset: Some(profile.tune_offset as i64),
             ..Default::default()
@@ -3203,27 +3087,22 @@ impl Manager {
                     // Defer the NCO switch: fade the old frequency out first,
                     // then switch and fade the new one in (see the process loop).
                     cp.pending_tune = Some(target);
-                    let opus = cp.opus_pipeline.as_mut().unwrap();
-                    if !opus.fade_out_active() {
-                        opus.begin_fade_out(6.0);
+                    let audio_pipe = cp.opus_pipeline.as_mut().unwrap();
+                    if !audio_pipe.fade_out_active() {
+                        audio_pipe.begin_fade_out(6.0);
                     }
                 } else {
                     // Continuous tuning: glide immediately, cancel any pending
                     // deferred fade and keep the stream running.
                     cp.pending_tune = None;
-                    let opus = cp.opus_pipeline.as_mut().unwrap();
-                    if opus.fade_out_active() {
-                        opus.begin_fade_in(1.0);
+                    let audio_pipe = cp.opus_pipeline.as_mut().unwrap();
+                    if audio_pipe.fade_out_active() {
+                        audio_pipe.begin_fade_in(1.0);
                     }
                     cp.extractor.set_tune_offset_smooth(target, 6.0);
                 }
             } else {
-                // IQ/ADPCM path: the client demodulates, so glide the NCO and
-                // flag the first frame after the switch for a client-side fade.
                 cp.extractor.set_tune_offset_smooth(target, 8.0);
-                if discrete {
-                    cp.retune_flag = true;
-                }
             }
 
             #[cfg(feature = "decoders")]
@@ -3250,14 +3129,9 @@ impl Manager {
             cp.resolve_pending_tune();
             let bandwidth = cmd.hz as i32;
             cp.set_bandwidth(bandwidth);
-            if let Some(rade) = cp.rade_pipeline.as_mut() {
-                rade.set_bandwidth(bandwidth);
-            }
             if cp.mode == "raw" {
                 let rate = output_rate_for_mode_bandwidth("raw", bandwidth);
                 cp.extractor.set_output_sample_rate(rate);
-                let out_rate = cp.extractor.output_sample_rate();
-                Self::update_chunk_size(&mut cp, out_rate);
             }
             if let Some(opus) = cp.opus_pipeline.as_mut() {
                 opus.set_bandwidth(bandwidth);
@@ -3286,7 +3160,15 @@ impl Manager {
         let bandwidth = if cmd.bandwidth > 0 {
             cmd.bandwidth as i32
         } else {
-            default_bandwidth_for_mode(&cmd.mode)
+            let profile = self
+                .dongles
+                .read()
+                .get(&cp.dongle_id)
+                .map(|ad| ad.profile.read().clone());
+            match profile {
+                Some(profile) => profile_default_bandwidth(&profile, &cmd.mode),
+                None => default_bandwidth_for_mode(&cmd.mode),
+            }
         };
         let rate = output_rate_for_mode_bandwidth(&cmd.mode, bandwidth);
         cp.extractor.set_output_sample_rate(rate);
@@ -3297,27 +3179,14 @@ impl Manager {
             self.decoder_store.record_client_event("demod", &cp.mode);
         }
         cp.set_bandwidth(bandwidth);
-        let out_rate = cp.extractor.output_sample_rate();
-        Self::update_chunk_size(&mut cp, out_rate);
 
         if let Some(opus) = cp.opus_pipeline.as_mut() {
             opus.update_sample_rate(rate);
             if let Err(e) = opus.set_mode(&cmd.mode) {
-                error!(client = %client_id, error = %e, "failed to set Opus mode");
+                error!(client = %client_id, error = %e, "failed to set audio mode");
             }
             opus.set_bandwidth(bandwidth);
         }
-        if let Some(rade) = cp.rade_pipeline.as_mut() {
-            if let Err(e) = rade.update_sample_rate(rate) {
-                error!(client = %client_id, error = %e, "failed to update FreeDV RADE rate");
-            }
-            if let Err(e) = rade.set_mode(&cmd.mode) {
-                error!(client = %client_id, error = %e, "failed to set FreeDV RADE mode");
-            }
-            rade.set_bandwidth(bandwidth);
-        }
-        cp.accum_pos = 0;
-        cp.adpcm_enc.reset();
         #[cfg(feature = "decoders")]
         Self::rebuild_analysis_scope(client_id, &mut cp);
         if let Some(client) = self.ws.get_client(client_id) {
@@ -3329,23 +3198,10 @@ impl Manager {
     }
 
     fn handle_freedv_rade(&self, client_id: &str, cmd: &ClientCommand) {
-        let client = match self.ws.get_client(client_id) {
-            Some(client) => client,
-            None => return,
-        };
-        let enabled = cmd.enabled.unwrap_or(false);
-        if client.freedv_rade() == enabled {
-            return;
-        }
-        client.set_freedv_rade(enabled);
-
-        self.destroy_client_pipeline(client_id);
-        let needs_pipeline = client.audio_enabled()
-            || !client.decoder().is_empty()
-            || client.decoder_scope()
-            || client.analysis_scope();
-        if needs_pipeline {
-            self.create_client_pipeline(client_id);
+        // FreeDV RADE is temporarily disabled server-side.
+        let _ = cmd;
+        if let Some(client) = self.ws.get_client(client_id) {
+            client.set_freedv_rade(false);
         }
     }
 
@@ -3404,109 +3260,33 @@ impl Manager {
             Some(c) => c.iq_codec(),
             None => return,
         };
-        if new_codec.is_empty() {
-            return;
-        }
-        let rade_active = self
-            .client_pipelines
-            .lock()
-            .get(client_id)
-            .map(|cp| cp.lock().rade_pipeline.is_some())
-            .unwrap_or(false);
-        if rade_active {
-            self.destroy_client_pipeline(client_id);
-            self.create_client_pipeline(client_id);
+        if new_codec.is_empty() || new_codec == "none" {
             return;
         }
         let cp = match self.client_pipelines.lock().get(client_id).cloned() {
             Some(cp) => cp,
             None => return,
         };
-        let mut cp = cp.lock();
-
-        let old_codec = cp.iq_codec.clone();
+        let old_codec = {
+            let cp = cp.lock();
+            cp.iq_codec.clone()
+        };
         if old_codec == new_codec {
             return;
         }
-        cp.resolve_pending_tune();
-        let old_opus = is_opus_codec(&old_codec);
-        let new_opus = is_opus_codec(&new_codec);
-
-        match (old_opus, new_opus) {
-            (false, true) => {
-                let mode = {
-                    let m = self
-                        .ws
-                        .get_client(client_id)
-                        .map(|c| c.mode())
-                        .unwrap_or_default();
-                    if !m.is_empty() {
-                        m
-                    } else {
-                        let dongle_id = cp.dongle_id.clone();
-                        self.dongles
-                            .read()
-                            .get(&dongle_id)
-                            .map(|d| d.profile.read().mode.clone())
-                            .filter(|m| !m.is_empty())
-                            .unwrap_or_else(|| "nfm".to_string())
-                    }
-                };
-                let complexity = self.cfg.read().server.opus_complexity;
-                match OpusPipeline::new(OpusPipelineConfig {
-                    mode,
-                    sample_rate: cp.extractor.output_sample_rate(),
-                    bitrate: 0,
-                    stereo_enabled: Some(cp.stereo_enabled),
-                    quality: new_codec.clone(),
-                    complexity,
-                }) {
-                    Ok(mut p) => {
-                        p.set_agc_enabled(cp.server_agc_enabled);
-                        cp.extractor.reset();
-                        cp.opus_pipeline = Some(p);
-                        cp.iq_codec = new_codec;
-                    }
-                    Err(e) => {
-                        error!(client = %client_id, error = %e, "failed to create Opus pipeline");
-                        // Keep the pipeline on the previous codec and tell the
-                        // client what it is actually receiving.
-                        self.ws.set_client_iq_codec(client_id, &old_codec);
-                        self.ws.send_to(
-                            client_id,
-                            pack_codec_status_message(&CodecStatus {
-                                iq_codec: old_codec.clone(),
-                                iq_msg: format!(
-                                    "codec '{new_codec}' could not be enabled, staying on '{old_codec}': {e}"
-                                ),
-                                ..Default::default()
-                            }),
-                        );
-                    }
-                }
-            }
-            (true, false) => {
-                if let Some(mut opus) = cp.opus_pipeline.take() {
-                    opus.close();
-                }
-                cp.iq_codec = new_codec;
-                cp.adpcm_enc.reset();
-                cp.accum_pos = 0;
-            }
-            (true, true) => {
-                if let Some(opus) = cp.opus_pipeline.as_mut() {
-                    let channels = opus.channels();
-                    let bitrate = bitrate_for_quality(&new_codec, channels);
-                    opus.set_bitrate(bitrate);
-                }
-                cp.iq_codec = new_codec;
-            }
-            (false, false) => {
-                cp.iq_codec = new_codec;
-                cp.adpcm_enc.reset();
-                cp.accum_pos = 0;
-            }
+        // Switching between Opus and ADPCM changes the encoder backend, so
+        // rebuild the pipeline from the client's current state.
+        if old_codec == "adpcm" || new_codec == "adpcm" {
+            self.destroy_client_pipeline(client_id);
+            self.create_client_pipeline(client_id);
+            return;
         }
+        let mut cp = cp.lock();
+        cp.resolve_pending_tune();
+        if let Some(opus) = cp.opus_pipeline.as_mut() {
+            opus.set_quality(&new_codec);
+        }
+        cp.iq_codec = new_codec;
     }
 
     fn handle_identify_start(&self, client_id: &str) {
@@ -3971,7 +3751,7 @@ impl Manager {
         }
 
         let mode = profile.mode.clone();
-        let default_bw = default_bandwidth_for_mode(&mode) as i64;
+        let default_bw = profile_default_bandwidth(&profile, &mode) as i64;
         let subscribed = self.ws.subscribed_clients(dongle_id);
         for client in subscribed {
             client.drop_queued_fft();
@@ -3988,6 +3768,7 @@ impl Manager {
                     output_rate_for_mode_bandwidth(&mode, default_bw as i32) as i64
                 ),
                 mode: Some(mode.clone()),
+                bandwidth: Some(default_bw),
                 tuning_step: Some(profile.tuning_step as i64),
                 ..Default::default()
             };
@@ -4011,7 +3792,7 @@ impl Manager {
             cp.extractor.set_output_sample_rate(rate);
             cp.mode = mode.clone();
             cp.tune_offset = 0;
-            cp.set_bandwidth(default_bandwidth_for_mode(&mode));
+            cp.set_bandwidth(default_bw as i32);
             cp.extractor.set_tune_offset(0);
             #[cfg(feature = "decoders")]
             {
@@ -4039,16 +3820,13 @@ impl Manager {
                 cp.nb_threshold = threshold;
                 cp.extractor.set_nb_threshold(threshold);
             }
-            Self::update_chunk_size(&mut cp, rate);
             if let Some(opus) = cp.opus_pipeline.as_mut() {
                 opus.update_sample_rate(rate);
                 if let Err(e) = opus.set_mode(&mode) {
                     warn!(error = %e, "failed to update Opus mode on profile switch");
                 }
-                opus.set_bandwidth(default_bandwidth_for_mode(&mode));
+                opus.set_bandwidth(default_bw as i32);
             }
-            cp.accum_pos = 0;
-            cp.adpcm_enc.reset();
             #[cfg(feature = "decoders")]
             Self::rebuild_analysis_scope(&client_key, &mut cp);
         }
@@ -4572,12 +4350,23 @@ pub fn default_bandwidth_for_mode(mode: &str) -> i32 {
     match mode {
         "wfm" => 200_000,
         "nfm" => 12_500,
-        "am" => 6_000,
+        "am" => 8_000,
         "am-stereo" => 10_000,
         "sam" => 6_000,
         "usb" | "lsb" => 2_400,
         "cw" => 1_500,
         _ => 12_500,
+    }
+}
+
+/// Bandwidth a profile supplies for its own default mode. A profile's
+/// `defaultBandwidth` only applies to that profile's `defaultMode`; switching
+/// to another demodulator uses the mode default.
+pub fn profile_default_bandwidth(profile: &DongleProfile, mode: &str) -> i32 {
+    if profile.bandwidth > 0 && profile.mode == mode {
+        profile.bandwidth
+    } else {
+        default_bandwidth_for_mode(mode)
     }
 }
 
@@ -4668,8 +4457,17 @@ mod tests {
 
         assert_eq!(default_bandwidth_for_mode("wfm"), 200_000);
         assert_eq!(default_bandwidth_for_mode("nfm"), 12_500);
+        assert_eq!(default_bandwidth_for_mode("am"), 8_000);
         assert_eq!(default_bandwidth_for_mode("am-stereo"), 10_000);
         assert_eq!(default_bandwidth_for_mode("cw"), 1_500);
+
+        let mut profile = DongleProfile::default();
+        profile.mode = "am".into();
+        profile.bandwidth = 8_330;
+        assert_eq!(profile_default_bandwidth(&profile, "am"), 8_330);
+        assert_eq!(profile_default_bandwidth(&profile, "usb"), 2_400);
+        profile.bandwidth = 0;
+        assert_eq!(profile_default_bandwidth(&profile, "am"), 8_000);
     }
 
     #[test]

@@ -28,13 +28,11 @@ server:
   - adpcm
   - deflate-smooth
   - range
-  - none
   allowedIqCodecs:
   - adpcm
   - opus-lo
   - opus
   - opus-hq
-  - none
   opusComplexity: 0
   realIPHeader: ''
   auddApiKey: c63a4f2cf56674c6041b73f4feef055b

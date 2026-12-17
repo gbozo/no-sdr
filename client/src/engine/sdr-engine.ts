@@ -13,7 +13,6 @@ import {
   MSG_FFT_DEFLATE,
   MSG_FFT_RANGE,
   MSG_FFT_HISTORY,
-  MSG_AUDIO,
   MSG_AUDIO_OPUS,
   MSG_AUDIO_ADPCM,
   MSG_META,
@@ -69,10 +68,12 @@ function nbThresholdForLevel(level: number): number {
   return Math.round(20 - l * 18);
 }
 
-/** Pick the best server-side audio codec the server advertises. */
-const AUDIO_CODEC_PREFERENCE: IqCodecType[] = ['opus-hq', 'opus', 'opus-lo'];
+/** Pick the best server-side compressed audio codec the server advertises. */
+const AUDIO_CODEC_PREFERENCE: IqCodecType[] = ['opus-hq', 'opus', 'opus-lo', 'adpcm'];
 function bestAudioCodec(allowed: IqCodecType[]): IqCodecType {
-  return AUDIO_CODEC_PREFERENCE.find((c) => allowed.includes(c)) ?? 'opus';
+  return AUDIO_CODEC_PREFERENCE.find((c) => allowed.includes(c))
+    ?? allowed[0]
+    ?? 'adpcm';
 }
 
 /**
@@ -172,7 +173,7 @@ export class SdrEngine {
 
 
 
-  // ADPCM decoder for server-side decoded audio (FreeDV RADE).
+  // ADPCM decoder for server-demodulated compressed audio.
   private audioAdpcmDecoder = new ImaAdpcmDecoder();
 
   // Opus decoder for server-side demodulated audio (WASM, async init)
@@ -844,21 +845,31 @@ export class SdrEngine {
         break;
       }
 
-      case MSG_AUDIO: {
-        const audioData = new Int16Array(payload);
-        this.audio.pushAudio(audioData);
-        break;
-      }
-
       case MSG_AUDIO_ADPCM: {
-        // Server-side decoded audio (FreeDV RADE) compressed with IMA ADPCM.
+        // Server-demodulated audio compressed with IMA ADPCM.
         // Wire: [Uint16 sampleCount LE][ADPCM nibbles...] — 48 kHz mono.
         if (payload.byteLength < 3) break;
         const view = new DataView(payload);
         const samples = view.getUint16(0, true);
         const decoded = this.audioAdpcmDecoder.decode(new Uint8Array(payload, 3));
         const pcm = samples < decoded.length ? decoded.subarray(0, samples) : decoded;
-        this.audio.pushAudio(pcm);
+
+        const squelchLevel = store.squelch();
+        const inGracePeriod = performance.now() < this.squelchBypassUntil;
+        const squelchOpen = squelchLevel === null || inGracePeriod || store.signalLevel() >= squelchLevel;
+        if (!squelchOpen || pcm.length === 0) break;
+
+        const audioSamples = new Float32Array(pcm.length);
+        for (let i = 0; i < pcm.length; i++) audioSamples[i] = pcm[i] / 32768;
+
+        this.decayStereoWidth();
+        this.processNrMono(audioSamples);
+        this.rumbleFilter.process(audioSamples);
+        this.autoNotch.process(audioSamples);
+        if (store.agcEnabled()) this.agc.process(audioSamples);
+        this.applySoftMute(audioSamples);
+        this.audio.pushDemodulatedAudio(audioSamples);
+        if (store.stereoDetected()) store.setStereoDetected(false);
         break;
       }
 
@@ -1269,15 +1280,17 @@ export class SdrEngine {
         const allowedFft = meta.allowedFftCodecs ?? ALL_FFT_CODECS;
         store.setAvailableFftCodecs(allowedFft);
         const allowedAudio = meta.allowedIqCodecs ?? AUDIO_CODEC_PREFERENCE;
-        // The client is a thin server-demod UI: request the best Opus variant,
-        // never raw IQ or a client-side demodulation codec.
+        // The client is a thin server-demod UI: request the best compressed
+        // server audio codec, never raw IQ or a client-side demodulation codec.
         store.setIqCodec(bestAudioCodec(allowedAudio));
-        store.setServerRadeAvailable(meta.radeAvailable === true);
+        store.setServerRadeAvailable(false);
         // Persisted selections may name a codec this server no longer offers
-        // (e.g. the retired `deflate-floor`). Fall back to the best available.
+        // (e.g. the retired `deflate-floor`/`none`). Fall back to a compressed codec.
         if (!allowedFft.includes(store.fftCodec())) {
-          const preferred: FftCodecType[] = ['range', 'deflate-smooth', 'adpcm', 'none'];
-          const fallback = preferred.find((c) => allowedFft.includes(c)) ?? allowedFft[0] ?? 'none';
+          const preferred: FftCodecType[] = ['range', 'deflate-smooth', 'adpcm'];
+          const fallback = preferred.find((c) => allowedFft.includes(c))
+            ?? allowedFft[0]
+            ?? 'range';
           store.setFftCodec(fallback);
         }
         break;
@@ -1309,25 +1322,27 @@ export class SdrEngine {
         if (meta.mode) {
           const m = meta.mode as DemodMode;
           store.setMode(m);
-          // Set bandwidth to the mode's default so the UI shows the correct value
+          // The server sends the applied profile bandwidth. Fall back to the
+          // profile default for this mode, then the mode default.
           const modeInfo = DEMOD_MODES[m];
-          if (modeInfo) {
-            store.setBandwidth(modeInfo.defaultBandwidth);
-          }
+          const bw = (meta.bandwidth && meta.bandwidth > 0 ? meta.bandwidth : undefined)
+            ?? this.profileDefaultBandwidthFor(m)
+            ?? modeInfo?.defaultBandwidth
+            ?? store.bandwidth();
+          store.setBandwidth(bw);
         }
         // Flush audio on new subscription.
         this.audio.resetBuffer();
         // Re-send codec preferences so the server applies them to this subscription.
-        // Always send — the server audio codec is Opus (best variant).
+        // Always send — the server audio codec is a compressed server audio codec.
         // Send stereo_enabled BEFORE codec: the server stores it at the clientPipeline level
-        // so when codec creates the Opus pipeline it already uses the correct stereo preference.
+        // so when codec creates the audio pipeline it already uses the correct stereo preference.
         // This prevents the first packets from being stereo when stereoEnabled=false.
         this.send({ cmd: 'stereo_enabled', enabled: store.stereoEnabled() });
         this.send({ cmd: 'codec', fftCodec: store.fftCodec(), iqCodec: store.iqCodec() });
         // Server-side AGC is per-client state; restore the user's choice on
         // every (re)subscription before the pipeline processes audio.
         this.send({ cmd: 'server_agc', enabled: store.serverAgcEnabled() });
-        this.send({ cmd: 'freedv_rade', enabled: store.freedvRade() });
         // De-emphasis is per-client server-side state; a fresh pipeline
         // defaults to 75 µs, so restore the user's choice.
         this.send({ cmd: 'deemphasis', deemphasis: store.deemphasisUs() });
@@ -1340,7 +1355,10 @@ export class SdrEngine {
         if (isReconnect && prevMode) {
           store.setMode(prevMode as DemodMode);
           const modeInfo = DEMOD_MODES[prevMode as DemodMode];
-          const bw = prevBandwidth || modeInfo?.defaultBandwidth || store.bandwidth();
+          const bw = prevBandwidth
+            || this.profileDefaultBandwidthFor(prevMode as DemodMode)
+            || modeInfo?.defaultBandwidth
+            || store.bandwidth();
           store.setBandwidth(bw);
           this.send({ cmd: 'mode', mode: prevMode, bandwidth: bw });
         } else if (isReconnect && prevBandwidth) {
@@ -1399,9 +1417,11 @@ export class SdrEngine {
           const m = meta.mode as DemodMode;
           store.setMode(m);
           const modeInfo = DEMOD_MODES[m];
-          if (modeInfo) {
-            store.setBandwidth(modeInfo.defaultBandwidth);
-          }
+          const bw = (meta.bandwidth && meta.bandwidth > 0 ? meta.bandwidth : undefined)
+            ?? this.profileDefaultBandwidthFor(m)
+            ?? modeInfo?.defaultBandwidth
+            ?? store.bandwidth();
+          store.setBandwidth(bw);
         }
         // Flush audio and reset waterfall + client FFT buffer
         this.audio.resetBuffer();
@@ -1716,9 +1736,12 @@ export class SdrEngine {
         if (meta.fftCodec && meta.fftCodec !== store.fftCodec()) {
           store.setFftCodec(meta.fftCodec as FftCodecType);
         }
-        // The thin client only ever requests Opus. Ignore a server fallback to
-        // raw IQ/ADPCM so a later resubscribe does not downgrade the pipeline.
-        if (meta.iqCodec?.startsWith('opus') && meta.iqCodec !== store.iqCodec()) {
+        // The server may fall back between compressed audio codecs (e.g.
+        // Opus unavailable -> ADPCM audio); keep the active codec in sync.
+        if (meta.iqCodec && meta.iqCodec !== store.iqCodec()) {
+          if (meta.iqCodec === 'adpcm' || store.iqCodec() === 'adpcm') {
+            this.audioAdpcmDecoder.reset();
+          }
           store.setIqCodec(meta.iqCodec as IqCodecType);
         }
         const notice = [meta.fftMsg, meta.iqMsg].filter(Boolean).join(' ');
@@ -1927,14 +1950,28 @@ export class SdrEngine {
     this.updateMediaSession();
   }
 
+  /** Default bandwidth configured on the active profile for this demod, if any. */
+  private profileDefaultBandwidthFor(mode: DemodMode): number | undefined {
+    const dongleId = store.activeDongleId();
+    const profileId = store.activeProfileId();
+    if (!dongleId || !profileId) return undefined;
+    const profile = store.pushDongles()
+      .find((d) => d.id === dongleId)
+      ?.profiles.find((p) => p.id === profileId);
+    if (!profile || profile.mode !== mode) return undefined;
+    return profile.bandwidth > 0 ? profile.bandwidth : undefined;
+  }
+
   setMode(mode: string): void {
     const m = mode as DemodMode;
     store.setMode(m);
-    // Set bandwidth to the new mode's default
+    // Use the active profile's default bandwidth when this is its default
+    // demod; otherwise fall back to the new mode's default.
     const modeInfo = DEMOD_MODES[m];
-    if (modeInfo) {
-      store.setBandwidth(modeInfo.defaultBandwidth);
-    }
+    const bw = this.profileDefaultBandwidthFor(m)
+      ?? modeInfo?.defaultBandwidth
+      ?? store.bandwidth();
+    store.setBandwidth(bw);
     // Clear stereo indicator — the new mode may be mono
     store.setStereoDetected(false);
     // Clear RDS when leaving WFM (server won't send MSG_RDS for other modes)
@@ -1969,7 +2006,7 @@ export class SdrEngine {
     // Bypass squelch for 500ms so jitter buffer fills before squelch gates audio
     this.squelchBypassUntil = performance.now() + 500;
     // Send mode + bandwidth together so server can set RF filter correctly
-    this.send({ cmd: 'mode', mode, bandwidth: store.bandwidth() });
+    this.send({ cmd: 'mode', mode, bandwidth: bw });
     // set_mode rebuilds the server demodulator, so re-apply the de-emphasis.
     this.send({ cmd: 'deemphasis', deemphasis: store.deemphasisUs() });
     this.updateMediaSession();
@@ -2320,12 +2357,6 @@ export class SdrEngine {
   setFftCodec(codec: FftCodecType): void {
     store.setFftCodec(codec);
     this.send({ cmd: 'codec', fftCodec: codec });
-  }
-
-  setFreedvRade(enabled: boolean): void {
-    store.setFreedvRade(enabled);
-    this.audioAdpcmDecoder.reset();
-    this.send({ cmd: 'freedv_rade', enabled });
   }
 
   /**
