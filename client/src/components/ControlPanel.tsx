@@ -7,7 +7,7 @@ import { store } from '../store/index.js';
 import type { Bookmark } from '../store/index.js';
 import { engine } from '../engine/sdr-engine.js';
 import { DEMOD_MODES, EQ_BANDS, formatFrequencyDotted } from '~/shared';
-import type { CodecType, FftCodecType, IqCodecType, DemodMode, DongleInfo, DongleProfile, WaterfallColorTheme } from '~/shared';
+import type { FftCodecType, DemodMode, DongleInfo, DongleProfile, WaterfallColorTheme } from '~/shared';
 import { getPaletteNames } from '../engine/palettes.js';
 import type { ModQuality } from '../engine/analysis.js';
 import FrequencyDisplay from './FrequencyDisplay.js';
@@ -1029,12 +1029,8 @@ export const AudioControls: Component = () => {
                 : 'text-text-muted border-border bg-transparent opacity-50'
             }`}
             title={store.stereoDetected()
-              ? (store.iqCodec() === 'opus' || store.iqCodec() === 'opus-hq' || store.iqCodec() === 'opus-lo'
-                ? 'Server-side stereo active (Opus)'
-                : store.mode() === 'wfm' ? 'Stereo pilot detected (19 kHz)' : 'C-QUAM stereo pilot detected (25 Hz)')
-              : (store.iqCodec() === 'opus' || store.iqCodec() === 'opus-hq' || store.iqCodec() === 'opus-lo'
-                ? 'No stereo from server'
-                : store.mode() === 'wfm' ? 'No stereo pilot' : 'No C-QUAM stereo pilot')
+              ? 'Server-side stereo active (Opus)'
+              : 'No stereo from server'
             }
           >
             STEREO
@@ -1112,10 +1108,7 @@ export const AudioControls: Component = () => {
           >
             Loudness
           </button>
-          <Show when={
-            store.mode() === 'wfm' || store.mode() === 'am-stereo' ||
-            (store.mode() === 'am' && store.iqCodec() !== 'opus' && store.iqCodec() !== 'opus-hq' && store.iqCodec() !== 'opus-lo')
-          }>
+          <Show when={store.mode() === 'wfm' || store.mode() === 'am-stereo'}>
             <button
               class={`mil-btn flex-1 ${store.stereoEnabled() ? 'active' : ''}`}
               onClick={() => engine.setStereoEnabled(!store.stereoEnabled())}
@@ -1211,63 +1204,13 @@ export const AudioControls: Component = () => {
           </div>
         </Show>
 
-        {/* Stereo Settings (WFM, AM, AM Stereo) */}
-        <Show when={store.mode() === 'wfm' || store.mode() === 'am' || store.mode() === 'am-stereo'}>
-          <div class="space-y-2">
-            {/* Stereo threshold — only for IQ path (not Opus — server handles detection) */}
-            <Show when={store.stereoEnabled() && store.iqCodec() !== 'opus' && store.iqCodec() !== 'opus-hq' && store.iqCodec() !== 'opus-lo'}>
-              <div>
-                <div class="flex justify-between items-center mb-1">
-                  <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
-                    Stereo Threshold
-                  </label>
-                  <span class="text-[10px] font-mono text-text-dim min-w-[36px] text-right">
-                    {store.stereoThreshold()} dB
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  aria-label="Stereo blend threshold"
-                  min={-80}
-                  max={0}
-                  value={store.stereoThreshold()}
-                  onInput={(e) => engine.setStereoThreshold(parseInt(e.currentTarget.value))}
-                  class="sdr-range"
-                />
-                <div class="text-[9px] font-mono text-text-muted mt-0.5">
-                  Decode stereo only when signal &gt; {store.stereoThreshold()} dB
-                </div>
-                {/* Stereo blend indicator — live 0→1 from PilotPLL */}
-                <div class="mt-2">
-                  <div class="flex justify-between items-center mb-0.5">
-                    <span class="text-[9px] font-mono text-text-muted uppercase tracking-wider">Pilot blend</span>
-                    <span class="text-[9px] font-mono text-text-dim">
-                       {(tick(), Math.round(engine.getStereoBlend() * 100))}%
-                     </span>
-                  </div>
-                  <div class="relative h-1.5 rounded-full overflow-hidden bg-sdr-base border border-border/40">
-                    <div
-                      class="absolute inset-y-0 left-0 rounded-full transition-[width] duration-100"
-                      style={{
-                        width: `${Math.max(0, Math.min(1, (tick(), engine.getStereoBlend()))) * 100}%`,
-                        background: `var(--sdr-accent)`,
-                        opacity: store.stereoDetected() ? '1' : '0.4',
-                      }}
-                    />
-                  </div>
-                  <div class="flex justify-between text-[9px] font-mono text-text-muted mt-0.5">
-                    <span>MONO</span><span>BLEND</span><span>STEREO</span>
-                  </div>
-                </div>
-              </div>
-            </Show>
-            {/* Opus stereo info */}
-            <Show when={store.stereoEnabled() && (store.iqCodec() === 'opus' || store.iqCodec() === 'opus-hq' || store.iqCodec() === 'opus-lo')}>
-              <div class="text-[9px] font-mono text-text-muted">
-                Server-side stereo decoding via Opus
-              </div>
-            </Show>
-          </div>
+        {/* Server-side stereo info (WFM / AM Stereo) */}
+        <Show when={store.mode() === 'wfm' || store.mode() === 'am-stereo'}>
+          <Show when={store.stereoEnabled()}>
+            <div class="text-[9px] font-mono text-text-muted">
+              Server-side stereo decoding via Opus
+            </div>
+          </Show>
         </Show>
 
         {/* VU Meter */}
@@ -3205,17 +3148,8 @@ export const CodecSettings: Component = () => {
     { value: 'range', label: 'RC', title: 'Range Coder — adaptive zero-run entropy coding (smallest frames)' },
   ];
 
-  const allIqCodecs: { value: IqCodecType; label: string }[] = [
-    { value: 'none', label: 'None' },
-    { value: 'adpcm', label: 'ADPCM' },
-    { value: 'opus-lo', label: 'Opus Lo' },
-    { value: 'opus', label: 'Opus' },
-    { value: 'opus-hq', label: 'Opus HQ' },
-  ];
-
   // Filter to only codecs the server reports as available
   const fftCodecs = () => allFftCodecs.filter(c => store.availableFftCodecs().includes(c.value));
-  const iqCodecs = () => allIqCodecs.filter(c => store.availableIqCodecs().includes(c.value));
 
   // Format bytes/sec into human-readable string
   const formatRate = (bytes: number) => {
@@ -3229,13 +3163,6 @@ export const CodecSettings: Component = () => {
   const fftRatio = () => {
     const raw = store.fftRawBytes();
     const wire = store.fftWireBytes();
-    if (wire === 0 || raw === 0) return null;
-    return raw / wire;
-  };
-
-  const iqRatio = () => {
-    const raw = store.iqRawBytes();
-    const wire = store.iqWireBytes();
     if (wire === 0 || raw === 0) return null;
     return raw / wire;
   };
@@ -3277,9 +3204,9 @@ export const CodecSettings: Component = () => {
         <span>Compression</span>
         <Show when={!open()}>
           <span class="ml-auto text-[10px] font-mono text-[var(--sdr-accent)] normal-case tracking-normal font-normal">
-            {formatRate(store.fftWireBytes() + store.iqWireBytes())}
+            {formatRate(store.fftWireBytes())}
             {' '}
-            {savingsText(store.fftRawBytes() + store.iqRawBytes(), store.fftWireBytes() + store.iqWireBytes())}
+            {savingsText(store.fftRawBytes(), store.fftWireBytes())}
           </span>
         </Show>
         <span class={`ml-auto text-text-muted text-[10px] transition-transform ${open() ? 'rotate-0' : '-rotate-90'}`}>▾</span>
@@ -3312,47 +3239,31 @@ export const CodecSettings: Component = () => {
             </For>
           </div>
         </div>
-        {/* IQ Codec */}
-        <div>
-          <div class="flex justify-between items-center mb-1">
-            <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
-              IQ
-            </label>
-            <span class="text-[10px] font-mono text-text-dim">
-              {ratioText(iqRatio())}
-              {' '}
-              <span class="text-neon">{formatRate(store.iqWireBytes())}</span>
-            </span>
-          </div>
-          <div class="grid grid-cols-3 gap-2">
-            <For each={iqCodecs()}>
-              {(c) => (
-                <button
-                  class={`mil-btn whitespace-nowrap ${store.iqCodec() === c.value ? 'active' : ''}`}
-                  onClick={() => engine.setIqCodec(c.value)}
-                >
-                  {c.label}
-                </button>
-              )}
-            </For>
-          </div>
+        {/* Server audio codec — Opus is mandatory; the server owns demodulation */}
+        <div class="flex justify-between items-center">
+          <label class="text-[10px] font-mono text-text-secondary uppercase tracking-wider">
+            Audio
+          </label>
+          <span class="text-[10px] font-mono text-text-dim">
+            <span class="text-neon">{store.iqCodec().toUpperCase()}</span> (server)
+          </span>
         </div>
         {/* Stats summary */}
         <div class="border-t border-border/40 pt-1.5 text-[9px] font-mono text-text-dim leading-relaxed">
           <div class="flex justify-between">
             <span>Total wire</span>
-            <span class="text-text-secondary">{formatRate(store.fftWireBytes() + store.iqWireBytes())}</span>
+            <span class="text-text-secondary">{formatRate(store.fftWireBytes())}</span>
           </div>
           <div class="flex justify-between">
             <span>Uncompressed equiv.</span>
-            <span class="text-text-secondary">{formatRate(store.fftRawBytes() + store.iqRawBytes())}</span>
+            <span class="text-text-secondary">{formatRate(store.fftRawBytes())}</span>
           </div>
           <div class="flex justify-between">
             <span>Savings</span>
             <span class="text-neon">
               {savingsText(
-                store.fftRawBytes() + store.iqRawBytes(),
-                store.fftWireBytes() + store.iqWireBytes()
+                store.fftRawBytes(),
+                store.fftWireBytes()
               )}
             </span>
           </div>
@@ -3754,32 +3665,9 @@ const IdentifyControls: Component = () => {
   const state = () => store.identifyState();
   const result = () => store.identifyResult();
 
-  // Reactive boolean — true while the ADPCM/none ring buffer is still filling.
-  // Uses a 250ms tick so the button re-enables promptly when the cooldown expires.
-  const [now, setNow] = createSignal(Date.now());
-  let tickTimer: ReturnType<typeof setInterval> | undefined;
-
-  createEffect(() => {
-    const readyAt = store.identifyReadyAt();
-    if (readyAt > Date.now()) {
-      if (!tickTimer) {
-        tickTimer = setInterval(() => {
-          setNow(Date.now());
-          if (Date.now() >= store.identifyReadyAt() && tickTimer) {
-            clearInterval(tickTimer);
-            tickTimer = undefined;
-          }
-        }, 250);
-      }
-    }
-  });
-
-  onCleanup(() => { if (tickTimer) clearInterval(tickTimer); });
-
-  const busy    = () => state() === 'capturing' || state() === 'querying';
-  const warming = () => now() < store.identifyReadyAt();
-  const disabled = () => busy() || warming();
-  const ready   = () => !disabled();
+  const busy = () => state() === 'capturing' || state() === 'querying';
+  const disabled = () => busy();
+  const ready = () => !disabled();
 
   const label = () => {
     switch (state()) {

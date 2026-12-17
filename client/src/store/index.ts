@@ -7,7 +7,6 @@
 
 import { createSignal, createRoot, createEffect } from 'solid-js';
 import type {
-  CodecType,
   FftCodecType,
   IqCodecType,
   DemodMode,
@@ -69,7 +68,6 @@ export type NrMode = 'lms' | 'spectral';
 
 // All codecs supported by the client (used as fallback when server doesn't send allowedCodecs)
 const ALL_FFT_CODECS: FftCodecType[] = ['none', 'adpcm', 'deflate-smooth', 'range'];
-const ALL_IQ_CODECS: IqCodecType[] = ['none', 'adpcm', 'opus-lo', 'opus', 'opus-hq'];
 
 // ---- Bookmark type (client localStorage) ----
 export interface Bookmark {
@@ -245,7 +243,6 @@ function createStore() {
   // ---- Tuning ----
   const [centerFrequency, setCenterFrequency] = createSignal(100_000_000);
   const [sampleRate, setSampleRate] = createSignal(2_400_000);
-  const [iqSampleRate, setIqSampleRate] = createSignal(240_000); // IQ sub-band rate from server
   const [tuneOffset, setTuneOffset] = createSignal(0);
   const [mode, setMode] = createSignal<DemodMode>('nfm');
   const [bandwidth, setBandwidth] = createSignal(12_500);
@@ -415,7 +412,6 @@ function createStore() {
   const [tuningPeak, setTuningPeak] = createSignal<{ hz: number; snr: number } | null>(null);
   const [stereoDetected, setStereoDetected] = createSignal(false);
   const [stereoEnabled, setStereoEnabled] = persist<boolean>('audio.stereoEnabled', true);
-  const [stereoThreshold, setStereoThreshold] = persist<number>('audio.stereoThreshold', -60);
   const [balance, setBalance] = persist<number>('audio.balance', 0);
   const [eqBandsRaw, setEqBandsRaw] = persist<number[]>('audio.eqBands', loadEqBands());
   const eqBands = () => normalizeEqGains(eqBandsRaw());
@@ -505,7 +501,6 @@ function createStore() {
   const [decoderPanelOpen, setDecoderPanelOpen] = createSignal(false);
   const [analysisPanelOpen, setAnalysisPanelOpen] = createSignal(false);
   const [sttPanelOpen, setSttPanelOpen] = createSignal(false);
-  const [identifierOpen, setIdentifierOpen] = createSignal(false);
   const [isAdmin, setIsAdmin] = createSignal(false);
   const [adminSection, setAdminSection] = createSignal<'dongles' | 'profiles' | 'server'>('dongles');
 
@@ -604,19 +599,19 @@ function createStore() {
     return entry?.frequencies?.length ? entry.frequencies : decoderFrequencies(mode);
   }
 
-  // ---- Codec Preferences (localStorage-persisted) ----
+  // ---- Codec Preferences ----
+  // FFT is user-selectable. Audio always uses the best server-side Opus
+  // variant the server advertises; the client never asks for raw IQ.
   const [fftCodec, setFftCodec] = persist<FftCodecType>('codec.fft', 'range');
-  const [iqCodec, setIqCodec] = persist<IqCodecType>('codec.iq', 'opus');
+  const [iqCodec, setIqCodec] = createSignal<IqCodecType>('opus');
 
   // ---- Available Codecs (from server 'welcome' message) ----
   // Initialized to all codecs; restricted by server on connect.
   const [availableFftCodecs, setAvailableFftCodecs] = createSignal<FftCodecType[]>(ALL_FFT_CODECS);
-  const [availableIqCodecs, setAvailableIqCodecs] = createSignal<IqCodecType[]>(ALL_IQ_CODECS);
   const [serverRadeAvailable, setServerRadeAvailable] = createSignal(false);
 
   // ---- Bandwidth / Throughput Metrics ----
   const [fftRate, setFftRate] = createSignal(0);         // FFT frames/sec
-  const [iqRate, setIqRate] = createSignal(0);           // IQ samples/sec
   const [wsBytes, setWsBytes] = createSignal(0);         // WebSocket bytes/sec (total inbound)
   const [wsBytesHistory, setWsBytesHistory] = createSignal<number[]>([]); // last 30 seconds
   const [edgeBytes, setEdgeBytes] = createSignal(0);
@@ -633,8 +628,6 @@ function createStore() {
   // ---- Codec Performance Stats (bytes/sec) ----
   const [fftWireBytes, setFftWireBytes] = createSignal(0);   // FFT wire bytes/sec (compressed)
   const [fftRawBytes, setFftRawBytes] = createSignal(0);     // FFT u8-equivalent bytes/sec (1 byte/bin)
-  const [iqWireBytes, setIqWireBytes] = createSignal(0);     // IQ wire bytes/sec (compressed)
-  const [iqRawBytes, setIqRawBytes] = createSignal(0);       // IQ equivalent raw bytes/sec
 
   // ---- RDS Data (WFM only) ----
   const [rdsPs, setRdsPs] = createSignal('');                 // Programme Service name (8 chars)
@@ -657,11 +650,6 @@ function createStore() {
     service?: string;
     error?: string; // set on failure so the UI can show what went wrong
   }>(null);
-
-  // Timestamp (ms) until which the Identify button should be disabled after a
-  // frequency change on ADPCM/none codecs (ring buffer needs to refill).
-  // 0 = not waiting. Opus is exempt — the server ring is independent of client tuning.
-  const [identifyReadyAt, setIdentifyReadyAt] = createSignal(0);
 
   // ---- Toast notifications (server-pushed or client-generated) ----
   const [toasts, setToasts] = createSignal<Array<{ id: number; message: string; code?: string }>>([]);
@@ -698,7 +686,6 @@ function createStore() {
     // Tuning
     centerFrequency, setCenterFrequency,
     sampleRate, setSampleRate,
-    iqSampleRate, setIqSampleRate,
     tuneOffset, setTuneOffset,
     mode, setMode,
     bandwidth, setBandwidth,
@@ -1533,7 +1520,6 @@ function createStore() {
     tuningPeak, setTuningPeak,
     stereoDetected, setStereoDetected,
     stereoEnabled, setStereoEnabled,
-    stereoThreshold, setStereoThreshold,
     balance, setBalance,
     eqBands, setEqBand,
     loudness, setLoudness,
@@ -1586,7 +1572,6 @@ function createStore() {
     decoderPanelOpen, setDecoderPanelOpen,
     analysisPanelOpen, setAnalysisPanelOpen,
     sttPanelOpen, setSttPanelOpen,
-    identifierOpen, setIdentifierOpen,
     isAdmin, setIsAdmin,
     adminSection, setAdminSection,
     meterStyle, setMeterStyle,
@@ -1615,12 +1600,10 @@ function createStore() {
 
     // Available Codecs (server-reported)
     availableFftCodecs, setAvailableFftCodecs,
-    availableIqCodecs, setAvailableIqCodecs,
     serverRadeAvailable, setServerRadeAvailable,
 
     // Bandwidth / Throughput
     fftRate, setFftRate,
-    iqRate, setIqRate,
     wsBytes, setWsBytes,
     wsBytesHistory, setWsBytesHistory,
     edgeBytes, setEdgeBytes,
@@ -1636,8 +1619,6 @@ function createStore() {
     // Codec Performance Stats
     fftWireBytes, setFftWireBytes,
     fftRawBytes, setFftRawBytes,
-    iqWireBytes, setIqWireBytes,
-    iqRawBytes, setIqRawBytes,
 
     // RDS Data
     rdsPs, setRdsPs,
@@ -1648,7 +1629,6 @@ function createStore() {
     rdsClock, setRdsClock,
     identifyState, setIdentifyState,
     identifyResult, setIdentifyResult,
-    identifyReadyAt, setIdentifyReadyAt,
     toasts,
     addToast: (message: string, code?: string) => {
       const id = ++toastSeq;
@@ -1661,4 +1641,4 @@ function createStore() {
 
 // Create a singleton store
 export const store = createRoot(createStore);
-export { ALL_FFT_CODECS, ALL_IQ_CODECS };
+export { ALL_FFT_CODECS };

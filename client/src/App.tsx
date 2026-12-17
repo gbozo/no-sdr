@@ -16,7 +16,6 @@ import TuningHud from './components/TuningHud.js';
 import DecoderDisplay from './components/DecoderDisplay.js';
 import SignalAnalysis from './components/SignalAnalysis.js';
 import SpeechToText from './components/SpeechToText.js';
-import SignalIdentifier from './components/SignalIdentifier.js';
 import SidePanelList from './components/SidePanelList.js';
 import PanelDragManager from './components/PanelDragManager.js';
 import SidebarShell from './components/SidebarShell.js';
@@ -41,13 +40,6 @@ const App: Component = () => {
   const stationDescription = () => station()?.description?.trim() ?? '';
   const hasStationInfo = () =>
     !!(stationCallsign() || stationLocation() || stationGrid() || stationDescription());
-  const identifyEnabled = () => station()?.identifyEnabled !== false;
-
-
-  createEffect(() => {
-    if (!identifyEnabled()) store.setIdentifierOpen(false);
-  });
-
   createEffect(() => {
     const label = stationCallsign() || 'UFO';
     const title = label.toUpperCase() === 'NO-SDR'
@@ -337,9 +329,6 @@ const App: Component = () => {
       {/* Toast notifications — fixed overlay, doesn't affect layout */}
       <ToastStack />
       <PanelDragManager />
-      <Show when={store.identifierOpen() && identifyEnabled()}>
-        <SignalIdentifier onClose={() => store.setIdentifierOpen(false)} />
-      </Show>
 
       {/* Top Bar */}
       <header class="bg-sdr-surface border-b border-border flex flex-col md:flex-row md:items-center px-3 md:px-4 relative shrink-0 min-h-[44px] py-1 md:py-0 md:h-11">

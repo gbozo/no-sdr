@@ -13,8 +13,6 @@ import {
   MSG_FFT_DEFLATE,
   MSG_FFT_RANGE,
   MSG_FFT_HISTORY,
-  MSG_IQ,
-  MSG_IQ_ADPCM,
   MSG_AUDIO,
   MSG_AUDIO_OPUS,
   MSG_AUDIO_ADPCM,
@@ -39,7 +37,6 @@ import {
   decodeRangeHistory,
   type ServerMeta,
   type ClientCommand,
-  type CodecType,
   type FftCodecType,
   type IqCodecType,
   type DemodMode,
@@ -51,8 +48,6 @@ import type { FftDecodeRequest, FftDecodeResult } from './fft-decode.worker.js';
 import type { FftAnalysisFrame, FftAnalysisResult } from './fft-analysis.worker.js';
 import { AudioEngine } from './audio.js';
 import { FftFrameBuffer } from './fft-frame-buffer.js';
-import { getDemodulator, resetDemodulator, type Demodulator, type StereoAudio } from './demodulators.js';
-import type { RdsData } from './demodulators.js';
 import { EdgeSpectrumClient } from './edge-spectrum.js';
 import { LmsAnr } from './lms-anr.js';
 import { SpectralNr } from './spectral-nr.js';
@@ -61,7 +56,7 @@ import { RumbleFilter, AutoNotch, HiBlendFilter } from './audio-filters.js';
 import { analyse, computeModQuality, modGrade, type AnalysisConfig, type ModQuality } from './analysis.js';
 import { store, type SpectrumFillMode } from '../store/index.js';
 import type { Bookmark, EdgeInfo } from '../store/index.js';
-import { ALL_FFT_CODECS, ALL_IQ_CODECS } from '../store/index.js';
+import { ALL_FFT_CODECS } from '../store/index.js';
 
 /**
  * Map the 0-1 noise-blanker slider to the server's threshold multiplier.
@@ -74,98 +69,10 @@ function nbThresholdForLevel(level: number): number {
   return Math.round(20 - l * 18);
 }
 
-/**
- * Polyphase windowed-sinc upsampler for integer ratios (2x, 4x).
- *
- * Every phase is a fractional-delay FIR normalised to unity DC gain, so a
- * constant input stays constant and imaging is suppressed by the sinc's
- * stopband instead of the ~-29 dB of 2-tap linear interpolation.
- */
-class SincUpsampler {
-  readonly ratio: number;
-  private readonly tapsPerPhase: number;
-  private readonly hist: Float32Array;
-  private readonly mask: number;
-  private readonly phases: Float32Array[];
-  private pos = 0;
-
-  constructor(ratio: number, halfTaps = 16) {
-    this.ratio = ratio;
-    const n = 2 * halfTaps * ratio;
-    // Every phase spans the whole kernel (2 * halfTaps taps), i.e. the filter
-    // looks `2 * halfTaps - 1` inputs back. Using only half of the kernel per
-    // phase would throw away the negative-frequency side of the interpolator
-    // and leave the images completely unfiltered.
-    this.tapsPerPhase = 2 * halfTaps;
-
-    let size = 1;
-    while (size < 2 * halfTaps + 1) size <<= 1;
-    this.hist = new Float32Array(size);
-    this.mask = size - 1;
-
-    // Windowed-sinc prototype (Blackman-Harris), centred in the tap window.
-    const proto = new Float32Array(n);
-    const c = (n - 1) / 2;
-    const den = n - 1;
-    for (let i = 0; i < n; i++) {
-      const x = (i - c) / ratio;
-      const sinc = Math.abs(x) < 1e-9 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
-      const w =
-        0.35875 -
-        0.48829 * Math.cos((2 * Math.PI * i) / den) +
-        0.14128 * Math.cos((4 * Math.PI * i) / den) -
-        0.01168 * Math.cos((6 * Math.PI * i) / den);
-      proto[i] = sinc * w;
-    }
-
-    this.phases = [];
-    for (let p = 0; p < ratio; p++) {
-      const ph = new Float32Array(this.tapsPerPhase);
-      let sum = 0;
-      for (let j = 0; j < this.tapsPerPhase; j++) {
-        const idx = p + j * ratio;
-        ph[j] = idx < n ? proto[idx] : 0;
-        sum += ph[j];
-      }
-      if (Math.abs(sum) > 1e-12) {
-        for (let j = 0; j < this.tapsPerPhase; j++) ph[j] /= sum;
-      }
-      this.phases.push(ph);
-    }
-  }
-
-  reset(): void {
-    this.hist.fill(0);
-    this.pos = 0;
-  }
-
-  /** Writes `input.length * ratio` samples into `out`; returns the count. */
-  process(input: Float32Array, out: Float32Array): number {
-    const L = this.ratio;
-    const hist = this.hist;
-    const mask = this.mask;
-    const taps = this.tapsPerPhase;
-    let pos = this.pos;
-    let written = 0;
-
-    for (let i = 0; i < input.length; i++) {
-      hist[pos] = input[i];
-      for (let p = 0; p < L; p++) {
-        const ph = this.phases[p];
-        let acc = 0;
-        let idx = pos;
-        for (let j = 0; j < taps; j++) {
-          acc += ph[j] * hist[idx];
-          idx = (idx - 1) & mask;
-        }
-        out[written++] = acc;
-      }
-      pos = (pos + 1) & mask;
-    }
-
-    this.pos = pos;
-    return written;
-  }
+/** Pick the best server-side audio codec the server advertises. */
+const AUDIO_CODEC_PREFERENCE: IqCodecType[] = ['opus-hq', 'opus', 'opus-lo'];
+function bestAudioCodec(allowed: IqCodecType[]): IqCodecType {
+  return AUDIO_CODEC_PREFERENCE.find((c) => allowed.includes(c)) ?? 'opus';
 }
 
 /**
@@ -220,7 +127,6 @@ export class SdrEngine {
   private spectrumWorker: Worker | null = null;
   private spectrumCanvas: HTMLCanvasElement | null = null;
   private audio: AudioEngine;
-  private demodulator: Demodulator;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempts = 0;
@@ -266,8 +172,7 @@ export class SdrEngine {
 
 
 
-  // ADPCM decoder for IQ sub-band (stateful, streaming)
-  private iqAdpcmDecoder = new ImaAdpcmDecoder();
+  // ADPCM decoder for server-side decoded audio (FreeDV RADE).
   private audioAdpcmDecoder = new ImaAdpcmDecoder();
 
   // Opus decoder for server-side demodulated audio (WASM, async init)
@@ -292,22 +197,6 @@ export class SdrEngine {
   // Hang-timer AGC (post-demod, pre-audio)
   private agc = new HangAgc(48000);
 
-  // Resampler state for sub-48kHz modes (SSB 24kHz, CW 12kHz → 48kHz)
-  private resampleRatio = 1; // inputRate / 48000 (1 = no resampling needed)
-  private resamplePhase = 0; // fractional sample position for interpolation
-  private resampleBuf = new Float32Array(8192);
-  private resampleBufL = new Float32Array(8192);
-  private resampleBufR = new Float32Array(8192);
-  private upsampler: SincUpsampler | null = null;
-  private upsamplerL: SincUpsampler | null = null;
-  private upsamplerR: SincUpsampler | null = null;
-
-
-  // Audio diagnostics
-  private iqInCount = 0;
-  private audioOutCount = 0;
-  private lastAudioLog = performance.now();
-
   // Squelch grace period: after tuning/mode change, bypass squelch briefly
   // so the jitter buffer can fill and signal level can stabilize.
   private squelchBypassUntil = 0;
@@ -320,8 +209,7 @@ export class SdrEngine {
   private lastMediaSessionAt = 0;
 
   // Stereo width derived from the decoded L/R audio (0 = mono, 1 = wide).
-  // This is the only stereo metric available on the Opus path, where the
-  // client-side demodulator is idle because the server demodulates.
+  // The server demodulates; this is the only stereo metric on the client.
   private stereoWidth = 0;
   private stereoWidthValid = false;
 
@@ -343,21 +231,13 @@ export class SdrEngine {
 
   // Bandwidth / throughput tracking (updated every second)
   private bwFftFrames = 0;
-  private bwIqSamples = 0;
   private bwTotalBytes = 0;
   private bwEdgeBytes = 0;
   // Codec performance tracking (wire = actual bytes received, raw = uncompressed equivalent)
   private bwFftWireBytes = 0;
   private bwFftRawBytes = 0;
-  private bwIqWireBytes = 0;
-  private bwIqRawBytes = 0;
   private bwLastUpdate = performance.now();
   private bwHistoryMax = 30; // keep 30 seconds of history
-
-  // Short raw-IQ capture for the client-side signal identifier.
-  private iqCaptureChunks: Int16Array[] = [];
-  private iqCaptureActive = false;
-  private iqCaptureUntil = 0;
 
   // Callbacks for decoder data and meta messages
   onDecoderData?: (type: string, data: unknown) => void;
@@ -365,8 +245,6 @@ export class SdrEngine {
 
   constructor() {
     this.audio = new AudioEngine();
-    this.demodulator = this.newDemodulator(store.mode());
-    this.attachRdsCallback();
 
     // Spin up FFT decode worker
     this.fftDecodeWorker = new Worker(
@@ -433,144 +311,6 @@ export class SdrEngine {
 
     navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album });
     navigator.mediaSession.playbackState = 'playing';
-  }
-
-  /** Create a demodulator and apply the persisted FM de-emphasis setting. */
-  private newDemodulator(mode: DemodMode): Demodulator {
-    const d = getDemodulator(mode);
-    d.setDeemphasis?.(store.deemphasisUs());
-    return d;
-  }
-
-  /** Attach RDS callback to current demodulator if it supports RDS */
-  private attachRdsCallback(): void {
-    if (this.demodulator.setRdsCallback) {
-      this.demodulator.setRdsCallback((data: RdsData) => {        
-        if (data.ps) store.setRdsPs(data.ps);
-        store.setRdsRt(data.rt);
-        store.setRdsPty(data.ptyName);
-        store.setRdsPi(data.pi !== null ? data.pi.toString(16).toUpperCase().padStart(4, '0') : '');
-        store.setRdsSynced(data.synced);
-        // Update lock screen with station name / radio text as RDS data arrives
-        this.updateMediaSession();
-      });
-    } else {
-      // Clear RDS data when not in WFM mode
-      store.setRdsPs('');
-      store.setRdsRt('');
-      store.setRdsPty('');
-      store.setRdsPi('');
-      store.setRdsSynced(false);
-    }
-  }
-
-  /**
-   * Update the resample ratio based on the demodulator's audio output rate.
-   * WFM/NFM/AM output at 48kHz (ratio = 1, no resampling needed).
-   * SSB outputs at 24kHz (ratio = 2). CW outputs at 12kHz (ratio = 4).
-   */
-  private updateResampleRatio(): void {
-    const iqRate = store.iqSampleRate();
-    const mode = store.mode();
-    // Demod output rates: WFM decimates 240k→48k internally. Others output at IQ rate.
-    let demodOutputRate: number;
-    if (mode === 'wfm') {
-      demodOutputRate = 48000; // WFM demod has internal 5:1 decimation
-    } else {
-      demodOutputRate = iqRate; // NFM/AM/SSB/CW output at IQ rate
-    }
-    this.resampleRatio = demodOutputRate >= 48000 ? 1 : 48000 / demodOutputRate;
-    this.resamplePhase = 0;
-    this.resampleBuf = new Float32Array(8192);
-    this.resampleBufL = new Float32Array(8192);
-    this.resampleBufR = new Float32Array(8192);
-
-    const ratio = this.resampleRatio;
-    const isInteger = ratio > 1 && Math.abs(ratio - Math.round(ratio)) < 1e-9;
-    this.upsampler = null;
-    this.upsamplerL = null;
-    this.upsamplerR = null;
-    if (isInteger) {
-      const l = Math.round(ratio);
-      this.upsampler = new SincUpsampler(l);
-      this.upsamplerL = new SincUpsampler(l);
-      this.upsamplerR = new SincUpsampler(l);
-    }
-  }
-
-  /**
-   * Resample audio from a lower sample rate to 48 kHz.
-   *
-   * Integer ratios (24k→48k, 12k→48k) use a polyphase windowed-sinc
-   * interpolator; linear interpolation would leave images only ~29 dB down
-   * around 4 kHz. Non-integer ratios fall back to linear.
-   * Returns the input unchanged when no conversion is needed.
-   */
-  private resampleTo48k(samples: Float32Array): Float32Array {
-    if (this.resampleRatio <= 1) return samples;
-    if (this.upsampler) {
-      return this.upsampleWith(this.upsampler, samples, 'mono');
-    }
-    return this.resampleLinearTo48k(samples);
-  }
-
-  private resampleLinearTo48k(samples: Float32Array): Float32Array {
-    const ratio = this.resampleRatio;
-    const outLen = Math.floor(samples.length * ratio);
-    const out = new Float32Array(outLen);
-    let phase = this.resamplePhase;
-    let outIdx = 0;
-
-    for (let i = 0; outIdx < outLen; ) {
-      const srcPos = phase;
-      const srcIdx = Math.floor(srcPos);
-      const frac = srcPos - srcIdx;
-
-      if (srcIdx >= samples.length - 1) break;
-
-      out[outIdx++] = samples[srcIdx] * (1 - frac) + samples[srcIdx + 1] * frac;
-      phase += 1 / ratio;
-    }
-
-    this.resamplePhase = phase - Math.floor(phase);
-    return out.subarray(0, outIdx);
-  }
-
-  private upsampleWith(
-    up: SincUpsampler,
-    samples: Float32Array,
-    which: 'mono' | 'left' | 'right',
-  ): Float32Array {
-    const needed = samples.length * up.ratio + 4;
-    let buf =
-      which === 'mono' ? this.resampleBuf : which === 'left' ? this.resampleBufL : this.resampleBufR;
-    if (buf.length < needed) {
-      buf = new Float32Array(Math.ceil(needed * 1.5));
-      if (which === 'mono') this.resampleBuf = buf;
-      else if (which === 'left') this.resampleBufL = buf;
-      else this.resampleBufR = buf;
-    }
-    const n = up.process(samples, buf);
-    return buf.subarray(0, n);
-  }
-
-  /**
-   * Resample stereo audio from a lower sample rate to 48 kHz.
-   * Uses one interpolator per channel so both share the same timing without
-   * overwriting each other's history.
-   */
-  private resampleStereoTo48k(left: Float32Array, right: Float32Array): { left: Float32Array; right: Float32Array } {
-    if (this.resampleRatio <= 1) return { left, right };
-    if (!this.upsamplerL || !this.upsamplerR) {
-      const savedPhase = this.resamplePhase;
-      const l = this.resampleLinearTo48k(left);
-      this.resamplePhase = savedPhase;
-      const r = this.resampleLinearTo48k(right);
-      return { left: l, right: r };
-    }
-    const resLeft = this.upsampleWith(this.upsamplerL, left, 'left');
-    const resRight = this.upsampleWith(this.upsamplerR, right, 'right');
-    return { left: resLeft, right: resRight };
   }
 
   attachCanvases(
@@ -1110,57 +850,6 @@ export class SdrEngine {
         break;
       }
 
-      case MSG_IQ: {
-        // Per-user IQ sub-band data → client-side demodulation → audio
-        // Wire: [Uint32 sampleRate LE][Uint8 channels][Uint8 reserved][Int16 I/Q samples...]
-        this.bwIqWireBytes += payload.byteLength;
-        if (payload.byteLength < 6) break; // malformed header
-        const iqRawHdr = new DataView(payload);
-        const iqRawSampleRate = iqRawHdr.getUint32(0, true);
-        // Update demodulator input rate only when it changes (wire-driven, avoids per-frame resamplePhase reset)
-        if (iqRawSampleRate > 0 && iqRawSampleRate !== store.iqSampleRate()) {
-          this.demodulator.setInputSampleRate(iqRawSampleRate);
-          store.setIqSampleRate(iqRawSampleRate);
-          this.updateResampleRatio();
-        }
-        const iqRawData = new Int16Array(payload, 6);
-        this.bwIqRawBytes += iqRawData.byteLength;
-        // Bit 0 marks the first IQ frame after a server-side retune. Fade the
-        // demodulated audio in at that exact boundary so the frequency switch
-        // does not click, even when the jitter buffer was not trimmed.
-        if ((iqRawHdr.getUint8(5) & 1) !== 0) {
-          this.audio.retuneBoundary(10);
-        }
-        this.processIqData(iqRawData);
-        break;
-      }
-
-      case MSG_IQ_ADPCM: {
-        // ADPCM-compressed IQ sub-band: decode nibbles → Int16 interleaved I/Q
-        // Wire: [Uint32 sampleCount LE][Uint32 sampleRate LE][Uint8 channels][Uint8 reserved][ADPCM bytes...]
-        this.bwIqWireBytes += payload.byteLength;
-        if (payload.byteLength < 10) break; // malformed header
-        const iqAdpcmHdr = new DataView(payload);
-        const sampleCount = iqAdpcmHdr.getUint32(0, true);
-        const iqAdpcmSampleRate = iqAdpcmHdr.getUint32(4, true);
-        // Update demodulator input rate only when it changes
-        if (iqAdpcmSampleRate > 0 && iqAdpcmSampleRate !== store.iqSampleRate()) {
-          this.demodulator.setInputSampleRate(iqAdpcmSampleRate);
-          store.setIqSampleRate(iqAdpcmSampleRate);
-          this.updateResampleRatio();
-        }
-        const adpcmData = new Uint8Array(payload, 10);
-        if ((iqAdpcmHdr.getUint8(9) & 1) !== 0) {
-          this.audio.retuneBoundary(10);
-        }
-        const decoded = this.iqAdpcmDecoder.decode(adpcmData);
-        // Trim to exact sample count (ADPCM may produce +1 sample if odd count)
-        const iqData = sampleCount < decoded.length ? decoded.subarray(0, sampleCount) : decoded;
-        this.bwIqRawBytes += iqData.length * 2; // equivalent Int16 size
-        this.processIqData(iqData);
-        break;
-      }
-
       case MSG_AUDIO_ADPCM: {
         // Server-side decoded audio (FreeDV RADE) compressed with IMA ADPCM.
         // Wire: [Uint16 sampleCount LE][ADPCM nibbles...] — 48 kHz mono.
@@ -1169,7 +858,6 @@ export class SdrEngine {
         const samples = view.getUint16(0, true);
         const decoded = this.audioAdpcmDecoder.decode(new Uint8Array(payload, 3));
         const pcm = samples < decoded.length ? decoded.subarray(0, samples) : decoded;
-        this.bwIqRawBytes += pcm.length * 2;
         this.audio.pushAudio(pcm);
         break;
       }
@@ -1177,10 +865,8 @@ export class SdrEngine {
       case MSG_AUDIO_OPUS: {
         // Server-side demodulated + Opus-encoded audio (mono or stereo)
         // Wire: [Uint16 sampleCount LE] [Uint8 channels] [Opus packet bytes]
-        this.bwIqWireBytes += payload.byteLength;
         try {
           const headerView = new DataView(payload);
-          const opusSamples = headerView.getUint16(0, true);
           const channels = headerView.getUint8(2);
           const opusPacket = new Uint8Array(payload, 3);
 
@@ -1191,14 +877,13 @@ export class SdrEngine {
             this.resetOpusDecoderState(channels);
           }
 
-          // Squelch gate — same logic as processIqData()
+          // Squelch gate for server-demodulated audio.
           const squelchLevel = store.squelch();
           const inGracePeriod = performance.now() < this.squelchBypassUntil;
           const squelchOpen = squelchLevel === null || inGracePeriod || store.signalLevel() >= squelchLevel;
 
           if (this.opusDecoder && this.opusDecoderReady && squelchOpen) {
             const { channelData } = this.opusDecoder.decodeFrame(opusPacket);
-            this.bwIqRawBytes += opusSamples * channels * 2;
 
             if (channels === 2 && channelData.length >= 2) {
               // Apply selected noise reduction
@@ -1395,8 +1080,8 @@ export class SdrEngine {
       }
 
       case MSG_RDS: {
-        // Server-side RDS data from Opus codec path (WFM mode).
-        // Bypasses the client-side demodulator — directly update store.
+        // Server-side RDS data from the Opus codec path (WFM mode).
+        // This is the only RDS source — update the store directly.
         try {
           const text = new TextDecoder().decode(payload);
           const rds = JSON.parse(text);
@@ -1525,122 +1210,6 @@ export class SdrEngine {
   }
 
   /**
-  /**
-   * Common IQ demodulation pipeline shared by MSG_IQ and MSG_IQ_ADPCM.
-   * Handles squelch gating, stereo detection, and audio push.
-   */
-  private processIqData(iqData: Int16Array): void {
-    this.bwIqSamples += iqData.length / 2;
-
-    if (this.iqCaptureActive) {
-      if (performance.now() >= this.iqCaptureUntil) {
-        this.iqCaptureActive = false;
-      } else if (this.iqCaptureChunks.length < 300) {
-        this.iqCaptureChunks.push(iqData.slice());
-      }
-    }
-
-    // Squelch gate: if squelch is set and signal is below threshold, mute audio.
-    // During grace period after tune/mode change, bypass squelch so the
-    // jitter buffer can fill and the signal level can stabilize.
-    const squelchLevel = store.squelch();
-    const inGracePeriod = performance.now() < this.squelchBypassUntil;
-    const squelchOpen = squelchLevel === null || inGracePeriod || store.signalLevel() >= squelchLevel;
-    // Determine if stereo decoding should be attempted:
-    // 1. User has stereo enabled (toggle switch)
-    // 2. Demodulator supports it
-    // 3. Signal level exceeds threshold
-    const stereoAllowed = store.stereoEnabled()
-      && this.demodulator.stereoCapable
-      && this.demodulator.processStereo != null
-      && store.signalLevel() >= store.stereoThreshold();
-
-    // Use stereo path when allowed
-    if (stereoAllowed) {
-      const stereoResult = this.demodulator.processStereo!(iqData);
-      this.iqInCount += iqData.length / 2;
-
-      if (stereoResult.stereo) {
-        // Resample to 48kHz first so the adaptive filters always run at the
-        // rate their presets are tuned for (SSB/CW arrive at 24/12 kHz).
-        const resampled = this.resampleStereoTo48k(stereoResult.left, stereoResult.right);
-        // Selected adaptive/spectral NR
-        this.processNrStereo(resampled.left, resampled.right);
-        // Apply audio filters (rumble + auto-notch + hi-blend)
-        this.rumbleFilter.processStereo(resampled.left, resampled.right);
-        this.autoNotch.processStereo(resampled.left, resampled.right);
-        this.hiBlend.processStereo(resampled.left, resampled.right);
-        // Apply AGC
-        if (store.agcEnabled()) {
-          this.agc.processStereo(resampled.left, resampled.right);
-        }
-        this.audioOutCount += resampled.left.length;
-        if (resampled.left.length > 0 && squelchOpen) {
-          this.applySoftMuteStereo(resampled.left, resampled.right);
-          this.updateStereoWidth(resampled.left, resampled.right);
-          this.audio.pushStereoAudio(resampled.left, resampled.right);
-        }
-        if (!store.stereoDetected()) {
-          store.setStereoDetected(true);
-        }
-      } else {
-        this.decayStereoWidth();
-        // Resample to 48kHz first so the adaptive filters run at their design rate.
-        const resampled = this.resampleTo48k(stereoResult.left);
-        // Selected adaptive/spectral NR
-        this.processNrMono(resampled);
-        // Apply audio filters
-        this.rumbleFilter.process(resampled);
-        this.autoNotch.process(resampled);
-        // Apply AGC
-        if (store.agcEnabled()) {
-          this.agc.process(resampled);
-        }
-        this.audioOutCount += resampled.length;
-        if (resampled.length > 0 && squelchOpen) {
-          this.applySoftMute(resampled);
-          this.audio.pushDemodulatedAudio(resampled);
-        }
-        if (store.stereoDetected()) {
-          store.setStereoDetected(false);
-        }
-      }
-    } else {
-      this.decayStereoWidth();
-      const audioSamples = this.demodulator.process(iqData);
-      this.iqInCount += iqData.length / 2;
-      // Resample to 48kHz first so the adaptive filters run at their design rate.
-      const resampled = this.resampleTo48k(audioSamples);
-      // Selected adaptive/spectral NR
-      this.processNrMono(resampled);
-      // Apply audio filters
-      this.rumbleFilter.process(resampled);
-      this.autoNotch.process(resampled);
-      // Apply AGC
-      if (store.agcEnabled()) {
-        this.agc.process(resampled);
-      }
-      this.audioOutCount += resampled.length;
-      if (resampled.length > 0 && squelchOpen) {
-        this.applySoftMute(resampled);
-        this.audio.pushDemodulatedAudio(resampled);
-      }
-      if (store.stereoDetected()) {
-        store.setStereoDetected(false);
-      }
-    }
-
-    const now = performance.now();
-    if (now - this.lastAudioLog > 30000) {
-      const elapsed = (now - this.lastAudioLog) / 1000;
-      console.debug(`[SDR Audio] IQ in: ${Math.round(this.iqInCount / elapsed)}/s, Audio out: ${Math.round(this.audioOutCount / elapsed)}/s, Stereo: ${store.stereoDetected()}`);
-      this.iqInCount = 0;
-      this.audioOutCount = 0;
-      this.lastAudioLog = now;
-    }
-  }
-
-  /**
    * Update bandwidth/throughput stats every 1 second.
    * Pushes rates into the store and maintains a rolling history for the sparkline.
    */
@@ -1650,7 +1219,6 @@ export class SdrEngine {
     if (elapsed < 1) return;
 
     store.setFftRate(Math.round(this.bwFftFrames / elapsed));
-    store.setIqRate(Math.round(this.bwIqSamples / elapsed));
     const bytesPerSec = Math.round(this.bwTotalBytes / elapsed);
     store.setWsBytes(bytesPerSec);
     const edgeBytesPerSec = Math.round(this.bwEdgeBytes / elapsed);
@@ -1659,8 +1227,6 @@ export class SdrEngine {
     // Codec performance stats
     store.setFftWireBytes(Math.round(this.bwFftWireBytes / elapsed));
     store.setFftRawBytes(Math.round(this.bwFftRawBytes / elapsed));
-    store.setIqWireBytes(Math.round(this.bwIqWireBytes / elapsed));
-    store.setIqRawBytes(Math.round(this.bwIqRawBytes / elapsed));
 
     // Rolling history (keep last N seconds)
     const history = store.wsBytesHistory().slice(-(this.bwHistoryMax - 1));
@@ -1672,13 +1238,10 @@ export class SdrEngine {
     store.setEdgeBytesHistory(edgeHistory);
 
     this.bwFftFrames = 0;
-    this.bwIqSamples = 0;
     this.bwTotalBytes = 0;
     this.bwEdgeBytes = 0;
     this.bwFftWireBytes = 0;
     this.bwFftRawBytes = 0;
-    this.bwIqWireBytes = 0;
-    this.bwIqRawBytes = 0;
     this.bwLastUpdate = now;
   }
 
@@ -1705,7 +1268,10 @@ export class SdrEngine {
         // Update available codecs from server capabilities
         const allowedFft = meta.allowedFftCodecs ?? ALL_FFT_CODECS;
         store.setAvailableFftCodecs(allowedFft);
-        store.setAvailableIqCodecs(meta.allowedIqCodecs ?? ALL_IQ_CODECS);
+        const allowedAudio = meta.allowedIqCodecs ?? AUDIO_CODEC_PREFERENCE;
+        // The client is a thin server-demod UI: request the best Opus variant,
+        // never raw IQ or a client-side demodulation codec.
+        store.setIqCodec(bestAudioCodec(allowedAudio));
         store.setServerRadeAvailable(meta.radeAvailable === true);
         // Persisted selections may name a codec this server no longer offers
         // (e.g. the retired `deflate-floor`). Fall back to the best available.
@@ -1740,13 +1306,6 @@ export class SdrEngine {
         // matches what the server is actually demodulating. On reconnect the
         // client restores its previous offset below.
         store.setTuneOffset(meta.tuneOffset ?? 0);
-        // Center frequency changed server-side — arm identify cooldown for ADPCM/none.
-        this.armIdentifyCooldown();
-        if (meta.iqSampleRate) {
-          store.setIqSampleRate(meta.iqSampleRate);
-          // Tell demodulator the actual IQ sample rate from server
-          this.demodulator.setInputSampleRate(meta.iqSampleRate);
-        }
         if (meta.mode) {
           const m = meta.mode as DemodMode;
           store.setMode(m);
@@ -1755,72 +1314,53 @@ export class SdrEngine {
           if (modeInfo) {
             store.setBandwidth(modeInfo.defaultBandwidth);
           }
-          this.demodulator = this.newDemodulator(m as DemodMode);
-          this.demodulator.reset();
-          this.demodulator.setBandwidth(store.bandwidth());
-          this.attachRdsCallback();
-          if (meta.iqSampleRate) {
-            this.demodulator.setInputSampleRate(meta.iqSampleRate);
-          }
         }
-        // Flush audio on new subscription and reset codec decoders
+        // Flush audio on new subscription.
         this.audio.resetBuffer();
-        this.iqAdpcmDecoder.reset();
-        // Update resampler for this mode's output rate
-        this.updateResampleRatio();
-         // Re-send codec preferences so the server applies them to this subscription.
-         // Always send — persisted values from localStorage may differ from server defaults.
-         // Send stereo_enabled BEFORE codec: the server stores it at the clientPipeline level
-         // so when codec creates the Opus pipeline it already uses the correct stereo preference.
-         // This prevents the first packets from being stereo when stereoEnabled=false.
-         if (store.iqCodec() === 'opus' || store.iqCodec() === 'opus-hq' || store.iqCodec() === 'opus-lo') {
-           this.send({ cmd: 'stereo_enabled', enabled: store.stereoEnabled() });
-         }
-         this.send({ cmd: 'codec', fftCodec: store.fftCodec(), iqCodec: store.iqCodec() });
-         // Server-side AGC is per-client state; restore the user's choice on
-         // every (re)subscription before the pipeline processes audio.
-         this.send({ cmd: 'server_agc', enabled: store.serverAgcEnabled() });
-         this.send({ cmd: 'freedv_rade', enabled: store.freedvRade() });
-         // De-emphasis is per-client server-side state; a fresh pipeline
-         // defaults to 75 µs, so restore the user's choice.
-         this.send({ cmd: 'deemphasis', deemphasis: store.deemphasisUs() });
+        // Re-send codec preferences so the server applies them to this subscription.
+        // Always send — the server audio codec is Opus (best variant).
+        // Send stereo_enabled BEFORE codec: the server stores it at the clientPipeline level
+        // so when codec creates the Opus pipeline it already uses the correct stereo preference.
+        // This prevents the first packets from being stereo when stereoEnabled=false.
+        this.send({ cmd: 'stereo_enabled', enabled: store.stereoEnabled() });
+        this.send({ cmd: 'codec', fftCodec: store.fftCodec(), iqCodec: store.iqCodec() });
+        // Server-side AGC is per-client state; restore the user's choice on
+        // every (re)subscription before the pipeline processes audio.
+        this.send({ cmd: 'server_agc', enabled: store.serverAgcEnabled() });
+        this.send({ cmd: 'freedv_rade', enabled: store.freedvRade() });
+        // De-emphasis is per-client server-side state; a fresh pipeline
+        // defaults to 75 µs, so restore the user's choice.
+        this.send({ cmd: 'deemphasis', deemphasis: store.deemphasisUs() });
 
-         // Restore client tuning state from before the reconnect.
-         // On a reconnect the server always resets to profile defaults, so we must
-         // unconditionally re-send mode, bandwidth, and tune offset.
-         // On a first-time connection isReconnect=false so prevMode/prevBandwidth/prevTuneOffset
-         // are all null/0 and none of the branches fire.
-         if (isReconnect && prevMode) {
-           store.setMode(prevMode as DemodMode);
-           const modeInfo = DEMOD_MODES[prevMode as DemodMode];
-           this.demodulator = this.newDemodulator(prevMode as DemodMode);
-           this.demodulator.reset();
-           const bw = prevBandwidth || modeInfo?.defaultBandwidth || store.bandwidth();
-           store.setBandwidth(bw);
-           this.demodulator.setBandwidth(bw);
-           this.attachRdsCallback();
-           if (meta.iqSampleRate) this.demodulator.setInputSampleRate(meta.iqSampleRate);
-           this.send({ cmd: 'mode', mode: prevMode, bandwidth: bw });
-           this.updateResampleRatio();
-         } else if (isReconnect && prevBandwidth) {
-           store.setBandwidth(prevBandwidth);
-           this.demodulator.setBandwidth(prevBandwidth);
-           this.send({ cmd: 'bandwidth', hz: prevBandwidth });
-         }
+        // Restore client tuning state from before the reconnect.
+        // On a reconnect the server always resets to profile defaults, so we must
+        // unconditionally re-send mode, bandwidth, and tune offset.
+        // On a first-time connection isReconnect=false so prevMode/prevBandwidth/prevTuneOffset
+        // are all null/0 and none of the branches fire.
+        if (isReconnect && prevMode) {
+          store.setMode(prevMode as DemodMode);
+          const modeInfo = DEMOD_MODES[prevMode as DemodMode];
+          const bw = prevBandwidth || modeInfo?.defaultBandwidth || store.bandwidth();
+          store.setBandwidth(bw);
+          this.send({ cmd: 'mode', mode: prevMode, bandwidth: bw });
+        } else if (isReconnect && prevBandwidth) {
+          store.setBandwidth(prevBandwidth);
+          this.send({ cmd: 'bandwidth', hz: prevBandwidth });
+        }
 
-         if (isReconnect && prevTuneOffset !== 0) {
-           store.setTuneOffset(prevTuneOffset);
-           this.send({ cmd: 'tune', offset: prevTuneOffset });
-           this.squelchBypassUntil = performance.now() + 500;
-         }
+        if (isReconnect && prevTuneOffset !== 0) {
+          store.setTuneOffset(prevTuneOffset);
+          this.send({ cmd: 'tune', offset: prevTuneOffset });
+          this.squelchBypassUntil = performance.now() + 500;
+        }
 
         // Re-enable audio if it was active before disconnect.
-         // Also resume the AudioContext — it may be suspended after a page reload
-         // or HMR cycle even though the AudioEngine instance was already initialised.
-         if (audioWasActive) {
-           this.audio.resume();
-           this.send({ cmd: 'audio_enabled', enabled: true });
-         }
+        // Also resume the AudioContext — it may be suspended after a page reload
+        // or HMR cycle even though the AudioEngine instance was already initialised.
+        if (audioWasActive) {
+          this.audio.resume();
+          this.send({ cmd: 'audio_enabled', enabled: true });
+        }
 
         // The server starts with FFT off. Declare the transport explicitly:
         // edge, origin, or neither for a future radio-only client. If the edge
@@ -1855,11 +1395,6 @@ export class SdrEngine {
         store.setTuningStep(meta.tuningStep ?? 0);
         // Reset tune offset — previous offset is invalid for new center frequency
         store.setTuneOffset(meta.tuneOffset ?? 0);
-        // Profile/center frequency changed — arm identify cooldown for ADPCM/none.
-        this.armIdentifyCooldown();
-        if (meta.iqSampleRate) {
-          store.setIqSampleRate(meta.iqSampleRate);
-        }
         if (meta.mode) {
           const m = meta.mode as DemodMode;
           store.setMode(m);
@@ -1867,20 +1402,11 @@ export class SdrEngine {
           if (modeInfo) {
             store.setBandwidth(modeInfo.defaultBandwidth);
           }
-          this.demodulator = this.newDemodulator(m as DemodMode);
-          this.demodulator.reset();
-          this.demodulator.setBandwidth(store.bandwidth());
-          this.attachRdsCallback();
-          if (meta.iqSampleRate) {
-            this.demodulator.setInputSampleRate(meta.iqSampleRate);
-          }
         }
         // Flush audio and reset waterfall + client FFT buffer
         this.audio.resetBuffer();
         this.fftBuffer.reset();
         this.waterfallWorker?.postMessage({ type: 'clear' });
-        // Update resampler for new mode's output rate
-        this.updateResampleRatio();
         break;
 
       case 'admin_auth_ok':
@@ -2190,9 +1716,10 @@ export class SdrEngine {
         if (meta.fftCodec && meta.fftCodec !== store.fftCodec()) {
           store.setFftCodec(meta.fftCodec as FftCodecType);
         }
-        if (meta.iqCodec && meta.iqCodec !== store.iqCodec()) {
+        // The thin client only ever requests Opus. Ignore a server fallback to
+        // raw IQ/ADPCM so a later resubscribe does not downgrade the pipeline.
+        if (meta.iqCodec?.startsWith('opus') && meta.iqCodec !== store.iqCodec()) {
           store.setIqCodec(meta.iqCodec as IqCodecType);
-          this.iqAdpcmDecoder.reset();
         }
         const notice = [meta.fftMsg, meta.iqMsg].filter(Boolean).join(' ');
         if (notice) {
@@ -2332,14 +1859,11 @@ export class SdrEngine {
       store.setSatelliteFollow(false);
     }
     store.setTuneOffset(offsetHz);
-    // Do NOT reset the demodulator, ADPCM predictor or audio IIR filters here.
-    // Those resets zeroed state and produced an audible transient on every
-    // tune; the server now keeps the NCO/filters continuous, and the jitter
-    // buffer crossfades the dropped audio instead of being flushed.
+    // Do NOT reset the audio IIR filters here: the server keeps the NCO and
+    // demodulator filters continuous, and the jitter buffer crossfades the
+    // dropped audio instead of being flushed.
     const now = performance.now();
     const delta = Math.abs(offsetHz - previous);
-    const codec = store.iqCodec();
-    const opus = codec === 'opus' || codec === 'opus-hq' || codec === 'opus-lo';
     // A discrete jump drops the backlog so the new frequency is heard quickly.
     // A continuous fine-tune drag keeps the already-short buffer, avoiding a
     // fade on every mouse-move step.
@@ -2347,13 +1871,10 @@ export class SdrEngine {
     this.lastTuneAt = now;
     const fadeMs = Math.min(18, 6 + delta / 8000);
     this.audio.retune({
-      retainMs: opus ? 90 : 50,
+      retainMs: 90,
       fadeMs,
       trim: discrete,
     });
-    // Keep the identify ring free of the old frequency without disturbing the
-    // freshly crossfaded playback buffer.
-    this.audio.resetCapture();
     // Bypass squelch briefly so the new signal level has time to settle.
     this.squelchBypassUntil = now + 300;
     // Do not clear the signal-analysis frames here: satellite Doppler tracking
@@ -2361,14 +1882,11 @@ export class SdrEngine {
     // analysis pane keeps its history.
     this.send({ cmd: 'tune', offset: offsetHz });
     this.updateMediaSession();
-    // Arm the identify cooldown for ADPCM/none — the client ring buffer is
-    // still refilling after a trim before recognition is reliable.
-    this.armIdentifyCooldown();
   }
 
   /**
    * Continuous drag tune: update the dial and NCO immediately, but leave the
-   * audio jitter buffer, capture ring and squelch gate alone. Calling `tune()`
+   * audio jitter buffer and squelch gate alone. Calling `tune()`
    * on every pointer move retunes/crossfades audio dozens of times a second,
    * which stutters the waterfall and breaks up sound during a drag.
    */
@@ -2417,15 +1935,10 @@ export class SdrEngine {
     if (modeInfo) {
       store.setBandwidth(modeInfo.defaultBandwidth);
     }
-    // Switch to the appropriate demodulator
-    this.demodulator = this.newDemodulator(m as DemodMode);
-    this.demodulator.reset();
-    this.demodulator.setBandwidth(store.bandwidth());
-    this.attachRdsCallback();
     // Clear stereo indicator — the new mode may be mono
     store.setStereoDetected(false);
-    // For Opus codec path, clear RDS when leaving WFM (server won't send MSG_RDS for other modes)
-    if ((store.iqCodec() === 'opus' || store.iqCodec() === 'opus-hq' || store.iqCodec() === 'opus-lo') && m !== 'wfm') {
+    // Clear RDS when leaving WFM (server won't send MSG_RDS for other modes)
+    if (m !== 'wfm') {
       store.setRdsPs('');
       store.setRdsRt('');
       store.setRdsPty('');
@@ -2434,8 +1947,6 @@ export class SdrEngine {
     }
     // Flush stale audio data
     this.audio.resetBuffer();
-    // Reset ADPCM decoder — mode/rate change invalidates predictor
-    this.iqAdpcmDecoder.reset();
     // Reset audio filter IIR state — stale delay-line history from the previous
     // mode causes transient noise on the first frames of the new mode.
     this.rumbleFilter.reset();
@@ -2455,8 +1966,6 @@ export class SdrEngine {
     // Update AGC preset for new mode
     this.agc.setPreset(this.getAgcPresetForMode(m));
     this.agc.reset();
-    // Update resampler for new mode's output rate
-    this.updateResampleRatio();
     // Bypass squelch for 500ms so jitter buffer fills before squelch gates audio
     this.squelchBypassUntil = performance.now() + 500;
     // Send mode + bandwidth together so server can set RF filter correctly
@@ -2540,22 +2049,20 @@ export class SdrEngine {
 
   setBandwidth(hz: number): void {
     store.setBandwidth(hz);
-    this.demodulator.setBandwidth(hz);
     this.clearAnalysisScope();
     this.send({ cmd: 'bandwidth', hz });
   }
 
   /** FM de-emphasis time constant: 75 µs (Americas) or 50 µs (Europe/Asia).
-   *  Applies locally for the IQ path and tells the server for the Opus path. */
+   *  The server applies it to the demodulated audio stream. */
   setDeemphasis(us: number): void {
     store.setDeemphasisUs(us);
-    this.demodulator.setDeemphasis?.(us);
     this.send({ cmd: 'deemphasis', deemphasis: us });
   }
 
   setSquelch(db: number | null): void {
     store.setSquelch(db);
-    // Squelch is enforced client-side in both the MSG_IQ and MSG_AUDIO_OPUS handlers.
+    // Squelch is enforced client-side on server-demodulated (Opus) audio.
   }
 
   setVolume(level: number): void {
@@ -2587,30 +2094,10 @@ export class SdrEngine {
 
   setStereoEnabled(enabled: boolean): void {
     store.setStereoEnabled(enabled);
-    // For Opus path: tell server to enable/disable stereo demod
-    if (store.iqCodec() === 'opus' || store.iqCodec() === 'opus-hq' || store.iqCodec() === 'opus-lo') {
-      this.send({ cmd: 'stereo_enabled', enabled });
-    }
-    // For IQ path: inform the local FM demodulator
-    if (this.demodulator.stereoCapable && 'setStereoEnabled' in this.demodulator) {
-      (this.demodulator as any).setStereoEnabled(enabled);
-    }
+    // The server owns stereo demodulation; it switches without a client-side
+    // buffer discontinuity.
+    this.send({ cmd: 'stereo_enabled', enabled });
     if (!enabled && store.stereoDetected()) {
-      store.setStereoDetected(false);
-    }
-    // Reset demodulator state to clear stale filter conditions from the old path.
-    // Only flush audio on the IQ path — on Opus the server handles the
-    // mono/stereo switch without a buffer discontinuity.
-    this.demodulator.reset();
-    if (store.iqCodec() === 'none' || store.iqCodec() === 'adpcm') {
-      this.audio.resetBuffer();
-    }
-  }
-
-  setStereoThreshold(dB: number): void {
-    store.setStereoThreshold(dB);
-    // If current signal is below new threshold, clear stereo detection
-    if (store.signalLevel() < dB && store.stereoDetected()) {
       store.setStereoDetected(false);
     }
   }
@@ -2830,34 +2317,15 @@ export class SdrEngine {
 
   // ---- Codec Settings ----
 
-  setFftCodec(codec: CodecType): void {
-    store.setFftCodec(codec as FftCodecType);
-    this.send({ cmd: 'codec', fftCodec: codec as FftCodecType });
+  setFftCodec(codec: FftCodecType): void {
+    store.setFftCodec(codec);
+    this.send({ cmd: 'codec', fftCodec: codec });
   }
 
   setFreedvRade(enabled: boolean): void {
     store.setFreedvRade(enabled);
     this.audioAdpcmDecoder.reset();
     this.send({ cmd: 'freedv_rade', enabled });
-  }
-
-  setIqCodec(codec: CodecType): void {
-    store.setIqCodec(codec as any);
-    // Reset codec decoders when switching codecs
-    this.iqAdpcmDecoder.reset();
-    this.audioAdpcmDecoder.reset();
-    // Do NOT proactively initialize the Opus decoder here.
-    // MSG_AUDIO_OPUS is the sole owner of decoder lifecycle — it initialises
-    // (via resetOpusDecoderState) when the first server packet arrives with
-    // the actual channel count in the wire header. Proactive init with a
-    // hardcoded channel count races with resetOpusDecoderState() and can
-    // install a stale mono decoder that feeds the stereo bitstream, causing
-    // the "chipmunk + silence" glitch.
-    this.send({ cmd: 'codec', iqCodec: codec as IqCodecType });
-    // When switching to Opus, sync stereo preference to server
-    if (codec === 'opus' || codec === 'opus-hq' || codec === 'opus-lo') {
-      this.send({ cmd: 'stereo_enabled', enabled: store.stereoEnabled() });
-    }
   }
 
   /**
@@ -3084,26 +2552,6 @@ export class SdrEngine {
     this.analysisScopeFrames = [];
   }
 
-  /** Begin a short raw-IQ capture for client-side signal identification. */
-  startIqCapture(durationMs: number): void {
-    this.iqCaptureChunks = [];
-    this.iqCaptureActive = true;
-    this.iqCaptureUntil = performance.now() + Math.max(500, durationMs);
-  }
-
-  /** Drain the IQ captured since startIqCapture (or the last drain). */
-  takeIqCapture(): Int16Array[] {
-    const chunks = this.iqCaptureChunks;
-    this.iqCaptureChunks = [];
-    this.iqCaptureActive = false;
-    return chunks;
-  }
-
-  /** Stop capturing without draining. */
-  stopIqCapture(): void {
-    this.iqCaptureActive = false;
-  }
-
   /** Whether audio has been initialised (user has clicked to enable). */
   get isAudioInitialized(): boolean { return this.audio.isInitialized; }
 
@@ -3145,31 +2593,12 @@ export class SdrEngine {
   getAudioCompressor(): DynamicsCompressorNode | null { return this.audio.getCompressor(); }
 
   /**
-   * Stereo metric for the active path (0 = mono, 1 = full stereo).
-   *
-   * IQ path: the local demodulator knows best — WFM exposes the pilot-derived
-   * blend, C-QUAM its lock level.
-   * Opus path: the server demodulates, so the client demodulator is idle; use
-   * the L/R width measured from the decoded audio instead.
-   * Returns -1 when nothing is known yet (the UI renders "n/a").
+   * Stereo metric for the server-demodulated audio (0 = mono, 1 = full stereo),
+   * measured from the decoded L/R width. Returns -1 until enough audio has
+   * arrived (the UI renders "n/a").
    */
   getStereoBlend(): number {
-    const d = this.demodulator as any;
-    if (!this.isOpusIqCodec()) {
-      if (typeof d?.blendFactor === 'number') return d.blendFactor;
-      if (typeof d?.getLockLevel === 'function') return d.getLockLevel();
-      if (typeof d?.lockLevel === 'number') return d.lockLevel;
-    }
-    if (this.stereoWidthValid) return this.stereoWidth;
-    if (typeof d?.blendFactor === 'number') return d.blendFactor;
-    if (typeof d?.getLockLevel === 'function') return d.getLockLevel();
-    if (typeof d?.lockLevel === 'number') return d.lockLevel;
-    return -1;
-  }
-
-  private isOpusIqCodec(): boolean {
-    const c = store.iqCodec();
-    return c === 'opus' || c === 'opus-hq' || c === 'opus-lo';
+    return this.stereoWidthValid ? this.stereoWidth : -1;
   }
 
   /**
@@ -3201,14 +2630,8 @@ export class SdrEngine {
     this.stereoWidthValid = true;
   }
 
-  /** Carrier/PLL lock confidence for synchronous demodulators (SAM/C-QUAM). */
+  /** Carrier/PLL lock is not exposed by the server-demod audio stream. */
   getSyncLock(): number {
-    const d = this.demodulator as any;
-    // On the Opus path the server demodulates; the client demodulator is idle,
-    // so any value here would be a lie (0% even when locked).
-    if (this.isOpusIqCodec()) return -1;
-    if (typeof d?.getLockLevel === 'function') return d.getLockLevel();
-    if (typeof d?.lockLevel === 'number') return d.lockLevel;
     return -1;
   }
 
@@ -3308,7 +2731,7 @@ export class SdrEngine {
     // exclusively by MSG_AUDIO_OPUS based on the wire channel header.
     // No pre-init here — just tell the server to start sending.
 
-    // Tell server to start sending IQ data now that audio is enabled
+    // Tell the server to start sending demodulated audio now that audio is enabled
     this.send({ cmd: 'audio_enabled', enabled: true });
     // Announce to the OS lock screen / notification shade
     this.updateMediaSession();
@@ -3355,16 +2778,12 @@ export class SdrEngine {
   // ---- Music Identification ----
 
   /**
-   * Identify the currently playing music.
-   *
-   * - Opus codec path: server captures from its internal PCM ring buffer (best quality).
-   * Identify the currently playing music.
+   * Identify the currently playing music from the server's PCM capture.
    *
    * Flow:
    *  1. Sends `identify_start` over WebSocket → server issues a one-time token (20s TTL)
-   *  2. Simultaneously starts capturing 10s of audio from the worklet ring buffer
-   *  3. When token arrives via `identify_token` META message, POSTs token + WAV to /api/identify
-   *     (Opus path: server uses its own PCM buffer; ADPCM/none path: uses the uploaded WAV)
+   *  2. When the token arrives via `identify_token` META, POSTs it to /api/identify
+   *  3. The server captures its own demodulated PCM and runs recognition
    *  4. Result stored in store.identifyResult
    *
    * Updates store.identifyState and store.identifyResult reactively.
@@ -3390,32 +2809,13 @@ export class SdrEngine {
       });
       this.send({ cmd: 'identify_start' });
 
-      // Capture audio and wait for token in parallel
-      const codec = store.iqCodec();
-      const isOpus = codec === 'opus' || codec === 'opus-hq' || codec === 'opus-lo';
-
-      // Start audio capture immediately — runs in parallel with token fetch
-      const capturePromise = isOpus
-        ? Promise.resolve(null)                 // Opus: server has its own PCM buffer
-        : this.audio.captureAudio(10);          // ADPCM/none: capture from worklet
-
-      const [token, pcm] = await Promise.all([tokenPromise, capturePromise]);
+      const token = await tokenPromise;
 
       store.setIdentifyState('querying');
 
-      // Build multipart form: always include token; include WAV for non-Opus paths
+      // The server owns the PCM capture; only the token is needed.
       const form = new FormData();
       form.append('token', token);
-
-      if (!isOpus) {
-        if (!pcm || pcm.length === 0) {
-          store.setIdentifyState('error');
-          store.setIdentifyResult({ match: false, error: 'No audio captured' });
-          return;
-        }
-        const wav = this.pcmToWav(pcm, 48000);
-        form.append('file', new Blob([wav], { type: 'audio/wav' }), 'audio.wav');
-      }
 
       const response = await fetch('/api/identify', {
         method: 'POST',
@@ -3464,42 +2864,6 @@ export class SdrEngine {
 
   // Resolve callback for pending identify token — set by identify(), called by handleMetaMessage
   private identifyTokenResolve: ((token: string) => void) | null = null;
-
-  /**
-   * Arms a 10-second identify cooldown for ADPCM and none codecs.
-   * On these paths the client-side ring buffer was just flushed (frequency change)
-   * and needs to refill before 10s of clean audio is available for recognition.
-   * Opus is exempt — the server-side ring is independent of client tuning.
-   */
-  private armIdentifyCooldown(): void {
-    const codec = store.iqCodec();
-    if (codec === 'opus' || codec === 'opus-hq' || codec === 'opus-lo') return;
-    store.setIdentifyReadyAt(Date.now() + 5_000);
-  }
-
-  /** Encode a Float32 mono 48kHz PCM array to a minimal WAV ArrayBuffer. */
-  private pcmToWav(pcm: Float32Array, sampleRate: number): ArrayBuffer {
-    const numSamples = pcm.length;
-    const buf = new ArrayBuffer(44 + numSamples * 2);
-    const view = new DataView(buf);
-    const write4 = (o: number, s: string) => { for (let i = 0; i < 4; i++) view.setUint8(o + i, s.charCodeAt(i)); };
-    const writeU32 = (o: number, v: number) => view.setUint32(o, v, true);
-    const writeU16 = (o: number, v: number) => view.setUint16(o, v, true);
-    write4(0, 'RIFF');
-    writeU32(4, 36 + numSamples * 2);
-    write4(8, 'WAVE');
-    write4(12, 'fmt ');
-    writeU32(16, 16); writeU16(20, 1); writeU16(22, 1);
-    writeU32(24, sampleRate); writeU32(28, sampleRate * 2);
-    writeU16(32, 2); writeU16(34, 16);
-    write4(36, 'data');
-    writeU32(40, numSamples * 2);
-    for (let i = 0; i < numSamples; i++) {
-      const s = Math.max(-1, Math.min(1, pcm[i]));
-      view.setInt16(44 + i * 2, s < 0 ? s * 32768 : s * 32767, true);
-    }
-    return buf;
-  }
 
   // ---- Cleanup ----
 

@@ -2239,6 +2239,23 @@ fn insert_message(
     store.insert(&record);
 }
 
+fn decoder_bandwidth_hz(cfg: &DecoderConfig) -> f64 {
+    let configured = cfg.bandwidth_hz.max(0) as f64;
+    let default = BACKGROUND_MODES
+        .iter()
+        .find(|m| m.mode.eq_ignore_ascii_case(&cfg.mode))
+        .map(|m| m.default_bandwidth_hz as f64)
+        .unwrap_or(0.0);
+    configured.max(default).max(1_000.0)
+}
+
+/// True when the decoder's whole passband fits inside the current dongle span.
+fn decoder_fits_span(cfg: &DecoderConfig, center_hz: f64, sample_rate: u32) -> bool {
+    let half_span = sample_rate as f64 / 2.0;
+    let offset = (cfg.frequency_hz as f64 - center_hz).abs();
+    offset + decoder_bandwidth_hz(cfg) / 2.0 <= half_span
+}
+
 fn run_worker(
     dongle_id: String,
     configs: Vec<DecoderConfig>,
@@ -2268,6 +2285,11 @@ fn run_worker(
             }
             channels.clear();
             for cfg in &configs {
+                // Background decoders are profile-scoped: only instantiate the
+                // ones whose full passband falls inside the current span.
+                if !decoder_fits_span(cfg, input.center_hz, input.sample_rate) {
+                    continue;
+                }
                 match build_channel(cfg, input.center_hz, input.sample_rate) {
                     Ok(channel) => {
                         info!(
@@ -2279,12 +2301,22 @@ fn run_worker(
                         );
                         channels.push(channel);
                     }
+                    Err(e) if e.contains("outside the") => {
+                        // A channel can still reject a marginal edge condition.
+                        // This is expected across profiles, so don't warn.
+                        debug!(
+                            dongle = %dongle_id,
+                            decoder = %cfg.id,
+                            frequency_hz = cfg.frequency_hz,
+                            "decoder skipped for current profile"
+                        );
+                    }
                     Err(e) => warn!(
                         dongle = %dongle_id,
                         decoder = %cfg.id,
                         frequency_hz = cfg.frequency_hz,
                         error = %e,
-                        "decoder channel not placed in the current dongle span"
+                        "decoder channel could not be created"
                     ),
                 }
             }
@@ -2713,6 +2745,34 @@ mod tests {
         drop(channel);
 
         assert!(build_channel(&wefax, 9_200_000.0, 2_400_000).is_err());
+    }
+
+    #[test]
+    fn background_decoder_span_uses_centre_and_bandwidth() {
+        let ft8 = DecoderConfig {
+            id: "ft8".to_string(),
+            enabled: true,
+            dongle_id: "d1".to_string(),
+            mode: "ft8".to_string(),
+            frequency_hz: 1_841_000,
+            bandwidth_hz: 3_000,
+            retention_days: 0,
+            settings: Default::default(),
+        };
+        // 1.2956 MHz centre, 2.4 MHz span: 545 kHz offset fits.
+        assert!(decoder_fits_span(&ft8, 1_295_638.0, 2_400_000));
+        // A profile 10 MHz away does not.
+        assert!(!decoder_fits_span(&ft8, 10_000_000.0, 2_400_000));
+
+        let adsb = DecoderConfig {
+            mode: "adsb".to_string(),
+            frequency_hz: 1_295_638,
+            bandwidth_hz: 2_400_000,
+            ..ft8.clone()
+        };
+        // ADS-B occupies the whole span only when centred on it.
+        assert!(decoder_fits_span(&adsb, 1_295_638.0, 2_400_000));
+        assert!(!decoder_fits_span(&adsb, 1_300_000.0, 2_400_000));
     }
 
     #[cfg(feature = "sstv")]

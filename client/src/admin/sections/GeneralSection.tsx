@@ -273,8 +273,8 @@ const GeneralSection: Component = () => {
               />
             </FieldRow>
             <FieldRow
-              label="Signal Identifier"
-              help="Allow clients to capture raw IQ and identify the tuned signal. Disabled hides the Identify controls."
+              label="Music Identification"
+              help="Allow clients to use the Identify Song button. The server captures demodulated PCM and queries the recognition service."
             >
               <ToggleInput
                 value={cfg().identifyEnabled}
